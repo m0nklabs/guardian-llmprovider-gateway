@@ -28,3 +28,71 @@ class TestUIPort:
         monkeypatch.setenv("GUARDIAN_UI_PORT", "70000")
         with pytest.raises(RuntimeError, match="GUARDIAN_UI_PORT"):
             GuardianService()
+
+
+class TestProxyPort:
+    """The plain-HTTP listener was the last port that could not be moved.
+
+    The dashboard got ``GUARDIAN_UI_PORT`` for exactly this reason; a staging
+    instance, a blue/green restart or an end-to-end smoke test still had to
+    claim the production port 11434 as long as the proxy listener was fixed.
+    """
+
+    def test_default_proxy_listener_is_11434_all_interfaces(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_PROXY_PORT", raising=False)
+        monkeypatch.delenv("GUARDIAN_PROXY_HOST", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        service = GuardianService()
+        assert service.proxy_config.port == 11434
+        assert service.proxy_config.host == "0.0.0.0"
+
+    def test_proxy_port_env_override(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        monkeypatch.setenv("GUARDIAN_PROXY_PORT", "18199")
+        assert GuardianService().proxy_config.port == 18199
+
+    def test_proxy_host_env_override(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        monkeypatch.setenv("GUARDIAN_PROXY_HOST", "127.0.0.1")
+        assert GuardianService().proxy_config.host == "127.0.0.1"
+
+    def test_proxy_port_rejects_garbage(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        monkeypatch.setenv("GUARDIAN_PROXY_PORT", "not-a-port")
+        with pytest.raises(RuntimeError, match="GUARDIAN_PROXY_PORT"):
+            GuardianService()
+
+    def test_proxy_port_rejects_out_of_range(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        monkeypatch.setenv("GUARDIAN_PROXY_PORT", "70000")
+        with pytest.raises(RuntimeError, match="GUARDIAN_PROXY_PORT"):
+            GuardianService()
+
+    def test_proxy_host_rejects_empty(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        monkeypatch.setenv("GUARDIAN_PROXY_HOST", "   ")
+        with pytest.raises(RuntimeError, match="GUARDIAN_PROXY_HOST"):
+            GuardianService()
+
+    def test_tls_still_wins_over_the_plain_overrides(self, monkeypatch, tmp_path):
+        """A TLS deployment must keep behaving exactly as before."""
+        cert = tmp_path / "c.crt"
+        key = tmp_path / "c.key"
+        cert.write_text("x")
+        key.write_text("y")
+        monkeypatch.setenv("GUARDIAN_TLS_CERTFILE", str(cert))
+        monkeypatch.setenv("GUARDIAN_TLS_KEYFILE", str(key))
+        monkeypatch.setenv("GUARDIAN_TLS_HOST", "127.0.0.1")
+        monkeypatch.setenv("GUARDIAN_TLS_PORT", "11435")
+        # A hostile/ignored plain override must not leak into a TLS listener.
+        monkeypatch.setenv("GUARDIAN_PROXY_HOST", "")
+        monkeypatch.setenv("GUARDIAN_PROXY_PORT", "not-a-port")
+        service = GuardianService()
+        assert service.proxy_config.port == 11435
+        assert service.proxy_config.host == "127.0.0.1"
