@@ -115,7 +115,34 @@ listener instead of claiming port 11434; the dashboard has had the equivalent
 ```bash
 venv/bin/python -m pytest tests/ -q          # full suite
 scripts/pre_restart_check.py                  # gate before any restart
+scripts/smoke_boot.py                         # boot smoke test after a green gate
 curl -k https://127.0.0.1:11434/v1/models -H "Authorization: Bearer <key>"
 curl -k -X POST https://127.0.0.1:11434/api/cloud/catalog/refresh \
      -H "Authorization: Bearer <key>"        # populate the cloud catalog once
 ```
+
+The gate proves the tests pass; `scripts/smoke_boot.py` proves the code
+**starts** — run it after a green gate and before any restart, because
+import-time configuration errors, missing dependencies, listener problems and
+lifespan failures pass pytest and only surface on boot. It copies
+`config/*.yaml` into a throwaway root (`tempfile.mkdtemp()`, removed on every
+exit path) and boots `python -m app.main` there on free `127.0.0.1` ports, then
+asserts that unauthenticated `GET /v1/models` answers **401** and that the
+process shuts down gracefully: exit `0` is a real boot, `1` names the check
+that failed and prints the child's log tail, `2` means it refused to run (a
+live root or a production port). It never binds a production port or runs
+against the live `config/`/`data/capture`, so it can run beside production;
+`--keep` leaves the temp root and prints its path for a failed boot.
+
+The child is also kept off the shared backend: it gets
+`GUARDIAN_STARTUP_ADOPT_ONLY=1` so startup may adopt a live backend but never
+force-switch it, and the throwaway copy's `services_to_stop` list is blanked
+(the names are printed) because the booted scheduler would otherwise
+`systemctl stop` production services inside its idle window. Note that this
+repo's unit template sets that flag while an installed unit may not — some
+installations removed it to re-enable startup-heal — so the flag protects the
+*smoke child only*, never production. Because flags are policy rather than
+evidence, the script then scans the child's log on every exit path, a failed
+boot included, for the strings `app/` writes when it switches the backend,
+starts or stops a unit, frees GPU memory or kills a port listener: any hit
+fails the run with the offending lines quoted.
