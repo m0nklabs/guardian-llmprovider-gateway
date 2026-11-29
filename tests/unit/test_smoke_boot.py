@@ -597,3 +597,38 @@ def test_main_refuses_a_production_port(capsys):
     out = capsys.readouterr().out
     assert "REFUSED" in out
     assert "port 11434" in out
+
+class TestSigtermUnwinds:
+    """SIGTERM must reach the cleanup, not kill the interpreter outright.
+
+    Without a handler, ``kill -TERM`` on a running smoke test skips both
+    ``terminate_child()`` and ``remove_root()``: the app.main child keeps
+    serving on its loopback port and the throwaway root leaks.
+    """
+
+    def test_install_sigterm_cleanup_replaces_the_default_disposition(self, monkeypatch):
+        registered = {}
+
+        def fake_signal(signum, handler):
+            registered[signum] = handler
+
+        monkeypatch.setattr(smoke.signal, "signal", fake_signal)
+        smoke.install_sigterm_cleanup()
+        assert set(registered) == {smoke.signal.SIGTERM}
+
+    def test_the_handler_raises_system_exit_so_finally_blocks_run(self, monkeypatch):
+        registered = {}
+        monkeypatch.setattr(
+            smoke.signal, "signal", lambda signum, handler: registered.__setitem__(signum, handler)
+        )
+        smoke.install_sigterm_cleanup()
+        handler = registered[smoke.signal.SIGTERM]
+        with pytest.raises(SystemExit) as excinfo:
+            handler(smoke.signal.SIGTERM, None)
+        assert excinfo.value.code == 128 + smoke.signal.SIGTERM
+
+    def test_sigint_is_left_to_keyboard_interrupt(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(smoke.signal, "signal", lambda signum, handler: seen.append(signum))
+        smoke.install_sigterm_cleanup()
+        assert smoke.signal.SIGINT not in seen

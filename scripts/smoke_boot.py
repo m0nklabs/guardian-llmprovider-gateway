@@ -792,6 +792,24 @@ def run(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def install_sigterm_cleanup() -> None:
+    """Make SIGTERM unwind, so the ``finally`` that cleans up actually runs.
+
+    Python's default SIGTERM disposition kills the interpreter without
+    unwinding: a wrapper stopping this script (or a ``kill -TERM``) would skip
+    ``terminate_child()`` and ``remove_root()``, leaving the ``app.main`` child
+    serving on its loopback port and the throwaway root on disk. Converting the
+    signal to ``SystemExit`` routes it through the same cleanup as a failure.
+    ``SIGINT`` is left alone: ``KeyboardInterrupt`` already unwinds, and
+    overriding it would change Ctrl-C behaviour for no gain.
+    """
+
+    def _raise_system_exit(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _raise_system_exit)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Boot Guardian from a throwaway root on free ports and prove "
@@ -828,9 +846,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    install_sigterm_cleanup()
     args = build_parser().parse_args(argv)
     try:
         code = run(args)
+    except SystemExit as exc:
+        # SIGTERM became SystemExit so the cleanup ran; report it as interrupted.
+        print()
+        print(check_line(FAIL, "interrupted", f"SIGTERM ({exc.code}): child terminated and throwaway root removed"))
+        return 1
     except KeyboardInterrupt:
         print()
         print(check_line(FAIL, "interrupted", "Ctrl-C: child terminated and throwaway root removed"))
