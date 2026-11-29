@@ -632,3 +632,67 @@ class TestSigtermUnwinds:
         monkeypatch.setattr(smoke.signal, "signal", lambda signum, handler: seen.append(signum))
         smoke.install_sigterm_cleanup()
         assert smoke.signal.SIGINT not in seen
+
+
+class TestSecondInterruptDoesNotAbortCleanup:
+    """A second Ctrl-C during the silent shutdown wait must not skip cleanup."""
+
+    def test_only_the_first_delivery_unwinds(self, monkeypatch, capsys):
+        registered = {}
+        monkeypatch.setattr(smoke.signal, "signal", lambda s, h: registered.__setitem__(s, h))
+        smoke.install_sigterm_cleanup()
+        handler = registered[smoke.signal.SIGTERM]
+
+        with pytest.raises(SystemExit):
+            handler(smoke.signal.SIGTERM, None)
+        # A second delivery is ignored instead of raising again.
+        handler(smoke.signal.SIGTERM, None)
+        assert "second SIGTERM ignored" in capsys.readouterr().err
+
+
+class TestUnkillableChildDoesNotEscape:
+    """A child that survives SIGKILL must not traceback out of the cleanup."""
+
+    def test_terminate_child_reports_when_sigkill_times_out(self, monkeypatch):
+        import subprocess as sp
+
+        class StuckProc:
+            pid = 4242
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise sp.TimeoutExpired(cmd="app.main", timeout=timeout)
+
+        signalled: list[int] = []
+        # Never touch a real process group from a test: both calls are faked.
+        monkeypatch.setattr(smoke.os, "getpgid", lambda pid: pid)
+        monkeypatch.setattr(smoke.os, "killpg", lambda pgid, sig: signalled.append(sig))
+
+        assert smoke.terminate_child(StuckProc(), timeout_s=0.01) == -1
+        assert signalled == [smoke.signal.SIGTERM, smoke.signal.SIGKILL]
+
+
+class TestChildEnvironmentIsFullyDetermined:
+    def test_inherited_path_variables_are_dropped(self, tmp_path):
+        env = smoke.child_environment(
+            tmp_path / "root",
+            tmp_path / "repo",
+            1234,
+            5678,
+            base={
+                "MODELS_DIR": "/live/models",
+                "LLAMA_SERVER_BINARY": "/live/bin/llama-server",
+                "LLAMA_CPP_OFFICIAL_ROOT": "/live/llama_cpp_official",
+                "GUARDIAN_LLMPROVIDER_GATEWAY_ROOT": "/live/guardian",
+                "GUARDIAN_LLMPROVIDER_GATEWAY_SLOTS_DIR": "/live/slots",
+                "PATH": "/usr/bin",
+            },
+        )
+        assert env["MODELS_DIR"] == str(tmp_path / "root" / "models")
+        assert env["GUARDIAN_LLMPROVIDER_GATEWAY_ROOT"] == str(tmp_path / "root")
+        assert "LLAMA_SERVER_BINARY" not in env
+        assert "LLAMA_CPP_OFFICIAL_ROOT" not in env
+        assert env["PATH"] == "/usr/bin"

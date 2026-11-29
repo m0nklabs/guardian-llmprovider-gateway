@@ -345,7 +345,7 @@ def neutralize_maintenance_stops(config_dir: pathlib.Path) -> list[str]:
     path = config_dir / "global.settings.yaml"
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return []
     if not isinstance(document, dict):
         return []
@@ -359,6 +359,19 @@ def neutralize_maintenance_stops(config_dir: pathlib.Path) -> list[str]:
         encoding="utf-8",
     )
     return removed
+
+
+#: Path-bearing variables the smoke child owns; everything else in those
+#: namespaces is dropped so an inherited value cannot redirect the child.
+_CHILD_OWNED_ENV = frozenset({
+    "GUARDIAN_LLMPROVIDER_GATEWAY_ROOT",
+    "GUARDIAN_LLMPROVIDER_GATEWAY_SLOTS_DIR",
+    "GUARDIAN_STARTUP_ADOPT_ONLY",
+    "GUARDIAN_PROXY_HOST",
+    "GUARDIAN_PROXY_PORT",
+    "GUARDIAN_UI_PORT",
+    "MODELS_DIR",
+})
 
 
 def child_environment(
@@ -377,6 +390,15 @@ def child_environment(
     env = dict(os.environ if base is None else base)
     for name in TLS_ENV_NAMES:
         env.pop(name, None)
+    # app/paths.py resolves REPO_ROOT, SLOTS_DIR, MODELS_DIR, LLAMA_CPP_OFFICIAL_ROOT
+    # and LLAMA_SERVER_BINARY from the environment; the script sets the first
+    # three from the throwaway root, so an inherited value of the last two would
+    # point the child at the live installation's binary. Drop every path-bearing
+    # variable we do not set ourselves, so the child's environment is fully
+    # determined by this script rather than by the operator's shell.
+    for name in [n for n in env if n.startswith(("GUARDIAN_LLMPROVIDER_", "LLAMA_")) or n == "MODELS_DIR"]:
+        if name not in _CHILD_OWNED_ENV:
+            env.pop(name, None)
     env["GUARDIAN_LLMPROVIDER_GATEWAY_ROOT"] = str(root)
     env["GUARDIAN_PROXY_HOST"] = PROXY_HOST
     env["GUARDIAN_PROXY_PORT"] = str(proxy_port)
@@ -540,7 +562,13 @@ def terminate_child(proc: subprocess.Popen, timeout_s: float = SHUTDOWN_TIMEOUT_
         return proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         signal_group(signal.SIGKILL)
-        return proc.wait(timeout=timeout_s)
+        try:
+            return proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            # Unkillable child (uninterruptible I/O, a stuck D-state). Cleanup
+            # must still reach remove_root(), so report and move on instead of
+            # escaping the finally as a traceback.
+            return proc.returncode if proc.returncode is not None else -1
 
 
 def remove_root(root: pathlib.Path) -> str | None:
@@ -751,23 +779,28 @@ def run(args: argparse.Namespace) -> int:
     # 5. The throwaway root, and the one safety edit made to its config copy.
     root, copied = make_temp_root(REPO)
     log_path = root / LOG_NAME
-    print(check_line(PASS, "temp-root", f"{root} (own, removable)"))
-    skipped = sorted(SECRET_CONFIG_NAMES & {p.name for p in (REPO / "config").glob("*.yaml")})
-    detail = f"{len(copied)} yaml files from {REPO}/config"
-    if skipped:
-        detail += f" (left behind: {', '.join(skipped)})"
-    print(check_line(PASS, "config", detail))
-    neutralized = neutralize_maintenance_stops(root / "config")
-    if neutralized:
-        print(check_line(
-            NOTE, "config-safety",
-            f"idle-window stop list blanked in the throwaway copy "
-            f"({', '.join(neutralized)}); the boot is otherwise the repo config",
-        ))
-
     exit_code = 0
     proc: subprocess.Popen | None = None
+    # Cleanup ownership starts the moment the root exists: everything below,
+    # including the bookkeeping prints and the config neutralisation, can fail
+    # (a non-UTF-8 copied yaml raises UnicodeDecodeError, an OSError on the
+    # rewrite, a closed stdout on a print), and each of those would otherwise
+    # escape with the throwaway root still on disk.
     try:
+        print(check_line(PASS, "temp-root", f"{root} (own, removable)"))
+        skipped = sorted(SECRET_CONFIG_NAMES & {p.name for p in (REPO / "config").glob("*.yaml")})
+        detail = f"{len(copied)} yaml files from {REPO}/config"
+        if skipped:
+            detail += f" (left behind: {', '.join(skipped)})"
+        print(check_line(PASS, "config", detail))
+        neutralized = neutralize_maintenance_stops(root / "config")
+        if neutralized:
+            print(check_line(
+                NOTE, "config-safety",
+                f"idle-window stop list blanked in the throwaway copy "
+                f"({', '.join(neutralized)}); the boot is otherwise the repo config",
+            ))
+
         # 6. Boot, and prove a freshly booted instance enforces authentication.
         env = child_environment(root, REPO, proxy_port, ui_port)
         try:
@@ -804,7 +837,23 @@ def install_sigterm_cleanup() -> None:
     overriding it would change Ctrl-C behaviour for no gain.
     """
 
+    delivered = False
+
     def _raise_system_exit(signum: int, _frame: object) -> None:
+        # Only the FIRST delivery unwinds. Cleanup can sit in a 15 s shutdown
+        # wait with nothing printed, which invites a second Ctrl-C; letting it
+        # raise again would abandon the rest of the finally — skipping the
+        # SIGKILL escalation, the backend-contact report and remove_root() —
+        # while main() still reported that everything had been cleaned up.
+        nonlocal delivered
+        if delivered:
+            print(
+                f"\n(second SIGTERM ignored — cleanup is already running; "
+                f"wait for it to finish, signum={signum})",
+                file=sys.stderr,
+            )
+            return
+        delivered = True
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _raise_system_exit)
