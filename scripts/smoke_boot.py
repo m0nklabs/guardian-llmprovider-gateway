@@ -833,8 +833,12 @@ def install_sigterm_cleanup() -> None:
     ``terminate_child()`` and ``remove_root()``, leaving the ``app.main`` child
     serving on its loopback port and the throwaway root on disk. Converting the
     signal to ``SystemExit`` routes it through the same cleanup as a failure.
-    ``SIGINT`` is left alone: ``KeyboardInterrupt`` already unwinds, and
-    overriding it would change Ctrl-C behaviour for no gain.
+    ``SIGINT`` gets the same one-shot guard, not a pass-through: the *first*
+    Ctrl-C must keep raising ``KeyboardInterrupt`` (``main()`` reports it), but a
+    *second* one during the same silent shutdown wait would abandon the rest of
+    the ``finally`` exactly like a second SIGTERM would. Both signals share one
+    "already unwinding" flag, because the harm is re-entering the cleanup, not
+    which signal caused it.
     """
 
     delivered = False
@@ -856,7 +860,20 @@ def install_sigterm_cleanup() -> None:
         delivered = True
         raise SystemExit(128 + signum)
 
+    def _raise_keyboard_interrupt(signum: int, _frame: object) -> None:
+        nonlocal delivered
+        if delivered:
+            print(
+                f"\n(second interrupt ignored — cleanup is already running; "
+                f"wait for it to finish, signum={signum})",
+                file=sys.stderr,
+            )
+            return
+        delivered = True
+        raise KeyboardInterrupt
+
     signal.signal(signal.SIGTERM, _raise_system_exit)
+    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
 
 
 def build_parser() -> argparse.ArgumentParser:

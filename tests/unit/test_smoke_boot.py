@@ -614,7 +614,7 @@ class TestSigtermUnwinds:
 
         monkeypatch.setattr(smoke.signal, "signal", fake_signal)
         smoke.install_sigterm_cleanup()
-        assert set(registered) == {smoke.signal.SIGTERM}
+        assert set(registered) == {smoke.signal.SIGTERM, smoke.signal.SIGINT}
 
     def test_the_handler_raises_system_exit_so_finally_blocks_run(self, monkeypatch):
         registered = {}
@@ -627,11 +627,27 @@ class TestSigtermUnwinds:
             handler(smoke.signal.SIGTERM, None)
         assert excinfo.value.code == 128 + smoke.signal.SIGTERM
 
-    def test_sigint_is_left_to_keyboard_interrupt(self, monkeypatch):
-        seen = []
-        monkeypatch.setattr(smoke.signal, "signal", lambda signum, handler: seen.append(signum))
+    def test_sigint_keeps_raising_keyboard_interrupt_on_the_first_delivery(self, monkeypatch):
+        registered = {}
+        monkeypatch.setattr(smoke.signal, "signal", lambda s, h: registered.__setitem__(s, h))
         smoke.install_sigterm_cleanup()
-        assert smoke.signal.SIGINT not in seen
+        handler = registered[smoke.signal.SIGINT]
+        with pytest.raises(KeyboardInterrupt):
+            handler(smoke.signal.SIGINT, None)
+
+    def test_a_second_interrupt_of_either_kind_is_ignored(self, monkeypatch, capsys):
+        """Both signals share the flag: what matters is not re-entering cleanup."""
+        registered = {}
+        monkeypatch.setattr(smoke.signal, "signal", lambda s, h: registered.__setitem__(s, h))
+        smoke.install_sigterm_cleanup()
+
+        with pytest.raises(KeyboardInterrupt):
+            registered[smoke.signal.SIGINT](smoke.signal.SIGINT, None)
+        # Second delivery, of either signal, must not raise again.
+        registered[smoke.signal.SIGINT](smoke.signal.SIGINT, None)
+        registered[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+        err = capsys.readouterr().err
+        assert err.count("ignored — cleanup is already running") == 2
 
 
 class TestSecondInterruptDoesNotAbortCleanup:
