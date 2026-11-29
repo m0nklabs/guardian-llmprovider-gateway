@@ -587,12 +587,15 @@ def test_parser_accepts_the_documented_flags():
 
 def test_main_refuses_an_inherited_live_root(monkeypatch, capsys):
     """Exit 2 before any port or temp root exists: nothing is started."""
+    monkeypatch.setattr(smoke, "install_sigterm_cleanup", lambda: None)
     monkeypatch.setenv("GUARDIAN_LLMPROVIDER_GATEWAY_ROOT", str(smoke.LIVE_CHECKOUT))
     assert smoke.main([]) == 2
     assert "REFUSED" in capsys.readouterr().out
 
 
-def test_main_refuses_a_production_port(capsys):
+def test_main_refuses_a_production_port(monkeypatch, capsys):
+    # Patch BEFORE main() runs, or the test installs the real handlers.
+    monkeypatch.setattr(smoke, "install_sigterm_cleanup", lambda: None)
     assert smoke.main(["--port", "11434"]) == 2
     out = capsys.readouterr().out
     assert "REFUSED" in out

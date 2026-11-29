@@ -329,7 +329,14 @@ def make_temp_root(
     root = pathlib.Path(tempfile.mkdtemp(prefix=ROOT_PREFIX, dir=parent))
     for sub in ROOT_SUBDIRS:
         (root / sub).mkdir(parents=True, exist_ok=True)
-    return root, copy_config(repo, root / "config")
+    try:
+        return root, copy_config(repo, root / "config")
+    except BaseException:
+        # A signal or a copy failure inside this window would otherwise leave a
+        # root that no finally owns yet — and main() would then report a cleanup
+        # that never happened. BaseException so an interrupt is covered too.
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def neutralize_maintenance_stops(config_dir: pathlib.Path) -> list[str]:
