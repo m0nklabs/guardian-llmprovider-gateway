@@ -26,11 +26,13 @@ import importlib.util
 import os
 import pathlib
 import signal
+import shutil
 import socket
 import sys
 import threading
 
 import pytest
+import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "smoke_boot.py"
@@ -81,6 +83,11 @@ def stub_server():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def yaml_safe_load(path: pathlib.Path) -> dict:
+    """Read a YAML document back the way the app does."""
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 class FakeClock:
@@ -407,6 +414,149 @@ def test_remove_root_removes_and_reports(tmp_path):
     (root / "config").mkdir()
     assert smoke.remove_root(root) is None
     assert not root.exists()
+
+
+# ── The backend-contact post-condition (the main guard) ────────────────
+
+#: A boot that behaved: health probes, adoption, a background startup check and
+#: a graceful shutdown.  Read-only backend probes are expected and must not trip
+#: the guard; the "forcing switch" line only announces the decision that
+#: GUARDIAN_STARTUP_ADOPT_ONLY turns into an adoption.
+CLEAN_BOOT_LOG = """\
+INFO:model-registry:Registry adopted 268 launch fields from /x/models.local.settings.yaml
+INFO:model-manager:🔍 Startup check: expecting model 'llama3.2-3b'
+INFO:model-manager:🔄 Startup mismatch: forcing switch from actual 'qwen3.8-27b' to target 'llama3.2-3b'
+INFO:model-manager:🔄 Args state drifted but the live backend serves a different known model 'qwen3.8-27b' — adopting it
+INFO:model-manager:✅ Startup adopted live backend 'qwen3.8-27b'
+INFO:httpx:HTTP Request: GET http://127.0.0.1:11440/health "HTTP/1.1" 200 OK
+INFO:Guardian:✅ Startup check completed in background
+INFO:     Application startup complete.
+INFO:     Application shutdown complete.
+"""
+
+#: What the 2026-11-29 probe wrote when it stopped a production unit.
+INCIDENT_LOG = """\
+INFO:model-manager:Switching from __MISMATCH__ [text] to llama3.2-3b [text]
+INFO:model-manager:🧹 Requesting GPU memory release from coexisting services...
+INFO:model-manager:✅ ComfyUI released GPU memory (models unloaded)
+INFO:model-manager:✅ llama-server stopped — VRAM is free
+WARNING:model-manager:Failed to stop agent-forge: Command '['sudo', 'systemctl', 'stop', 'agent-forge']' returned non-zero exit status 1.
+INFO:scheduler:Entering Maintenance Mode (Idle Window)
+INFO:scheduler:Stopping service: caramba-backend
+"""
+
+
+@pytest.mark.parametrize("marker", smoke.BACKEND_CONTACT_MARKERS)
+def test_backend_contact_findings_flags_every_marker(marker: str):
+    log = f"INFO:x:before\nINFO:x:{marker} — detail\nINFO:x:after\n"
+    findings = smoke.backend_contact_findings(log)
+    assert len(findings) == 1
+    assert marker in findings[0]
+
+
+def test_backend_contact_findings_accepts_a_healthy_boot():
+    """A clean boot logs health probes and an adoption; none of that is contact."""
+    assert smoke.backend_contact_findings(CLEAN_BOOT_LOG) == []
+
+
+def test_backend_contact_findings_catches_the_real_incident():
+    findings = smoke.backend_contact_findings(INCIDENT_LOG)
+    assert len(findings) == 7
+    assert "Switching from __MISMATCH__" in findings[0]
+    assert any("llama-server stopped" in line for line in findings)
+    assert any("ComfyUI released GPU memory" in line for line in findings)
+    assert any("Stopping service: caramba-backend" in line for line in findings)
+    assert any("systemctl" in line for line in findings)
+
+
+def test_backend_contact_findings_dedupes_and_keeps_log_order():
+    log = "b: systemctl stop x\na: Switching from a to b\nb: systemctl stop x\n"
+    assert smoke.backend_contact_findings(log) == [
+        "b: systemctl stop x",
+        "a: Switching from a to b",
+    ]
+
+
+def test_backend_contact_findings_of_an_empty_log():
+    assert smoke.backend_contact_findings("") == []
+
+
+def test_report_backend_contact_passes_on_a_clean_log(tmp_path, capsys):
+    log = tmp_path / "child.log"
+    log.write_text(CLEAN_BOOT_LOG)
+    assert smoke._report_backend_contact(log) == 0
+    out = capsys.readouterr().out
+    assert "[PASS] no-backend-contact" in out
+    assert "none of" in out
+
+
+def test_report_backend_contact_fails_and_quotes_the_lines(tmp_path, capsys):
+    log = tmp_path / "child.log"
+    log.write_text(INCIDENT_LOG)
+    assert smoke._report_backend_contact(log) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] no-backend-contact" in out
+    assert "llama-server stopped" in out
+    assert "Stopping service: caramba-backend" in out
+
+
+def test_report_backend_contact_handles_a_missing_log(tmp_path, capsys):
+    """A launch that never created a log is not a passing proof, but not a crash."""
+    assert smoke._report_backend_contact(tmp_path / "absent.log") == 0
+    assert "[PASS] no-backend-contact" in capsys.readouterr().out
+
+
+# ── The idle-window stop list ──────────────────────────────────────────
+
+
+def write_settings(tmp_path: pathlib.Path, text: str) -> pathlib.Path:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "global.settings.yaml").write_text(text)
+    return config_dir
+
+
+def test_neutralize_maintenance_stops_blanks_the_list(tmp_path):
+    config_dir = write_settings(
+        tmp_path,
+        "services_to_stop:\n- caramba-backend\n- agent-forge\n"
+        "proxy:\n  port: 11434\nbenchmark:\n  schedule:\n    start_hour: 4\n",
+    )
+    assert smoke.neutralize_maintenance_stops(config_dir) == ["caramba-backend", "agent-forge"]
+    document = yaml_safe_load(config_dir / "global.settings.yaml")
+    assert document["services_to_stop"] == []
+    # Everything else survives the rewrite untouched.
+    assert document["proxy"] == {"port": 11434}
+    assert document["benchmark"]["schedule"]["start_hour"] == 4
+
+
+def test_neutralize_maintenance_stops_is_a_no_op_without_the_key(tmp_path):
+    config_dir = write_settings(tmp_path, "proxy:\n  port: 11434\n")
+    before = (config_dir / "global.settings.yaml").read_text()
+    assert smoke.neutralize_maintenance_stops(config_dir) == []
+    assert (config_dir / "global.settings.yaml").read_text() == before
+
+
+def test_neutralize_maintenance_stops_ignores_an_empty_or_invalid_document(tmp_path):
+    empty = write_settings(tmp_path / "a", "services_to_stop: []\n")
+    assert smoke.neutralize_maintenance_stops(empty) == []
+    broken = write_settings(tmp_path / "b", "services_to_stop: [unclosed\n")
+    assert smoke.neutralize_maintenance_stops(broken) == []
+    assert smoke.neutralize_maintenance_stops(tmp_path / "missing") == []
+
+
+def test_neutralize_maintenance_stops_against_the_real_repo_config(tmp_path):
+    """Pin the actual hazard: the shipped config stops two production units."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    shutil.copy2(REPO / "config" / "global.settings.yaml", config_dir / "global.settings.yaml")
+    removed = smoke.neutralize_maintenance_stops(config_dir)
+    assert removed == ["caramba-backend", "agent-forge"]
+    assert yaml_safe_load(config_dir / "global.settings.yaml")["services_to_stop"] == []
+    # The repo's own file is never written.
+    assert "services_to_stop:\n- caramba-backend" in (
+        REPO / "config" / "global.settings.yaml"
+    ).read_text()
 
 
 # ── Operator-facing output and the parser ──────────────────────────────

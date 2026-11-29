@@ -14,7 +14,10 @@ It boots a **throwaway instance** beside production:
 1. ``tempfile.mkdtemp()`` is the instance root: ``config/``, ``data/``,
    ``slots/`` and ``models/`` are created there and the repo's
    ``config/*.yaml`` + ``config/providers/*.yaml`` are copied in (never the
-   live key store — see :data:`SECRET_CONFIG_NAMES`).
+   live key store — see :data:`SECRET_CONFIG_NAMES`).  One deliberate edit is
+   made to that copy: the idle-window service-stop list is blanked, because
+   the booted scheduler would otherwise ``sudo systemctl stop`` production
+   services (see below).
 2. The child gets a small environment: ``GUARDIAN_LLMPROVIDER_GATEWAY_ROOT``,
    ``GUARDIAN_PROXY_HOST=127.0.0.1``, a free ``GUARDIAN_PROXY_PORT`` and
    ``GUARDIAN_UI_PORT``, ``GUARDIAN_LLMPROVIDER_GATEWAY_SLOTS_DIR`` and
@@ -26,22 +29,42 @@ It boots a **throwaway instance** beside production:
    to be enforced on a freshly booted instance, not only after live traffic.
 5. ``SIGTERM``, a bounded wait for the graceful shutdown marker, then the
    throwaway root is removed.
+6. **Post-condition, on every exit path including a failed boot:** the child's
+   log is scanned for the literal strings ``app/`` writes when it switches the
+   backend, stops or starts a systemd unit, frees GPU memory or kills a port
+   holder.  Any hit fails the run.  An environment flag is policy; this is the
+   proof.
 
 Exit codes: ``0`` every check passed, ``1`` a check failed (the reason and the
 child's log tail are printed), ``2`` refused to run for safety (a live root or
 a production port).
 
-Two things the child is deliberately kept away from:
+What the child is deliberately kept away from — and how that is *proven*:
 
-* **The shared backend.**  ``GUARDIAN_STARTUP_ADOPT_ONLY=1`` (the value the
-  systemd unit ships, see ``docs/INSTALL.md``) makes startup adopt or abstain
-  instead of force-switching the backend.  Without it the startup check would
-  try to load the configured model — asking ComfyUI to release VRAM and
-  spawning ``llama-server`` — from a smoke test.
+* **The shared backend.**  The child gets ``GUARDIAN_STARTUP_ADOPT_ONLY=1`` so
+  startup may adopt a live backend or abstain, but never force-switch it.
+  Mind the divergence: the repo template
+  ``deploy/systemd/guardian-llmprovider-gateway.service:18`` sets that
+  variable, but the **installed** unit on this host does not — it was
+  deliberately removed (``docs/ARCHIVED_HANDOFFS.md:637``), so production's
+  startup-heal is fully active and production itself carries no such
+  protection.  This script sets it for its own child because a smoke test must
+  never switch the shared backend, not because the deployment already does.
+* **The idle-window stop list.**  ``app/scheduler/manager.py`` stops every
+  service in ``services_to_stop`` as soon as it enters maintenance mode, which
+  it evaluates on the first loop iteration — inside the configured window a
+  smoke boot would ``sudo systemctl stop`` production services.  The throwaway
+  copy's list is blanked and the removed names are printed.
 * **The production listener.**  ``GUARDIAN_TLS_*`` is stripped from the child
   environment: TLS takes precedence over ``GUARDIAN_PROXY_HOST``/
   ``GUARDIAN_PROXY_PORT`` in ``app/main.py``, so a TLS pair inherited from the
   operator's shell would move the child onto the production TLS port 11435.
+* **Why the post-condition is not theoretical.**  On 2026-11-29 a manual probe
+  of this recipe (before either guard existed) ran
+  ``sudo systemctl stop llama-server`` at 06:05:42 — journal:
+  ``flip : PWD=/tmp/smokeprobe-… ; COMMAND=/usr/bin/systemctl stop
+  llama-server`` — and stopped a production unit.  A green smoke test must be
+  able to show it did not do that again.
 
 Usage:
     ./venv/bin/python scripts/smoke_boot.py
@@ -63,6 +86,8 @@ import sys
 import tempfile
 import time
 from typing import Callable, Mapping, Sequence
+
+import yaml
 
 #: The tree this script lives in: the code that is booted.  Only read.
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -112,6 +137,46 @@ DEFAULT_TIMEOUT_S = 60.0
 SHUTDOWN_TIMEOUT_S = 15.0
 POLL_INTERVAL_S = 0.1
 HTTP_TIMEOUT_S = 10.0
+
+#: ``global.settings.yaml`` key the scheduler walks with ``sudo systemctl
+#: stop`` when the idle window opens (``app/scheduler/manager.py``).
+MAINTENANCE_STOP_KEY = "services_to_stop"
+
+#: Literal strings ``app/`` emits only when it switched the shared backend,
+#: stopped or started a systemd unit, freed GPU memory or killed a port holder.
+#: Every entry is verified in the source (the comment names the module and the
+#: line that emits it) rather than guessed.  Read-only backend probes such as
+#: ``GET http://127.0.0.1:11440/health`` happen on every healthy boot and are
+#: deliberately NOT markers.
+BACKEND_CONTACT_MARKERS = (
+    # app/engine/manager.py:723 — switch_model start
+    "Switching from",
+    # app/engine/manager.py:610,615 — startup force-switch outcome
+    "Startup forced switch",
+    # app/engine/manager.py:825,828 — unload, right after `sudo systemctl stop llama-server`
+    "Unloading model",
+    "llama-server stopped",
+    # app/engine/manager.py:1008,1063,1067 — frees coexisting GPU services
+    "Requesting GPU memory release",
+    "ComfyUI released GPU memory",
+    "ComfyUI /free returned",
+    # app/scheduler/manager.py:58,65,73,80 — idle-window start/stop of units
+    "Entering Maintenance Mode",
+    "Exiting Maintenance Mode",
+    "Stopping service:",
+    "Starting service:",
+    "Successfully stopped",
+    "Successfully started",
+    # app/proxy/process.py:367,381 — SIGTERM/SIGKILL to a port holder
+    "Terminating stale Guardian listener",
+    "sending SIGKILL",
+    # Any `sudo systemctl` attempt, including the failure message that quotes
+    # the argv (app/scheduler/manager.py:84).
+    "systemctl",
+)
+
+#: Findings printed in full before the list is abbreviated.
+MAX_REPORTED_FINDINGS = 10
 
 #: Written by ``uvicorn`` when a listener shut down gracefully; its absence
 #: after SIGTERM means the child died mid-shutdown.
@@ -220,6 +285,23 @@ def port_refusal(
     return None
 
 
+def list_config_sources(repo: pathlib.Path) -> list[pathlib.Path]:
+    """Return the repo's deployable YAML config files, secret stores excluded."""
+    sources = [
+        src
+        for src in sorted((repo / "config").glob("*.yaml"))
+        if src.name not in SECRET_CONFIG_NAMES
+    ]
+    providers = repo / "config" / "providers"
+    if providers.is_dir():
+        sources += [
+            src
+            for src in sorted(providers.glob("*.yaml"))
+            if src.name not in SECRET_CONFIG_NAMES
+        ]
+    return sources
+
+
 def copy_config(repo: pathlib.Path, config_dir: pathlib.Path) -> list[str]:
     """Copy the repo's YAML config into *config_dir*; return the copied names.
 
@@ -228,16 +310,12 @@ def copy_config(repo: pathlib.Path, config_dir: pathlib.Path) -> list[str]:
     stores (:data:`SECRET_CONFIG_NAMES`) stay behind.
     """
     copied: list[str] = []
-    for src in sorted((repo / "config").glob("*.yaml")):
-        if src.name not in SECRET_CONFIG_NAMES:
-            shutil.copy2(src, config_dir / src.name)
-            copied.append(src.name)
-    providers = repo / "config" / "providers"
-    if providers.is_dir():
-        for src in sorted(providers.glob("*.yaml")):
-            if src.name not in SECRET_CONFIG_NAMES:
-                shutil.copy2(src, config_dir / "providers" / src.name)
-                copied.append(f"providers/{src.name}")
+    for src in list_config_sources(repo):
+        relative = src.relative_to(repo / "config")
+        target = config_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        copied.append(relative.as_posix())
     return copied
 
 
@@ -251,6 +329,36 @@ def make_temp_root(
     for sub in ROOT_SUBDIRS:
         (root / sub).mkdir(parents=True, exist_ok=True)
     return root, copy_config(repo, root / "config")
+
+
+def neutralize_maintenance_stops(config_dir: pathlib.Path) -> list[str]:
+    """Blank the idle-window stop list in the *throwaway* config copy.
+
+    ``SchedulerManager`` reads ``services_to_stop`` from
+    ``global.settings.yaml`` and, on the first loop iteration of the idle
+    window, runs ``sudo systemctl stop <service>`` for each entry
+    (``app/scheduler/manager.py``).  A smoke boot on a weekday morning would
+    therefore stop production services, so the copy is neutralised; the repo's
+    own config is never written.  Returns the service names that were removed,
+    which the caller prints so the divergence is visible, not silent.
+    """
+    path = config_dir / "global.settings.yaml"
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    stops = document.get(MAINTENANCE_STOP_KEY)
+    if not isinstance(stops, list) or not stops:
+        return []
+    removed = [str(entry) for entry in stops]
+    document[MAINTENANCE_STOP_KEY] = []
+    path.write_text(
+        yaml.safe_dump(document, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return removed
 
 
 def child_environment(
@@ -381,6 +489,25 @@ def log_tail(path: pathlib.Path, lines: int = 25) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def backend_contact_findings(log_text: str) -> list[str]:
+    """Return the child-log lines that prove backend or systemd-unit contact.
+
+    Empty means the boot left every shared resource alone.  Lines are reported
+    deduplicated and in log order; nothing here needs a boot, so it is the one
+    guard that can be fully tested.
+    """
+    findings: list[str] = []
+    seen: set[str] = set()
+    for line in log_text.splitlines():
+        stripped = line.strip()
+        if stripped and stripped not in seen and any(
+            marker in stripped for marker in BACKEND_CONTACT_MARKERS
+        ):
+            seen.add(stripped)
+            findings.append(stripped)
+    return findings
+
+
 def format_seconds(seconds: float) -> str:
     """Render a duration the way an operator reads it."""
     return f"{seconds:.1f}s"
@@ -436,6 +563,133 @@ def _fail(name: str, reason: str, log_path: pathlib.Path | None) -> int:
     return 1
 
 
+def _launch_child(
+    root: pathlib.Path,
+    log_path: pathlib.Path,
+    env: Mapping[str, str],
+) -> subprocess.Popen:
+    """Start ``python -m app.main`` in the throwaway root, logging to *log_path*."""
+    log_file = open(log_path, "wb")
+    try:
+        return subprocess.Popen(
+            [sys.executable, "-m", "app.main"],
+            cwd=str(root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        log_file.close()
+
+
+def _check_boot_and_auth(
+    proc: subprocess.Popen,
+    proxy_port: int,
+    log_path: pathlib.Path,
+    timeout_s: float,
+) -> int:
+    """Wait for the listener, then assert the unauthenticated 401."""
+    outcome, elapsed = wait_until(
+        listener_probe(proxy_port, is_child_alive=lambda: proc.poll() is None),
+        timeout_s,
+    )
+    if outcome == CHILD_EXITED:
+        return _fail(
+            "boot",
+            f"child exited (rc={proc.returncode}) before the proxy port "
+            f"listened; the code does not start",
+            log_path,
+        )
+    if outcome == TIMEOUT:
+        return _fail(
+            "boot",
+            f"127.0.0.1:{proxy_port} did not accept connections within "
+            f"{format_seconds(timeout_s)}; raising --timeout only helps a slow "
+            f"host, not a hang",
+            log_path,
+        )
+    print(check_line(
+        PASS, "boot",
+        f"proxy listening on {PROXY_HOST}:{proxy_port} after {format_seconds(elapsed)}",
+    ))
+
+    try:
+        status = http_status(MODELS_PATH, proxy_port)
+    except (OSError, http.client.HTTPException) as exc:
+        return _fail("auth", f"GET {MODELS_PATH} failed: {exc}", log_path)
+    if status != UNAUTHENTICATED_STATUS:
+        return _fail(
+            "auth",
+            f"GET {MODELS_PATH} without a key returned {status}, expected "
+            f"{UNAUTHENTICATED_STATUS} — authentication is NOT enforced on a "
+            f"freshly booted instance",
+            log_path,
+        )
+    print(check_line(PASS, "auth", f"GET {MODELS_PATH} without a key returned {status}"))
+    return 0
+
+
+def _read_log(log_path: pathlib.Path) -> str:
+    try:
+        return log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _report_shutdown(returncode: int, log_path: pathlib.Path, seconds: float) -> int:
+    """Judge the SIGTERM shutdown; only reported when everything before passed."""
+    clean, detail = shutdown_verdict(returncode, _read_log(log_path))
+    if not clean:
+        return _fail("shutdown", f"{detail} after {format_seconds(seconds)}", log_path)
+    print(check_line(PASS, "shutdown", f"{detail} in {format_seconds(seconds)}"))
+    return 0
+
+
+def _report_backend_contact(log_path: pathlib.Path) -> int:
+    """Post-condition: prove the child never touched a shared backend or unit.
+
+    Runs on every exit path, including a failed boot — a crashed start can still
+    have fire-and-forgeted a ``systemctl`` call before dying.
+    """
+    log_text = _read_log(log_path)
+    findings = backend_contact_findings(log_text)
+    scanned = len(log_text.splitlines())
+    if not findings:
+        print(check_line(
+            PASS, "no-backend-contact",
+            f"{scanned} child-log lines scanned, none of "
+            f"{len(BACKEND_CONTACT_MARKERS)} backend-contact markers matched",
+        ))
+        return 0
+    print(check_line(
+        FAIL, "no-backend-contact",
+        f"{len(findings)} child-log line(s) prove backend or systemd-unit "
+        f"contact — a smoke test must never switch the shared backend:",
+    ))
+    for line in findings[:MAX_REPORTED_FINDINGS]:
+        print(f"    {line}")
+    if len(findings) > MAX_REPORTED_FINDINGS:
+        print(f"    … and {len(findings) - MAX_REPORTED_FINDINGS} more")
+    return 1
+
+
+def _report_cleanup(root: pathlib.Path, keep: bool, log_path: pathlib.Path) -> None:
+    """Remove the throwaway root, or report why it is still there."""
+    if keep:
+        print(check_line(
+            NOTE, "cleanup",
+            f"--keep: left {root} in place (child log: {log_path})",
+        ))
+        return
+    error = remove_root(root)
+    if error:
+        print(check_line(NOTE, "cleanup", f"could not remove {root}: {error}"))
+    else:
+        print(check_line(PASS, "cleanup", f"{root} removed"))
+
+
 def run(args: argparse.Namespace) -> int:
     """Run the smoke test; returns the process exit code."""
     print(f"Boot smoke test for guardian-llmprovider-gateway ({REPO})")
@@ -489,89 +743,53 @@ def run(args: argparse.Namespace) -> int:
         f"proxy {proxy_port}, ui {ui_port} on {PROXY_HOST} (no production port)",
     ))
 
-    # 4. The throwaway root.
+    # 4. The config has to exist before a throwaway root is worth creating.
+    sources = list_config_sources(REPO)
+    if not sources:
+        return _fail("config", f"no config/*.yaml in {REPO}/config — nothing to boot", None)
+
+    # 5. The throwaway root, and the one safety edit made to its config copy.
     root, copied = make_temp_root(REPO)
     log_path = root / LOG_NAME
     print(check_line(PASS, "temp-root", f"{root} (own, removable)"))
-    if not copied:
-        return _fail("config", f"no config/*.yaml in {REPO}/config — nothing to boot", None)
     skipped = sorted(SECRET_CONFIG_NAMES & {p.name for p in (REPO / "config").glob("*.yaml")})
     detail = f"{len(copied)} yaml files from {REPO}/config"
     if skipped:
         detail += f" (left behind: {', '.join(skipped)})"
     print(check_line(PASS, "config", detail))
+    neutralized = neutralize_maintenance_stops(root / "config")
+    if neutralized:
+        print(check_line(
+            NOTE, "config-safety",
+            f"idle-window stop list blanked in the throwaway copy "
+            f"({', '.join(neutralized)}); the boot is otherwise the repo config",
+        ))
 
+    exit_code = 0
     proc: subprocess.Popen | None = None
     try:
-        # 5. Boot.
+        # 6. Boot, and prove a freshly booted instance enforces authentication.
         env = child_environment(root, REPO, proxy_port, ui_port)
-        with open(log_path, "wb") as log_file:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "app.main"],
-                cwd=str(root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        outcome, elapsed = wait_until(
-            listener_probe(proxy_port, is_child_alive=lambda: proc.poll() is None),
-            args.timeout,
-        )
-        if outcome == CHILD_EXITED:
-            return _fail(
-                "boot",
-                f"child exited (rc={proc.returncode}) before the proxy port "
-                f"listened; the code does not start",
-                log_path,
-            )
-        if outcome == TIMEOUT:
-            return _fail(
-                "boot",
-                f"127.0.0.1:{proxy_port} did not accept connections within "
-                f"{format_seconds(args.timeout)}; raising --timeout only helps a "
-                f"slow host, not a hang",
-                log_path,
-            )
-        print(check_line(PASS, "boot", f"proxy listening on {PROXY_HOST}:{proxy_port} after {format_seconds(elapsed)}"))
-
-        # 6. Auth must be enforced on a freshly booted instance.
         try:
-            status = http_status(MODELS_PATH, proxy_port)
-        except (OSError, http.client.HTTPException) as exc:
-            return _fail("auth", f"GET {MODELS_PATH} failed: {exc}", log_path)
-        if status != UNAUTHENTICATED_STATUS:
-            return _fail(
-                "auth",
-                f"GET {MODELS_PATH} without a key returned {status}, expected "
-                f"{UNAUTHENTICATED_STATUS} — authentication is NOT enforced on a "
-                f"freshly booted instance",
-                log_path,
+            proc = _launch_child(root, log_path, env)
+        except OSError as exc:
+            exit_code = _fail(
+                "launch", f"could not start {sys.executable} -m app.main: {exc}", None
             )
-        print(check_line(PASS, "auth", f"GET {MODELS_PATH} without a key returned {status}"))
-
-        # 7. Shutdown.
-        started = time.monotonic()
-        returncode = terminate_child(proc)
-        shutdown_s = time.monotonic() - started
-        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-        clean, verdict_detail = shutdown_verdict(returncode, log_text)
-        if not clean:
-            return _fail("shutdown", f"{verdict_detail} after {format_seconds(shutdown_s)}", log_path)
-        print(check_line(PASS, "shutdown", f"{verdict_detail} in {format_seconds(shutdown_s)}"))
-        return 0
-    finally:
-        if proc is not None:
-            terminate_child(proc)
-        if args.keep:
-            print(check_line(NOTE, "cleanup", f"--keep: left {root} in place (child log: {log_path})"))
         else:
-            error = remove_root(root)
-            if error:
-                print(check_line(NOTE, "cleanup", f"could not remove {root}: {error}"))
-            else:
-                print(check_line(PASS, "cleanup", f"{root} removed"))
+            exit_code = _check_boot_and_auth(proc, proxy_port, log_path, args.timeout)
+    finally:
+        # 7. Every exit path: terminate, prove the backend was untouched, clean up.
+        if proc is not None:
+            started = time.monotonic()
+            returncode = terminate_child(proc)
+            shutdown_s = time.monotonic() - started
+            if exit_code == 0:
+                exit_code = _report_shutdown(returncode, log_path, shutdown_s)
+        if _report_backend_contact(log_path) != 0:
+            exit_code = 1
+        _report_cleanup(root, args.keep, log_path)
+    return exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:

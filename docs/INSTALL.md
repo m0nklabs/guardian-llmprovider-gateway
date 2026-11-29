@@ -133,3 +133,16 @@ that failed and prints the child's log tail, `2` means it refused to run (a
 live root or a production port). It never binds a production port or runs
 against the live `config/`/`data/capture`, so it can run beside production;
 `--keep` leaves the temp root and prints its path for a failed boot.
+
+The child is also kept off the shared backend: it gets
+`GUARDIAN_STARTUP_ADOPT_ONLY=1` so startup may adopt a live backend but never
+force-switch it, and the throwaway copy's `services_to_stop` list is blanked
+(the names are printed) because the booted scheduler would otherwise
+`systemctl stop` production services inside its idle window. Note that this
+repo's unit template sets that flag while an installed unit may not — some
+installations removed it to re-enable startup-heal — so the flag protects the
+*smoke child only*, never production. Because flags are policy rather than
+evidence, the script then scans the child's log on every exit path, a failed
+boot included, for the strings `app/` writes when it switches the backend,
+starts or stops a unit, frees GPU memory or kills a port listener: any hit
+fails the run with the offending lines quoted.
