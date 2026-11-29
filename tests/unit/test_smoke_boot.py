@@ -647,7 +647,7 @@ class TestSigtermUnwinds:
         registered[smoke.signal.SIGINT](smoke.signal.SIGINT, None)
         registered[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
         err = capsys.readouterr().err
-        assert err.count("ignored — cleanup is already running") == 2
+        assert err.count("second interrupt ignored") == 2
 
 
 class TestSecondInterruptDoesNotAbortCleanup:
@@ -663,7 +663,7 @@ class TestSecondInterruptDoesNotAbortCleanup:
             handler(smoke.signal.SIGTERM, None)
         # A second delivery is ignored instead of raising again.
         handler(smoke.signal.SIGTERM, None)
-        assert "second SIGTERM ignored" in capsys.readouterr().err
+        assert "second interrupt ignored" in capsys.readouterr().err
 
 
 class TestUnkillableChildDoesNotEscape:
@@ -712,3 +712,32 @@ class TestChildEnvironmentIsFullyDetermined:
         assert "LLAMA_SERVER_BINARY" not in env
         assert "LLAMA_CPP_OFFICIAL_ROOT" not in env
         assert env["PATH"] == "/usr/bin"
+
+
+class TestCleanupWindowSwallowsInterrupts:
+    """Once cleanup starts, no signal may raise: the remaining steps must run.
+
+    A raise inside run()'s finally would abandon the SIGKILL escalation, the
+    backend-contact report and remove_root() while main() reported them done.
+    """
+
+    def test_a_first_signal_inside_the_cleanup_window_is_swallowed(self, monkeypatch, capsys):
+        registered = {}
+        monkeypatch.setattr(smoke.signal, "signal", lambda sig, h: registered.__setitem__(sig, h))
+        smoke.CLEANUP_STARTED.clear()
+        smoke.install_sigterm_cleanup()
+        smoke.begin_cleanup()
+
+        # A FIRST delivery (nothing has unwound yet) must return, not raise.
+        registered[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+        registered[smoke.signal.SIGINT](smoke.signal.SIGINT, None)
+        assert capsys.readouterr().err.count("cleanup is already running") == 2
+        smoke.CLEANUP_STARTED.clear()
+
+    def test_outside_the_cleanup_window_the_first_signal_still_raises(self, monkeypatch):
+        registered = {}
+        monkeypatch.setattr(smoke.signal, "signal", lambda sig, h: registered.__setitem__(sig, h))
+        smoke.CLEANUP_STARTED.clear()
+        smoke.install_sigterm_cleanup()
+        with pytest.raises(SystemExit):
+            registered[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)

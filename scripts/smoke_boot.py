@@ -82,6 +82,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -813,6 +814,10 @@ def run(args: argparse.Namespace) -> int:
             exit_code = _check_boot_and_auth(proc, proxy_port, log_path, args.timeout)
     finally:
         # 7. Every exit path: terminate, prove the backend was untouched, clean up.
+        # Signals must not interrupt this: from here on a handler returns instead
+        # of raising, or the remaining steps would be abandoned while main()
+        # reported them done.
+        begin_cleanup()
         if proc is not None:
             started = time.monotonic()
             returncode = terminate_child(proc)
@@ -823,6 +828,17 @@ def run(args: argparse.Namespace) -> int:
             exit_code = 1
         _report_cleanup(root, args.keep, log_path)
     return exit_code
+
+
+#: Set the instant ``run()``'s ``finally`` starts. From that point on a signal
+#: handler returns instead of raising: raising inside the cleanup would abandon
+#: the remaining steps and let ``main()`` report a cleanup that did not happen.
+CLEANUP_STARTED = threading.Event()
+
+
+def begin_cleanup() -> None:
+    """Mark cleanup as started; every later interrupt is swallowed, not raised."""
+    CLEANUP_STARTED.set()
 
 
 def install_sigterm_cleanup() -> None:
@@ -841,7 +857,33 @@ def install_sigterm_cleanup() -> None:
     which signal caused it.
     """
 
-    delivered = False
+    def _swallow(signum: int) -> bool:
+        """True when the handler must return instead of raising.
+
+        Two separate hazards, one answer: a delivery that arrives *while cleanup
+        is already running* must never raise, because raising there abandons the
+        remaining steps of the ``finally`` — the SIGKILL escalation, the
+        backend-contact report and ``remove_root()`` — and ``main()`` would then
+        report a cleanup that did not happen. Repeats are the second case: once
+        a signal has unwound once, another one has nothing left to unwind.
+        """
+        if CLEANUP_STARTED.is_set():
+            print(
+                f"\n(interrupt ignored — cleanup is already running; "
+                f"wait for it to finish, signum={signum})",
+                file=sys.stderr,
+            )
+            return True
+        if delivered[0]:
+            print(
+                f"\n(second interrupt ignored — already unwinding, signum={signum})",
+                file=sys.stderr,
+            )
+            return True
+        delivered[0] = True
+        return False
+
+    delivered = [False]
 
     def _raise_system_exit(signum: int, _frame: object) -> None:
         # Only the FIRST delivery unwinds. Cleanup can sit in a 15 s shutdown
@@ -849,27 +891,13 @@ def install_sigterm_cleanup() -> None:
         # raise again would abandon the rest of the finally — skipping the
         # SIGKILL escalation, the backend-contact report and remove_root() —
         # while main() still reported that everything had been cleaned up.
-        nonlocal delivered
-        if delivered:
-            print(
-                f"\n(second SIGTERM ignored — cleanup is already running; "
-                f"wait for it to finish, signum={signum})",
-                file=sys.stderr,
-            )
+        if _swallow(signum):
             return
-        delivered = True
         raise SystemExit(128 + signum)
 
     def _raise_keyboard_interrupt(signum: int, _frame: object) -> None:
-        nonlocal delivered
-        if delivered:
-            print(
-                f"\n(second interrupt ignored — cleanup is already running; "
-                f"wait for it to finish, signum={signum})",
-                file=sys.stderr,
-            )
+        if _swallow(signum):
             return
-        delivered = True
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _raise_system_exit)
