@@ -1,0 +1,449 @@
+"""Tests for ``scripts/smoke_boot.py``.
+
+The script's job is to boot the app, so the interesting orchestration
+(subprocess, ports, logs) is exercised by running it — that is a manual,
+environment-dependent step and deliberately NOT part of this suite.  What is
+tested here is every decision the script makes *before* and *around* the boot:
+
+* free-port discovery and the production-port refusal,
+* the live-root refusal guard,
+* throwaway-root construction and the config copy (including what is left
+  behind: the secret key store),
+* the child environment (a TLS pair must not survive, an inherited root must not
+  survive),
+* the bounded wait loop, the listener probe and the unauthenticated status
+  probe, against a real stub HTTP server (no Guardian boot),
+* the shutdown verdict and its log tail.
+
+Nothing here touches ``/home/flip/guardian-llmprovider-gateway`` (the live
+checkout), starts the app, or writes outside ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import http.server
+import importlib.util
+import os
+import pathlib
+import signal
+import socket
+import sys
+import threading
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "smoke_boot.py"
+
+_SPEC = importlib.util.spec_from_file_location("smoke_boot", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+smoke = importlib.util.module_from_spec(_SPEC)
+sys.modules.setdefault("smoke_boot", smoke)
+_SPEC.loader.exec_module(smoke)
+
+
+# ── Fixtures ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def fake_repo(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A repo-shaped tree: config yaml, provider yamls and a live key store."""
+    root = tmp_path / "checkout"
+    (root / "config" / "providers").mkdir(parents=True)
+    (root / "config" / "global.settings.yaml").write_text("proxy:\n  port: 11434\n")
+    (root / "config" / "github-copilot-bridge.settings.yaml").write_text("{}\n")
+    (root / "config" / "guardian.keys.yaml").write_text("flip_secret: {name: live}\n")
+    (root / "config" / "providers" / "ai-kvm2-local.settings.yaml").write_text("{}\n")
+    (root / "config" / "providers" / "openrouter.settings.yaml").write_text("{}\n")
+    return root
+
+
+@pytest.fixture
+def stub_server():
+    """A local HTTP server answering 401 on ``/v1/models`` and 200 elsewhere."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            code = 401 if self.path == smoke.MODELS_PATH else 200
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+class FakeClock:
+    """A monotonic clock that only advances when someone sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+# ── Free ports ─────────────────────────────────────────────────────────
+
+
+def test_find_free_port_is_bindable():
+    port = smoke.find_free_port()
+    assert 1024 < port <= 65535
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", port))  # free enough to bind right now
+    finally:
+        probe.close()
+
+
+def test_find_free_port_skips_avoided_ports():
+    first = smoke.find_free_port()
+    second = smoke.find_free_port(avoid=(first,))
+    assert second != first
+
+
+# ── The live-root guard ────────────────────────────────────────────────
+
+
+def test_resolve_inherited_root_absent_and_empty():
+    assert smoke.resolve_inherited_root({}) is None
+    assert smoke.resolve_inherited_root({"GUARDIAN_LLMPROVIDER_GATEWAY_ROOT": ""}) is None
+    assert smoke.resolve_inherited_root(
+        {"GUARDIAN_LLMPROVIDER_GATEWAY_ROOT": "   "}
+    ) is None
+
+
+def test_resolve_inherited_root_returns_path():
+    resolved = smoke.resolve_inherited_root(
+        {"GUARDIAN_LLMPROVIDER_GATEWAY_ROOT": "/tmp/guardian-smoke-x"}
+    )
+    assert resolved == pathlib.Path("/tmp/guardian-smoke-x")
+
+
+def test_root_refusal_accepts_none_and_throwaway(tmp_path: pathlib.Path):
+    live = tmp_path / "live"
+    live.mkdir()
+    throwaway = tmp_path / "guardian-smoke-abc"
+    throwaway.mkdir()
+    assert smoke.root_refusal(None, live_checkout=live) is None
+    assert smoke.root_refusal(throwaway, live_checkout=live) is None
+
+
+def test_root_refusal_rejects_live_root_and_paths_inside_it(tmp_path: pathlib.Path):
+    live = tmp_path / "live"
+    (live / "data" / "capture").mkdir(parents=True)
+    for candidate in (live, live / "data", live / "data" / "capture"):
+        reason = smoke.root_refusal(candidate, live_checkout=live)
+        assert reason is not None
+        # The refusal has to teach the operator why, not just say "no".
+        assert "live installation" in reason
+        assert "data/capture" in reason
+
+
+def test_root_refusal_allows_a_sibling_prefix(tmp_path: pathlib.Path):
+    """``/tmp/live-old`` is not ``/tmp/live``; string prefixes are not paths."""
+    live = tmp_path / "live"
+    live.mkdir()
+    sibling = tmp_path / "live-old"
+    sibling.mkdir()
+    assert smoke.root_refusal(sibling, live_checkout=live) is None
+
+
+# ── Production ports ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("port", sorted(smoke.PRODUCTION_PORTS))
+def test_port_refusal_rejects_production_listener_ports(port: int):
+    reason = smoke.port_refusal(port, 45555)
+    assert reason is not None
+    assert str(port) in reason
+    assert smoke.port_refusal(45555, port) is not None
+
+
+def test_port_refusal_rejects_identical_listener_ports():
+    reason = smoke.port_refusal(45555, 45555)
+    assert reason is not None
+    assert "collide" in reason
+
+
+def test_port_refusal_accepts_free_distinct_ports():
+    assert smoke.port_refusal(45555, 45556) is None
+
+
+# ── Throwaway root and config copy ─────────────────────────────────────
+
+
+def test_make_temp_root_builds_subdirs_and_copies_config(fake_repo, tmp_path):
+    root, copied = smoke.make_temp_root(fake_repo, parent=tmp_path)
+    try:
+        for sub in smoke.ROOT_SUBDIRS:
+            assert (root / sub).is_dir()
+        assert sorted(copied) == [
+            "github-copilot-bridge.settings.yaml",
+            "global.settings.yaml",
+            "providers/ai-kvm2-local.settings.yaml",
+            "providers/openrouter.settings.yaml",
+        ]
+        assert (root / "config" / "global.settings.yaml").read_text().startswith("proxy:")
+        assert (root / "config" / "providers" / "openrouter.settings.yaml").exists()
+    finally:
+        smoke.remove_root(root)
+
+
+def test_make_temp_root_never_copies_the_live_key_store(fake_repo, tmp_path):
+    root, copied = smoke.make_temp_root(fake_repo, parent=tmp_path)
+    try:
+        assert "guardian.keys.yaml" not in copied
+        assert not (root / "config" / "guardian.keys.yaml").exists()
+        # ... and the source is untouched: it belongs to the live installation.
+        assert (fake_repo / "config" / "guardian.keys.yaml").exists()
+    finally:
+        smoke.remove_root(root)
+
+
+def test_make_temp_root_uses_mkdtemp_naming(fake_repo, tmp_path):
+    root, _ = smoke.make_temp_root(fake_repo, parent=tmp_path)
+    try:
+        assert root.name.startswith(smoke.ROOT_PREFIX)
+        assert root.parent == tmp_path
+    finally:
+        smoke.remove_root(root)
+
+
+def test_copy_config_reports_nothing_when_the_repo_has_no_config(tmp_path):
+    empty = tmp_path / "empty-checkout"
+    (empty / "config").mkdir(parents=True)
+    target = tmp_path / "target"
+    (target / "providers").mkdir(parents=True)
+    assert smoke.copy_config(empty, target) == []
+
+
+# ── Child environment ──────────────────────────────────────────────────
+
+
+def test_child_environment_points_every_path_into_the_root(tmp_path):
+    root = tmp_path / "guardian-smoke-xyz"
+    repo = tmp_path / "checkout"
+    env = smoke.child_environment(root, repo, 45555, 45556, base={})
+    assert env["GUARDIAN_LLMPROVIDER_GATEWAY_ROOT"] == str(root)
+    assert env["GUARDIAN_PROXY_HOST"] == "127.0.0.1"
+    assert env["GUARDIAN_PROXY_PORT"] == "45555"
+    assert env["GUARDIAN_UI_PORT"] == "45556"
+    assert env["GUARDIAN_LLMPROVIDER_GATEWAY_SLOTS_DIR"] == str(root / "slots")
+    assert env["MODELS_DIR"] == str(root / "models")
+    assert env["GUARDIAN_STARTUP_ADOPT_ONLY"] == "1"
+    assert env["PYTHONPATH"] == str(repo)
+
+
+def test_child_environment_strips_the_tls_pair(tmp_path):
+    """A TLS pair outranks the plain-HTTP overrides, so it must not survive."""
+    base = {name: f"/tmp/{name.lower()}" for name in smoke.TLS_ENV_NAMES}
+    env = smoke.child_environment(tmp_path / "root", tmp_path / "repo", 1, 2, base=base)
+    for name in smoke.TLS_ENV_NAMES:
+        assert name not in env
+
+
+def test_child_environment_replaces_an_inherited_live_root(tmp_path):
+    live = tmp_path / "live"
+    root = tmp_path / "guardian-smoke-xyz"
+    env = smoke.child_environment(
+        root, tmp_path / "repo", 45555, 45556,
+        base={"GUARDIAN_LLMPROVIDER_GATEWAY_ROOT": str(live)},
+    )
+    assert env["GUARDIAN_LLMPROVIDER_GATEWAY_ROOT"] == str(root)
+
+
+def test_child_environment_prepends_the_code_root_to_pythonpath(tmp_path):
+    env = smoke.child_environment(
+        tmp_path / "root", tmp_path / "repo", 1, 2,
+        base={"PYTHONPATH": "/somewhere/else"},
+    )
+    assert env["PYTHONPATH"] == f"{tmp_path / 'repo'}{os.pathsep}/somewhere/else"
+
+
+# ── Interpreter preflight ──────────────────────────────────────────────
+
+
+def test_missing_modules_reports_only_absent_names():
+    def finder(name: str) -> object | None:
+        return None if name == "uvicorn" else object()
+
+    assert smoke.missing_modules(("uvicorn", "fastapi"), finder=finder) == ["uvicorn"]
+    assert smoke.missing_modules(("fastapi",), finder=finder) == []
+
+
+# ── The bounded wait ───────────────────────────────────────────────────
+
+
+def test_wait_until_returns_ready_immediately():
+    clock = FakeClock()
+    outcome, elapsed = smoke.wait_until(
+        lambda: smoke.READY, 5.0, clock=clock.monotonic, sleep=clock.sleep
+    )
+    assert outcome == smoke.READY
+    assert elapsed == 0.0
+
+
+def test_wait_until_reports_a_dead_child_without_waiting():
+    clock = FakeClock()
+    outcome, _ = smoke.wait_until(
+        lambda: smoke.CHILD_EXITED, 5.0, clock=clock.monotonic, sleep=clock.sleep
+    )
+    assert outcome == smoke.CHILD_EXITED
+
+
+def test_wait_until_times_out_instead_of_hanging():
+    clock = FakeClock()
+    calls = []
+
+    def never_ready() -> None:
+        calls.append(clock.now)
+        return None
+
+    outcome, elapsed = smoke.wait_until(
+        never_ready, 0.5, clock=clock.monotonic, sleep=clock.sleep, poll_interval_s=0.1
+    )
+    assert outcome == smoke.TIMEOUT
+    assert elapsed >= 0.5
+    assert len(calls) > 1  # it retried instead of giving up on the first miss
+
+
+def test_wait_until_stops_at_the_deadline(tmp_path):
+    """The last sleep is clamped, so the loop cannot overrun the timeout."""
+    clock = FakeClock()
+    smoke.wait_until(
+        lambda: None, 0.25, clock=clock.monotonic, sleep=clock.sleep, poll_interval_s=1.0
+    )
+    assert clock.now == pytest.approx(0.25)
+
+
+# ── Listener probe ─────────────────────────────────────────────────────
+
+
+def test_listener_probe_reports_ready_on_a_listening_socket():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        port = listener.getsockname()[1]
+        probe = smoke.listener_probe(port, is_child_alive=lambda: True)
+        assert probe() == smoke.READY
+    finally:
+        listener.close()
+
+
+def test_listener_probe_distinguishes_closed_port_from_dead_child():
+    port = smoke.find_free_port()
+    assert smoke.listener_probe(port, is_child_alive=lambda: True)() is None
+    assert smoke.listener_probe(port, is_child_alive=lambda: False)() == smoke.CHILD_EXITED
+
+
+# ── The unauthenticated status probe ───────────────────────────────────
+
+
+def test_http_status_reads_401_from_the_stub(stub_server):
+    assert smoke.http_status(smoke.MODELS_PATH, stub_server) == 401
+
+
+def test_http_status_reads_a_non_401_answer(stub_server):
+    assert smoke.http_status("/healthz", stub_server) == 200
+
+
+def test_http_status_raises_on_a_closed_port():
+    port = smoke.find_free_port()
+    with pytest.raises(OSError):
+        smoke.http_status(smoke.MODELS_PATH, port, timeout_s=2.0)
+
+
+# ── Shutdown verdict and log tail ──────────────────────────────────────
+
+
+@pytest.mark.parametrize("returncode", smoke.GRACEFUL_RETURNCODES)
+def test_shutdown_verdict_accepts_the_graceful_paths(returncode: int):
+    log = f"INFO:     {smoke.GRACEFUL_MARKER}.\nINFO:     Finished server process\n"
+    clean, detail = smoke.shutdown_verdict(returncode, log)
+    assert clean is True
+    assert str(returncode) in detail
+
+
+def test_shutdown_verdict_rejects_a_missing_marker():
+    clean, detail = smoke.shutdown_verdict(-signal.SIGTERM, "boot failed\n")
+    assert clean is False
+    assert "graceful shutdown marker" in detail
+
+
+def test_shutdown_verdict_rejects_an_unexpected_exit_code():
+    clean, detail = smoke.shutdown_verdict(1, f"INFO:     {smoke.GRACEFUL_MARKER}.\n")
+    assert clean is False
+    assert "rc=1" in detail
+
+
+def test_log_tail_returns_the_last_lines(tmp_path):
+    log = tmp_path / "child.log"
+    log.write_text("one\ntwo\nthree\n")
+    assert smoke.log_tail(log, lines=2) == "two\nthree"
+
+
+def test_log_tail_of_a_missing_file_is_empty(tmp_path):
+    assert smoke.log_tail(tmp_path / "nope.log") == ""
+
+
+def test_remove_root_removes_and_reports(tmp_path):
+    root = tmp_path / "guardian-smoke-gone"
+    root.mkdir()
+    (root / "config").mkdir()
+    assert smoke.remove_root(root) is None
+    assert not root.exists()
+
+
+# ── Operator-facing output and the parser ──────────────────────────────
+
+
+def test_check_line_format_matches_the_restart_gate():
+    assert smoke.check_line(smoke.PASS, "boot", "listening") == "[PASS] boot — listening"
+
+
+def test_format_seconds():
+    assert smoke.format_seconds(1.234) == "1.2s"
+
+
+def test_parser_defaults():
+    args = smoke.build_parser().parse_args([])
+    assert args.timeout == smoke.DEFAULT_TIMEOUT_S
+    assert args.port is None
+    assert args.ui_port is None
+    assert args.keep is False
+
+
+def test_parser_accepts_the_documented_flags():
+    args = smoke.build_parser().parse_args(
+        ["--timeout", "12.5", "--port", "45555", "--ui-port", "45556", "--keep"]
+    )
+    assert (args.timeout, args.port, args.ui_port, args.keep) == (12.5, 45555, 45556, True)
+
+
+def test_main_refuses_an_inherited_live_root(monkeypatch, capsys):
+    """Exit 2 before any port or temp root exists: nothing is started."""
+    monkeypatch.setenv("GUARDIAN_LLMPROVIDER_GATEWAY_ROOT", str(smoke.LIVE_CHECKOUT))
+    assert smoke.main([]) == 2
+    assert "REFUSED" in capsys.readouterr().out
+
+
+def test_main_refuses_a_production_port(capsys):
+    assert smoke.main(["--port", "11434"]) == 2
+    out = capsys.readouterr().out
+    assert "REFUSED" in out
+    assert "port 11434" in out
