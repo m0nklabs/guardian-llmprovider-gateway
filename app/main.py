@@ -350,6 +350,23 @@ async def refresh_cloud_catalog_ui(_client_id: str = Depends(verify_api_key)):
     return await _admin_api.refresh_cloud_catalog(_client_id)
 
 
+def _port_from_env(raw: str | None, name: str, default: int) -> int:
+    """Parse a listener port from the environment.
+
+    ``None`` means "unset" and yields ``default``; anything else must be a valid
+    TCP port or startup fails loudly instead of binding something unintended.
+    """
+    if raw is None:
+        return default
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a valid TCP port") from exc
+    if not 1 <= port <= 65535:
+        raise RuntimeError(f"{name} must be between 1 and 65535")
+    return port
+
+
 class GuardianService:
     def __init__(self):
         self.scheduler = SchedulerManager()
@@ -374,6 +391,18 @@ class GuardianService:
                 raise RuntimeError("GUARDIAN_TLS_PORT must be a valid TCP port") from exc
             if not 1 <= proxy_port <= 65535:
                 raise RuntimeError("GUARDIAN_TLS_PORT must be between 1 and 65535")
+        else:
+            # Plain-HTTP listener: env-overridable so a staging instance, a
+            # blue/green restart or a smoke test never has to claim the
+            # production port. This mirrors GUARDIAN_UI_PORT, which got the
+            # same override for the same reason; TLS above keeps its own pair
+            # and is deliberately untouched by these.
+            proxy_host = os.environ.get("GUARDIAN_PROXY_HOST", proxy_host).strip()
+            if not proxy_host:
+                raise RuntimeError("GUARDIAN_PROXY_HOST must not be empty")
+            proxy_port = _port_from_env(
+                os.environ.get("GUARDIAN_PROXY_PORT"), "GUARDIAN_PROXY_PORT", proxy_port
+            )
 
         proxy_config_options = {
             "host": proxy_host,
@@ -392,13 +421,9 @@ class GuardianService:
 
         # Dashboard/UI listener: 11437 by default, env-overridable so a test or
         # parallel instance never has to fight the production port.
-        ui_port_value = os.environ.get("GUARDIAN_UI_PORT", "11437")
-        try:
-            self.ui_port = int(ui_port_value)
-        except ValueError as exc:
-            raise RuntimeError("GUARDIAN_UI_PORT must be a valid TCP port") from exc
-        if not 1 <= self.ui_port <= 65535:
-            raise RuntimeError("GUARDIAN_UI_PORT must be between 1 and 65535")
+        self.ui_port = _port_from_env(
+            os.environ.get("GUARDIAN_UI_PORT"), "GUARDIAN_UI_PORT", 11437
+        )
 
         self.scheduler_task = None
         self.proxy_task = None

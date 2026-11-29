@@ -102,6 +102,14 @@ TLS environment variables: `GUARDIAN_TLS_CERTFILE` + `GUARDIAN_TLS_KEYFILE`
 uses `127.0.0.1`), `GUARDIAN_TLS_PORT` (default 11434, production 11435),
 `GUARDIAN_UI_PORT` (dashboard, default 11437).
 
+Plain-HTTP listener overrides — `GUARDIAN_PROXY_HOST` (default `0.0.0.0`) and
+`GUARDIAN_PROXY_PORT` (default 11434). They exist so a staging instance, a
+blue/green restart or an end-to-end smoke test can run beside the production
+listener instead of claiming port 11434; the dashboard has had the equivalent
+`GUARDIAN_UI_PORT` from the start. TLS takes precedence: when
+`GUARDIAN_TLS_CERTFILE`/`GUARDIAN_TLS_KEYFILE` are set, `GUARDIAN_TLS_HOST` and
+`GUARDIAN_TLS_PORT` decide the listener and the plain overrides are ignored.
+
 ## Verify
 
 ```bash
