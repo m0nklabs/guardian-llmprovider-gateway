@@ -177,8 +177,10 @@ Two things to remember when it misbehaves:
   match the segment it names, the run prints a `[SKIP]` line naming both hashes,
   archives the segment anyway (its copy is verified on both sides), leaves the
   stale sidecar in `data/capture` as evidence and records `stale_sidecar=<n>` in
-  `ARCHIVE.log`. It never travels into the archive, so `sha256sum -c` over the
-  archive stays meaningful.
+  `ARCHIVE.log` (that counter includes a sidecar whose archive copy failed to
+  verify). It never travels into the archive, so `sha256sum -c` over the archive
+  stays meaningful — the manifest lists every archived file, not just the ones the
+  last run had to copy.
 
 Check what a run would do before it does it — the dry-run prints every eligible
 segment with its age in days and writes nothing at all:

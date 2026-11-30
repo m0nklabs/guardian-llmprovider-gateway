@@ -716,6 +716,161 @@ def test_single_sidecar_travels_with_its_segment(sandbox: Sandbox) -> None:
     )
 
 
+def test_dry_run_reports_the_real_remaining_work(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    """After an interrupted run the dry-run must not claim it would copy everything.
+
+    The operator decides on these numbers, so they have to be the plan's: what is
+    still missing, not the whole frozen backlog (and identical to the free-space
+    line further up the run).
+    """
+    made = _interrupted_run_fixture(sandbox, count=3)
+
+    assert sandbox.archiver(dry_run=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "[SKIP] dry-run: 1 of 3 segment(s) to copy (2 already present)" in output
+    assert output.count("would copy guardian_capture_") == 1
+    assert "would skip guardian_capture_1700000000_0.jsonl.gz — already archived" in output
+    # The free-space line and the copy line must agree.
+    remaining = [
+        segment for name, segment in made.items() if not (sandbox.dest / name).exists()
+    ]
+    assert len(remaining) == 1
+    pending = remaining[0].stat().st_size + remaining[0].with_suffix(".sha256").stat().st_size
+    sandbox.free = 10**12
+    capsys.readouterr()
+    assert sandbox.archiver(dry_run=True).run() == archive.EXIT_OK
+    assert f"{pending} byte(s) to copy for 1 of 3 segment(s) (2 already archived)" in capsys.readouterr().out
+
+
+def test_sidecar_copy_defect_is_reported_not_fatal(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A corrupted *sidecar* copy is metadata damage: report it, keep the source
+    sidecar, keep it out of the manifest — but never hold a verified segment back."""
+    made = populate(sandbox)
+    original = archive.Archiver._copy_one
+
+    def corrupt_sidecars(self, source, target):
+        original(self, source, target)
+        if str(source).endswith(".sha256"):
+            pathlib.Path(target).write_bytes(b"corrupted sidecar")
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", corrupt_sidecars)
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "does not match the source sidecar — not registered in SHA256SUMS" in output
+    assert archiver.outcome.stale_sidecars == 2
+    assert not made["a"].exists() and not made["b"].exists(), "segments still archived"
+    entries = sums_entries(sandbox)
+    assert set(entries) == {made["a"].name, made["b"].name}, "only segments registered"
+    assert made["a"].with_suffix(".sha256").exists(), "the source sidecar is kept"
+
+
+# ── The sidecar name is the producer's, not ours ───────────────────────
+
+
+def test_sidecar_naming_matches_the_real_producer(sandbox: Sandbox) -> None:
+    """Pin the convention against ``app/capture/wal_writer.py``, not our own helper.
+
+    ``make_sidecar()`` builds fixtures with the same call the script uses, so it
+    could never catch a mismatch with the real writer.  This test runs the
+    producer's own ``_write_sidecar`` (with a duck-typed ``self``) and then demands
+    that :func:`select_candidates` pairs the file it produced with the segment.
+    """
+    import types
+
+    from app.capture.wal_writer import CaptureWALWriter
+
+    class ProducerStandIn:
+        """Duck-typed ``self``: only the two attributes ``_write_sidecar`` touches."""
+
+        _config = types.SimpleNamespace(file_mode=0o640)
+
+        def _compute_file_checksum(self, path: pathlib.Path) -> str:
+            return CaptureWALWriter._compute_file_checksum(self, path)
+
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    digest = CaptureWALWriter._write_sidecar(ProducerStandIn(), segment)
+
+    produced = segment.with_suffix(".sha256")
+    assert produced.is_file(), "the producer writes <segment>.jsonl.sha256"
+    assert produced.name == "guardian_capture_1700000000_1.jsonl.sha256"
+    assert not segment.with_name(segment.name + ".sha256").exists(), (
+        "the producer does not append .sha256 to the whole segment name"
+    )
+    assert produced.read_text(encoding="utf-8").strip() == f"{digest}  {segment.name}"
+    assert digest == hashlib.sha256(segment.read_bytes()).hexdigest()
+
+    scan = archive.select_candidates(sandbox.source, now=NOW)
+    assert len(scan.candidates) == 1
+    assert scan.candidates[0].sidecar == produced, "the script finds the producer's file"
+
+
+# ── The manifest must cover everything the run takes responsibility for ──
+
+
+def test_manifest_covers_files_that_were_already_archived(sandbox: Sandbox) -> None:
+    """A rerun after an interrupted run must register what it did not have to copy.
+
+    Regression: `_verify_all()` skipped a sidecar that was already identical in the
+    archive (`if not transfer.copy_sidecar ... continue`), so it never reached
+    `_dest_hashes` and `_update_manifest()` never wrote it.  A run killed between
+    copying and recording therefore left those sidecars permanently outside
+    `SHA256SUMS` — `sha256sum -c` would never look at them while the audit line
+    still said `result=ok`.
+    """
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    for key in ("a", "b"):  # segment AND sidecar already archived, as a killed run leaves them
+        shutil.copy2(made[key], sandbox.dest / made[key].name)
+        shutil.copy2(
+            made[key].with_suffix(".sha256"),
+            sandbox.dest / made[key].with_suffix(".sha256").name,
+        )
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    assert archiver.outcome.files_skipped == 2
+
+    entries = sums_entries(sandbox)
+    expected = set()
+    for key in ("a", "b"):
+        expected.add(made[key].name)
+        expected.add(made[key].with_suffix(".sha256").name)
+    assert set(entries) == expected, "every archived file is in the manifest"
+
+    # ...and the manifest really verifies, file by file.
+    for name, digest in entries.items():
+        assert hashlib.sha256((sandbox.dest / name).read_bytes()).hexdigest() == digest
+    assert not made["a"].exists() and not made["b"].exists()
+
+
+def test_a_manifest_written_by_an_interrupted_run_is_completed(sandbox: Sandbox) -> None:
+    """A pre-existing manifest that misses entries gets them added, not replaced."""
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    for key in ("a", "b"):
+        shutil.copy2(made[key], sandbox.dest / made[key].name)
+        shutil.copy2(
+            made[key].with_suffix(".sha256"),
+            sandbox.dest / made[key].with_suffix(".sha256").name,
+        )
+    only_segment = hashlib.sha256((sandbox.dest / made["a"].name).read_bytes()).hexdigest()
+    (sandbox.dest / archive.SUMS_NAME).write_text(
+        f"{only_segment}  {made['a'].name}\n", encoding="utf-8"
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    entries = sums_entries(sandbox)
+    assert len(entries) == 4
+    assert made["a"].with_suffix(".sha256").name in entries
+
+
 # ── Verify failures keep the source ────────────────────────────────────
 
 

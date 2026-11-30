@@ -801,16 +801,12 @@ class Archiver:
             self._line(SKIP, "deletion withheld: nothing is ever deleted unverified")
             self._record("delete", SKIP)
             return self._finish(self._record_run())
-        pending = sum(transfer.bytes_needed for transfer in self._transfers)
-        already = sum(
-            1 for transfer in self._transfers if not transfer.copy_segment
-        )
+        to_copy, already, pending = self._plan_totals()
         needed = pending + self.margin_bytes
         free = self._free_bytes(self._mount_root if self._mount_root else self.dest)
         scope = (
-            f"{pending} byte(s) to copy for "
-            f"{len(self._transfers) - already} of {len(self._transfers)} segment(s) "
-            f"({already} already archived) + {self.margin_bytes} margin"
+            f"{pending} byte(s) to copy for {to_copy} of {len(self._transfers)} "
+            f"segment(s) ({already} already archived) + {self.margin_bytes} margin"
         )
         if self._transfers and free < needed:
             self._line(FAIL, f"{free} byte(s) free on the target, {needed} needed ({scope})")
@@ -834,10 +830,11 @@ class Archiver:
             self._line(FAIL, "copy failed for: " + ", ".join(copy_failures))
             self._record("copy", FAIL)
         elif self.dry_run:
+            to_copy, already, pending = self._plan_totals()
             self._line(
                 SKIP,
-                f"dry-run: would copy {len(scan.candidates)} segment(s), "
-                f"{scan.total_bytes} byte(s) to {self.dest}",
+                f"dry-run: {to_copy} of {len(self._transfers)} segment(s) to copy "
+                f"({already} already present), {pending} byte(s) to {self.dest}",
             )
             self._record("copy", SKIP)
         else:
@@ -854,21 +851,26 @@ class Archiver:
 
         # 7. verify
         self._step("7/9 verify SHA-256 on both sides")
-        mismatches, sidecar_mismatches = self._verify_all()
-        if copy_failures or mismatches or sidecar_mismatches:
+        mismatches, sidecar_defects = self._verify_all()
+        for name in sidecar_defects:
+            # Metadata, not data: reported, kept out of the manifest, never deleted
+            # from the source, and it must not hold a verified segment hostage.
+            self.outcome.stale_sidecars += 1
+            self._line(
+                SKIP,
+                f"{name}: archive copy does not match the source sidecar — not "
+                "registered in SHA256SUMS, source sidecar kept",
+            )
+        if copy_failures or mismatches:
             for name in copy_failures:
                 self._line(FAIL, f"{name}: copy failed — source kept")
             for name in mismatches:
                 self._line(FAIL, f"{name}: SHA-256 differs between source and archive")
-            for name in sidecar_mismatches:
-                self._line(FAIL, f"{name}: .sha256 sidecar disagrees — segment kept")
             self._record("verify", FAIL)
             self.outcome.result = (
                 RESULT_COPY_FAILED if copy_failures else RESULT_VERIFY_FAILED
             )
-            self.outcome.failures = tuple(
-                copy_failures + mismatches + sidecar_mismatches
-            )
+            self.outcome.failures = tuple(copy_failures + mismatches)
             self._line(SKIP, "deletion withheld: nothing is ever deleted unverified")
             self._record("delete", SKIP)
             return self._finish(self._record_run())
@@ -883,7 +885,8 @@ class Archiver:
             self._line(
                 PASS,
                 f"{len(scan.candidates)}/{len(scan.candidates)} segment(s) verified "
-                "identical on both sides",
+                f"identical on both sides; {len(self._dest_hashes)} file(s) "
+                "registered in the manifest",
             )
             self._record("verify", PASS)
 
@@ -892,14 +895,17 @@ class Archiver:
         if self.dry_run:
             for candidate in scan.candidates:
                 self._detail(f"would delete {candidate.name}")
+            freed = self._freed_if_deleted()
+            to_copy, already, pending = self._plan_totals()
             self._line(
                 SKIP,
                 f"dry-run: would delete {len(scan.candidates)} segment(s), freeing "
-                f"{scan.total_bytes} byte(s)",
+                f"{freed} byte(s)",
             )
             self._record("delete", SKIP)
             self.outcome.files_moved = len(scan.candidates)
-            self.outcome.bytes_moved = scan.total_bytes
+            self.outcome.bytes_moved = pending
+            self.outcome.bytes_freed = freed
             self._step("9/9 record")
             self._line(SKIP, f"dry-run: would append to {self.dest / LOG_NAME}")
             self._record("record", SKIP)
@@ -1030,15 +1036,60 @@ class Archiver:
         self._transfers = tuple(transfers)
         return failures
 
+    def _stale_sidecar_line(self, transfer: Transfer) -> None:
+        """Report a stale writer registration; counted once per segment."""
+        candidate = transfer.candidate
+        self.outcome.stale_sidecars += 1
+        recorded = (
+            read_sidecar_digest(candidate.sidecar) if candidate.sidecar else ""
+        )
+        self._line(
+            SKIP,
+            f"{candidate.name}: the .sha256 sidecar records {recorded[:16]}… but the "
+            f"segment hashes to {transfer.source_digest[:16]}… — sidecar neither "
+            "archived nor deleted (the segment itself is verified on both sides "
+            "before it is removed)",
+        )
+
+    def _plan_totals(self) -> tuple[int, int, int]:
+        """``(segments_to_copy, already_present, bytes_to_write)`` from the plan."""
+        to_copy = sum(1 for transfer in self._transfers if transfer.copy_segment)
+        pending = sum(transfer.bytes_needed for transfer in self._transfers)
+        return to_copy, len(self._transfers) - to_copy, pending
+
+    def _freed_if_deleted(self) -> int:
+        """Bytes a real run would free: verified segments plus their usable sidecars."""
+        freed = 0
+        for transfer in self._transfers:
+            freed += transfer.candidate.size
+            if transfer.candidate.sidecar is not None and not transfer.sidecar_stale:
+                freed += transfer.candidate.sidecar_size
+        return freed
+
     def _copy_all(self) -> list[str]:
         """Copy whatever the plan says is still missing; return failures."""
         failures: list[str] = []
         if self.dry_run:
+            # Same plan as a real run: only what is actually missing is "copied",
+            # so the numbers an operator plans on cannot overstate the backlog.
             for transfer in self._transfers:
                 candidate = transfer.candidate
+                if transfer.sidecar_stale:
+                    self._stale_sidecar_line(transfer)
+                if not transfer.copy_segment:
+                    self._detail(
+                        f"would skip {candidate.name} — already archived with a "
+                        f"matching hash ({candidate.age_days:.2f} day(s) old)"
+                    )
+                    continue
                 self._detail(
-                    f"would copy {candidate.name} ({candidate.total_bytes} bytes, "
+                    f"would copy {candidate.name} ({candidate.size} bytes, "
                     f"{candidate.age_days:.2f} day(s) old)"
+                    + (
+                        " + its .sha256 sidecar"
+                        if transfer.copy_sidecar
+                        else ""
+                    )
                 )
             return failures
 
@@ -1051,15 +1102,7 @@ class Archiver:
         for transfer in self._transfers:
             candidate = transfer.candidate
             if transfer.sidecar_stale:
-                self._line(
-                    SKIP,
-                    f"{candidate.name}: the .sha256 sidecar records "
-                    f"{read_sidecar_digest(candidate.sidecar or candidate.path)[:16]}… "
-                    f"but the segment hashes to {transfer.source_digest[:16]}… — sidecar "
-                    "neither archived nor deleted (the segment itself is verified "
-                    "on both sides before it is removed)",
-                )
-                self.outcome.stale_sidecars += 1
+                self._stale_sidecar_line(transfer)
 
             if not transfer.copy_segment:
                 self._detail(
@@ -1090,43 +1133,50 @@ class Archiver:
     # ── step 7: verify ─────────────────────────────────────────────────
 
     def _verify_all(self) -> tuple[list[str], list[str]]:
-        """Verify every frozen candidate; return ``(hash_mismatches, sidecar)``.
+        """Verify every file this run takes responsibility for.
 
-        The **segment** is what gets verified: its SHA-256 is recomputed on the
-        destination and must equal the source digest measured during planning.
-        That equality — not the writer's sidecar — is what authorises deleting the
-        source copy.  The sidecar is checked too when it was copied, but a sidecar
-        that disagrees with the bytes it describes is a pre-existing defect in the
-        capture tree, reported in the copy step and left in place; it must not
-        wedge an unattended run, and it is never copied into the archive.
+        Returns ``(segment_mismatches, sidecar_defects)``.
+
+        The **segment** is what authorises a delete: its SHA-256 is recomputed on
+        the destination and must equal the source digest measured during planning.
+        That happens *unconditionally*, including for a segment that was already in
+        the archive before this run — otherwise the manifest would silently cover
+        only what this particular run had to copy, and a run killed between copying
+        and recording would leave the skipped files permanently outside
+        ``SHA256SUMS`` while the audit line still said ``result=ok``.
+
+        Sidecars are metadata *about* a segment, so their defects are reported and
+        kept out of the manifest instead of withholding a verified segment's
+        deletion: a stale registration (the writer's digest does not describe the
+        bytes) and an archive copy that differs from its source sidecar are both
+        surfaced, never registered, and never deleted from the source.  Every other
+        sidecar is hashed and registered even when it did not need copying — they
+        are ~100 bytes, and a complete manifest is the point.
         """
-        mismatches: list[str] = []
-        sidecar_mismatches: list[str] = []
+        segment_mismatches: list[str] = []
+        sidecar_defects: list[str] = []
         if self.dry_run:
             for transfer in self._transfers:
-                self._detail(
-                    f"would verify {transfer.candidate.name} on both sides"
-                )
-            return mismatches, sidecar_mismatches
+                self._detail(f"would verify {transfer.candidate.name} on both sides")
+            return segment_mismatches, sidecar_defects
 
         for transfer in self._transfers:
             candidate = transfer.candidate
-            expected = self._source_hashes.get(candidate.name)
-            if expected is None:
-                continue  # planning already reported this file
             target = self._dest_path(candidate.name)
             try:
                 actual = sha256_file(target)
             except OSError as exc:
                 self._detail(f"{candidate.name}: archive copy unreadable ({exc})")
-                mismatches.append(candidate.name)
+                segment_mismatches.append(candidate.name)
                 continue
-            if actual != expected:
-                mismatches.append(candidate.name)
+            if actual != transfer.source_digest:
+                segment_mismatches.append(candidate.name)
                 continue
+            # Registered whether or not this run had to copy it: the manifest
+            # describes the archive, not this run's work.
             self._dest_hashes[candidate.name] = actual
 
-            if not transfer.copy_sidecar or candidate.sidecar is None:
+            if candidate.sidecar is None or transfer.sidecar_stale:
                 continue
             sidecar_target = self._dest_path(candidate.sidecar.name)
             try:
@@ -1134,13 +1184,13 @@ class Archiver:
                 dest_digest = sha256_file(sidecar_target)
             except OSError as exc:
                 self._detail(f"{candidate.sidecar.name}: unreadable ({exc})")
-                sidecar_mismatches.append(candidate.sidecar.name)
+                sidecar_defects.append(candidate.sidecar.name)
                 continue
             if dest_digest != source_digest:
-                sidecar_mismatches.append(candidate.sidecar.name)
+                sidecar_defects.append(candidate.sidecar.name)
                 continue
             self._dest_hashes[candidate.sidecar.name] = dest_digest
-        return mismatches, sidecar_mismatches
+        return segment_mismatches, sidecar_defects
 
     # ── step 8: delete ─────────────────────────────────────────────────
 
@@ -1178,6 +1228,14 @@ class Archiver:
             deleted += 1
 
             if candidate.sidecar is None or transfer.sidecar_stale:
+                continue
+            if candidate.sidecar.name not in self._dest_hashes:
+                # Its archive copy did not verify (see the step 7 [SKIP] line), so
+                # the source sidecar is the only trustworthy registration left.
+                self._detail(
+                    f"{candidate.sidecar.name}: archive copy unverified — source "
+                    "sidecar kept"
+                )
                 continue
             if not self._deletable(candidate.sidecar, source_real):
                 self._detail(f"{candidate.sidecar.name}: no longer a regular file — kept")

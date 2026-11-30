@@ -182,11 +182,14 @@ What a run guarantees, in order:
 * **Delete only what verified**, re-checked as a regular file inside the source
   directory. A segment's `.sha256` sidecar travels with it.
 * **One audit line per run** in `<dest>/ARCHIVE.log` and a reconciled, sorted
-  `<dest>/SHA256SUMS`.
+  `<dest>/SHA256SUMS` that covers **every** file in the archive — including the
+  ones this run did not have to copy — so `sha256sum -c` there always means what
+  it looks like. A rerun after an interrupted run completes the manifest instead
+  of covering only its own work.
 * A `.sha256` sidecar that disagrees with the segment it names (a stale writer
-  registration, e.g. `guardian_capture_1788307867_137`) is reported with a
-  `[SKIP]` line, is never copied into the archive and never deleted, and does not
-  stop the run: the segment is still deleted only after its own copy verifies on
+  registration, e.g. `guardian_capture_1788307867_137`) — or whose archive copy
+  does not verify — is reported with a `[SKIP]` line, is kept out of the manifest,
+  is never deleted from the source, and does not stop the run: the segment is still deleted only after its own copy verifies on
   both sides, and the audit line records `stale_sidecar=<n>`.
 
 Exit codes: `0` archived or nothing to do, `1` copy/verify/delete failure
