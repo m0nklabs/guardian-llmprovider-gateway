@@ -2009,7 +2009,9 @@ def test_backfill_classify_handles_missing_and_present_files() -> None:
     assert present.copy is False, "an idempotent rerun copies nothing"
     assert present.deleted is True, "but the local duplicate may go"
 
-    bad_copy = backfill.classify(
+    # A wrong archive copy is repaired from a good local source, not turned into a
+    # permanent failure: a half-written file must not need a human with `rm`.
+    repairable = backfill.classify(
         _reference(digest),
         local_present=True,
         local_digest=digest,
@@ -2017,7 +2019,22 @@ def test_backfill_classify_handles_missing_and_present_files() -> None:
         archive_digest="c" * 64,
         protected=False,
     )
-    assert bad_copy.action == backfill.FAILED
+    assert repairable.action == backfill.MOVE
+    assert repairable.copy is True, "the bad copy is replaced"
+    assert "does not match" in repairable.reason
+
+    # ...but with no local source there is nothing to restore it from.
+    unrepairable = backfill.classify(
+        _reference(digest),
+        local_present=False,
+        local_digest="",
+        archive_present=True,
+        archive_digest="c" * 64,
+        protected=False,
+    )
+    assert unrepairable.action == backfill.FAILED
+    assert unrepairable.copy is False
+    assert "no local source" in unrepairable.reason
 
     no_digest = backfill.classify(
         _reference(""),
@@ -2205,3 +2222,125 @@ def test_backfill_never_deletes_when_a_local_segment_is_unreadable(sandbox: Sand
     assert "no media deleted in this run" in (
         sandbox.dest / backfill.BACKFILL_LOG
     ).read_text(encoding="utf-8") or made["req-old_1.png"].is_file()
+
+
+# ── The manifest may only contain what verification proved ────────────
+#
+# Regression (review finding on #154): `_record_run` built the manifest lines from
+# every MOVE/KEEP/PRESENT *decision*, and a decision keeps its action when its copy
+# or its verification failed.  So an unverified `media/<name>` digest reached
+# `<archive>/SHA256SUMS` while the file was missing or hashed differently — which
+# breaks `sha256sum -c` and, with a half-written file left behind by an interrupted
+# copy (ENOSPC, a kill), parks every later run in FAILED until a human deletes it.
+
+
+def sha256sum_check(directory: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    """Verify every manifest line the way an operator would."""
+    return subprocess.run(
+        ["sha256sum", "-c", archive.SUMS_NAME],
+        cwd=str(directory),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_backfill_failed_copy_leaves_no_manifest_line(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy that fails must not be registered, and the manifest must stay clean."""
+    made = backfill_fixture(sandbox)
+    original = backfill.Backfill._copy_one
+
+    def failing_copy(self, source, target):
+        if pathlib.Path(source) == made["req-old_1.png"]:
+            raise OSError("no space left on device (simulated)")
+        return original(self, source, target)
+
+    monkeypatch.setattr(backfill.Backfill, "_copy_one", failing_copy)
+    tool = sandbox.backfill()
+    code = tool.run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert made["req-old_1.png"].is_file(), "a failed copy keeps its source"
+    entries = sums_entries(sandbox)
+    assert "media/req-old_1.png" not in entries, "an unverified copy is not registered"
+    assert not (sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png").exists()
+    assert "result=failed" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+
+    check = sha256sum_check(sandbox.dest)
+    assert check.returncode == 0, (
+        "the manifest must never contain a line that does not verify:\n"
+        + check.stdout
+        + check.stderr
+    )
+    assert "copy failed" in output
+
+
+def test_backfill_leftover_partial_file_does_not_wedge_the_next_run(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A half-written archive file must be repair material, not a permanent FAILED."""
+    made = backfill_fixture(sandbox)
+    original = backfill.Backfill._copy_one
+
+    def partial_then_fail(self, source, target):
+        if pathlib.Path(source) == made["req-old_1.png"]:
+            pathlib.Path(target).write_bytes(b"\x89PNG-old"[:4])  # ENOSPC-style stub
+            raise OSError("no space left on device (simulated)")
+        return original(self, source, target)
+
+    monkeypatch.setattr(backfill.Backfill, "_copy_one", partial_then_fail)
+    assert sandbox.backfill().run() == archive.EXIT_FAILURE
+    assert not (sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png").exists(), (
+        "the half file is removed, so the next run has a clean slate"
+    )
+    assert "media/req-old_1.png" not in sums_entries(sandbox)
+    assert sha256sum_check(sandbox.dest).returncode == 0
+
+    # A partial file that survived anyway (e.g. a crash, not an exception) is
+    # repaired by the next run instead of failing it forever.
+    monkeypatch.undo()
+    partial = sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png"
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_bytes(b"\x89PNG-old"[:4])
+
+    second = sandbox.backfill()
+    assert second.run() == archive.EXIT_OK
+    assert not made["req-old_1.png"].exists(), "the run repaired and completed"
+    assert archived_media(sandbox)["req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    assert sums_entries(sandbox)["media/req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    assert sha256sum_check(sandbox.dest).returncode == 0
+
+
+def test_backfill_successful_run_registers_every_verified_file(sandbox: Sandbox) -> None:
+    """The happy path still registers everything (this is the path that must not break)."""
+    made = backfill_fixture(sandbox)
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+
+    entries = sums_entries(sandbox)
+    assert set(entries) == {
+        "media/req-old_1.png",
+        "media/req-shared_1.png",
+    }, "every file the run took responsibility for is registered"
+    assert entries["media/req-old_1.png"] == hashlib.sha256(b"\x89PNG-old").hexdigest()
+    assert entries["media/req-shared_1.png"] == hashlib.sha256(
+        b"\x89PNG-shared-backfill"
+    ).hexdigest()
+    for name, digest in entries.items():
+        assert hashlib.sha256((sandbox.dest / name).read_bytes()).hexdigest() == digest
+    assert sha256sum_check(sandbox.dest).returncode == 0
+    assert "media_failed=0" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+    assert made["local"].is_file()

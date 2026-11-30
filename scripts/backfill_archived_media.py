@@ -181,9 +181,14 @@ def classify(
        put wrong bytes in the archive and deleting it would destroy the only copy;
     3. an already-archived copy that verifies needs no copy (idempotent rerun),
        but the local copy may still be deleted if nothing else references it;
-    4. a local segment that still references the file makes it ``KEEP``: the
+    4. an already-archived copy that does **not** verify is *repairable* while a
+       good local source exists: it is replaced instead of parking the tool in a
+       permanent failure state.  Only when there is no local source to restore it
+       from is it a failure — a half-written file from an interrupted copy must not
+       need a human with ``rm`` to unblock the next run;
+    5. a local segment that still references the file makes it ``KEEP``: the
        archive gets its copy, the source keeps its own;
-    5. a reference with no local file is ``MISSING``: there is nothing to move and
+    6. a reference with no local file is ``MISSING``: there is nothing to move and
        nothing to delete, which is information, not a failure.
     """
     if not reference.sha256:
@@ -201,11 +206,17 @@ def classify(
             reason="the local file does not hash to the value its reference records",
             copy=False,
         )
-    if archive_present and archive_digest != reference.sha256:
+    # An archived copy that does not hash to the reference is *wrong bytes*, not a
+    # reason to give up: while a good local source exists it can be replaced, and a
+    # half-written file from an interrupted copy (ENOSPC, a kill) must not park the
+    # tool in a permanent failure state that only a human with `rm` can clear.
+    repair = archive_present and archive_digest != reference.sha256
+    if repair and not (local_present and local_digest == reference.sha256):
         return Decision(
             reference=reference,
             action=FAILED,
-            reason="the archived copy does not hash to the value the reference records",
+            reason="the archived copy does not hash to the recorded value and there "
+            "is no local source to restore it from",
             copy=False,
         )
     if not local_present:
@@ -227,14 +238,19 @@ def classify(
             reference=reference,
             action=KEEP,
             reason="a local segment that stays behind references it",
-            copy=not archive_present,
+            copy=repair or not archive_present,
             keep_local=True,
         )
     return Decision(
         reference=reference,
-        action=PRESENT if archive_present else MOVE,
-        reason="archived copy verified" if archive_present else "",
-        copy=not archive_present,
+        action=PRESENT if (archive_present and not repair) else MOVE,
+        reason=(
+            "the archived copy does not match the recorded value and will be "
+            "replaced"
+            if repair
+            else ("archived copy verified" if archive_present else "")
+        ),
+        copy=repair or not archive_present,
     )
 
 
@@ -304,6 +320,10 @@ class Backfill:
         self.results: list[tuple[str, str]] = []
         self._mount_root: pathlib.Path | None = None
         self._decisions: tuple[Decision, ...] = ()
+        #: ``media/<name>`` -> digest proven on disk by this run.  The manifest is
+        #: built from this, never from the plan: a decision keeps its action even
+        #: when its copy failed, so planning is not evidence.
+        self._verified_entries: dict[str, str] = {}
         #: Set when the local reference set could not be fully read: then no
         #: delete is provably safe, so none happens (copies still do).
         self._deletes_withheld: str = ""
@@ -704,6 +724,11 @@ class Backfill:
                     f"{reference.rel}: {decision.reason} — nothing copied, nothing "
                     "deleted",
                 )
+                # Named in the closing FAILURE line too: an operator reading only the
+                # last line must still learn which file needs attention.
+                self.outcome.failures = self.outcome.failures + (
+                    f"{reference.rel}: {decision.reason}",
+                )
             elif decision.action == MISSING:
                 self.outcome.media_missing += 1
                 self._line(
@@ -762,6 +787,27 @@ class Backfill:
                 + (f": {detail[-1]}" if detail else "")
             )
 
+    def _discard_unverified(self, target: pathlib.Path) -> None:
+        """Remove an archive file that does not hash to its reference.
+
+        Only ever called while the local source is present and verified, so nothing
+        is lost: the next run re-copies from the source instead of tripping over the
+        same bad file forever.  A stale ``SHA256SUMS`` line for it is dropped by the
+        manifest prune, which drops entries whose file is gone.
+        """
+        if not is_regular_file(target):
+            return
+        try:
+            os.unlink(str(target))
+        except OSError as exc:
+            self._line(
+                FAIL,
+                f"{target.name}: could not remove the unverified archive copy "
+                f"({exc}) — it will be replaced on the next run",
+            )
+            return
+        self._detail(f"removed the unverified archive copy of {target.name}")
+
     def _copy_and_verify(self) -> tuple[list[Decision], list[str]]:
         """Copy what the plan says and verify every copy against its reference."""
         media_root = self.archive / MEDIA_SUBDIR
@@ -786,6 +832,10 @@ class Backfill:
                     self._line(
                         FAIL, f"{reference.rel}: copy failed ({exc}) — source kept"
                     )
+                    # A partial file from a failed copy (ENOSPC, a kill) must not be
+                    # left behind: the next run would classify it as a broken archive
+                    # copy forever.  The source is intact, so dropping it is safe.
+                    self._discard_unverified(target)
                     continue
             # Verify the copy against the REFERENCE digest, not against itself.
             actual = self._digest(target)
@@ -797,8 +847,11 @@ class Backfill:
                     f"{actual[:16] or '(unreadable)'}… but the reference records "
                     f"{reference.sha256[:16]}… — source kept",
                 )
+                self._discard_unverified(target)
                 continue
             verified.append(decision)
+            # Registered only here, and only now: this is the proof the manifest needs.
+            self._verified_entries[reference.archive_name] = reference.sha256
         return verified, failures
 
     def _delete_local(self, verified: Sequence[Decision]) -> tuple[list[str], int]:
@@ -871,13 +924,7 @@ class Backfill:
         self.outcome.result = verdict
         try:
             entries = update_manifest(
-                self.archive,
-                self.file_mode,
-                {
-                    decision.reference.archive_name: decision.reference.sha256
-                    for decision in self._decisions
-                    if decision.action in (MOVE, KEEP, PRESENT) and not decision.failed
-                },
+                self.archive, self.file_mode, self._verified_entries
             )
             self._line(PASS, f"{SUMS_NAME}: {entries} entr(ies) in {self.archive}")
             self._record("manifest", PASS)
