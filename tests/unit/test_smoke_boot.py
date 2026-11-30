@@ -28,6 +28,7 @@ import pathlib
 import signal
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 
@@ -45,6 +46,24 @@ _SPEC.loader.exec_module(smoke)
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _signal_windows_are_closed():
+    """The two signal windows and the pending list are module state.
+
+    A test that left one of them set would change how the *next* test's
+    handlers behave, so every test starts and ends with both windows closed and
+    nothing pending.
+    """
+    def reset() -> None:
+        smoke.SPAWN_WINDOW.clear()
+        smoke.CLEANUP_STARTED.clear()
+        smoke.PENDING_SIGNALS.clear()
+
+    reset()
+    yield
+    reset()
 
 
 @pytest.fixture
@@ -744,3 +763,170 @@ class TestCleanupWindowSwallowsInterrupts:
         smoke.install_sigterm_cleanup()
         with pytest.raises(SystemExit):
             registered[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+
+
+def install_handlers_into(monkeypatch) -> dict:
+    """Install the handlers with ``signal.signal`` captured, and return them.
+
+    Nothing is delivered to the real process: the test calls a handler directly,
+    which is exactly what the interpreter does when the signal arrives.
+    """
+    registered: dict = {}
+    monkeypatch.setattr(
+        smoke.signal, "signal", lambda sig, handler: registered.__setitem__(sig, handler)
+    )
+    smoke.install_sigterm_cleanup()
+    return registered
+
+
+def save_signal_handlers() -> dict:
+    return {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+
+
+def restore_signal_handlers(previous: dict) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+class TestSpawnWindowDefersInterrupts:
+    """A signal delivered while the child is spawned must not raise yet.
+
+    ``subprocess`` does not kill the child it forked when the parent raises
+    before ``Popen()`` returns (issue #148): raising here meant ``run()``'s
+    ``finally`` saw ``proc is None``, skipped ``terminate_child()`` and deleted
+    the root under a live child in its own session while the run reported PASS.
+    """
+
+    def test_the_handler_records_the_signum_instead_of_raising(self, monkeypatch, capsys):
+        handlers = install_handlers_into(monkeypatch)
+        smoke.SPAWN_WINDOW.set()
+        # A raise in either line fails the test: that is the defect.
+        handlers[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+        handlers[smoke.signal.SIGINT](smoke.signal.SIGINT, None)
+        assert smoke.PENDING_SIGNALS == [smoke.signal.SIGTERM, smoke.signal.SIGINT]
+        assert "interrupt during the spawn window" in capsys.readouterr().err
+
+    def test_take_pending_signal_returns_the_first_and_drops_the_rest(self):
+        smoke.PENDING_SIGNALS.extend([smoke.signal.SIGTERM, smoke.signal.SIGINT])
+        assert smoke.take_pending_signal() == smoke.signal.SIGTERM
+        assert smoke.PENDING_SIGNALS == []
+        assert smoke.take_pending_signal() is None
+
+    def test_signal_interrupt_maps_each_signal_to_the_same_exception_the_handler_raised(
+        self,
+    ):
+        assert isinstance(smoke.signal_interrupt(smoke.signal.SIGINT), KeyboardInterrupt)
+        term = smoke.signal_interrupt(smoke.signal.SIGTERM)
+        assert isinstance(term, SystemExit)
+        assert term.code == 128 + smoke.signal.SIGTERM
+
+    def test_the_window_holds_the_raise_until_the_body_is_done(self, monkeypatch):
+        handlers = install_handlers_into(monkeypatch)
+        steps: list[str] = []
+        with pytest.raises(SystemExit) as excinfo:
+            with smoke.spawn_window():
+                steps.append("spawning")
+                handlers[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+                steps.append("spawn finished")  # nothing raised: the window held it
+            steps.append("unreachable")
+        assert steps == ["spawning", "spawn finished"]
+        assert excinfo.value.code == 128 + smoke.signal.SIGTERM
+        assert not smoke.SPAWN_WINDOW.is_set()
+
+    def test_the_window_closes_when_the_launch_fails(self):
+        with pytest.raises(OSError):
+            with smoke.spawn_window():
+                raise OSError("could not exec app.main")
+        assert not smoke.SPAWN_WINDOW.is_set()
+
+    def test_a_recorded_signal_outranks_the_launch_failure(self, monkeypatch):
+        """The operator asked to stop; a stale OSError must not hide that."""
+        handlers = install_handlers_into(monkeypatch)
+        with pytest.raises(SystemExit):
+            with smoke.spawn_window():
+                handlers[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+                raise OSError("could not exec app.main")
+        assert not smoke.SPAWN_WINDOW.is_set()
+
+    def test_after_a_clean_window_a_signal_still_unwinds_immediately(self, monkeypatch):
+        handlers = install_handlers_into(monkeypatch)
+        with smoke.spawn_window():
+            pass
+        with pytest.raises(SystemExit):
+            handlers[smoke.signal.SIGTERM](smoke.signal.SIGTERM, None)
+        assert smoke.PENDING_SIGNALS == []
+
+
+class TestSignalInsideSpawnWindow:
+    """End to end through ``main()``: the signal arrives with ``proc`` unset.
+
+    Before the guard this run terminated nothing, removed the root under a live
+    child and printed a PASS verdict while ``main()`` claimed the child had been
+    terminated and the root removed.
+    """
+
+    def test_main_terminates_the_child_and_removes_the_root(self, monkeypatch, capsys):
+        launched: list[subprocess.Popen] = []
+        seen: dict = {}
+
+        def stub_launch(root, log_path, env):
+            # A real child in its own session, like app.main, so terminate_child()
+            # has to reach a real process group for this test to pass.
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            launched.append(proc)
+            seen["root"], seen["log"] = root, log_path
+            log_path.write_text("INFO:     Application startup complete.\n")
+            # Deliver it the way a wrapper's `kill -TERM` does: a real signal,
+            # handled by the handler main() installed, inside the spawn window.
+            os.kill(os.getpid(), signal.SIGTERM)
+            return proc
+
+        monkeypatch.setattr(smoke, "_launch_child", stub_launch)
+        previous = save_signal_handlers()
+        try:
+            code = smoke.main(["--timeout", "5"])
+        finally:
+            restore_signal_handlers(previous)
+            for proc in launched:
+                if proc.poll() is None:  # only on a regression: a stray child
+                    proc.kill()
+                    proc.wait(timeout=10)
+
+        out = capsys.readouterr().out
+        assert code == 1
+        # The verdict is the interrupt, not a clean run.
+        assert "[FAIL] interrupted" in out
+        assert "BOOT SMOKE PASSED" not in out
+        # The child was reached: terminate_child() SIGTERMed its process group.
+        assert launched[0].returncode == -signal.SIGTERM
+        # The root was removed only after the child was gone.
+        assert not seen["root"].exists()
+        assert "[PASS] cleanup" in out
+        # The post-condition scanned the log while it still existed.
+        assert "[PASS] no-backend-contact" in out
+
+    def test_a_signal_before_the_spawn_still_unwinds_immediately(self, monkeypatch, capsys):
+        """Outside the window nothing changed: no root, no child, one honest line."""
+        def land_before_the_spawn(_repo):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return []
+
+        monkeypatch.setattr(smoke, "list_config_sources", land_before_the_spawn)
+        previous = save_signal_handlers()
+        try:
+            code = smoke.main([])
+        finally:
+            restore_signal_handlers(previous)
+
+        out = capsys.readouterr().out
+        assert code == 1
+        assert "[PASS] ports" in out
+        assert "[FAIL] interrupted" in out
+        # It unwound where it arrived: the throwaway root was never created.
+        assert "[PASS] temp-root" not in out
+        assert "[PASS] cleanup" not in out
