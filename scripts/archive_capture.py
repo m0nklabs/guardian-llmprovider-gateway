@@ -460,14 +460,15 @@ class InstanceLock:
     The lock dies with the process, so a killed run never wedges the timer.
     """
 
-    def __init__(self, path: pathlib.Path) -> None:
+    def __init__(self, path: pathlib.Path, mode: int = FILE_MODE) -> None:
         self.path = path
+        self.mode = mode
         self._fd: int | None = None
 
     def acquire(self) -> bool:
         """Take the lock; ``False`` when another run already holds it."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, FILE_MODE)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, self.mode)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -556,6 +557,8 @@ class Archiver:
         copier: str = "auto",
         lock_path: pathlib.Path | None = None,
         margin_bytes: int = SPACE_MARGIN_BYTES,
+        file_mode: int = FILE_MODE,
+        dir_mode: int = DIR_MODE,
         is_mount: Callable[[str], bool] = os.path.ismount,
         free_bytes: Callable[[pathlib.Path], int] | None = None,
         now: Callable[[], float] | None = None,
@@ -570,6 +573,11 @@ class Archiver:
         self.copier = copier
         self.lock_path = pathlib.Path(lock_path) if lock_path else self.dest / LOCK_NAME
         self.margin_bytes = int(margin_bytes)
+        # Modes mirror the capture tree's own configuration
+        # (``capture.file_mode``/``capture.directory_mode``, 0640/0750 on this
+        # host); they are options because a deployment may legitimately differ.
+        self.file_mode = int(file_mode)
+        self.dir_mode = int(dir_mode)
         self._is_mount = is_mount
         self._free_bytes_hook = free_bytes
         self._now = now if now is not None else dt.datetime.now().timestamp
@@ -651,7 +659,7 @@ class Archiver:
 
         # 3. single-instance lock
         self._step("3/9 single-instance lock")
-        lock = InstanceLock(self.lock_path)
+        lock = InstanceLock(self.lock_path, self.file_mode)
         if self.dry_run:
             state = probe_lock(self.lock_path)
             if state == "busy":
@@ -862,13 +870,13 @@ class Archiver:
         """
         if not self._use_rsync:
             shutil.copy2(str(source), str(target))
-            os.chmod(str(target), FILE_MODE)
+            os.chmod(str(target), self.file_mode)
             return
         command = [
             "rsync",
             "--archive",
             "--checksum",
-            f"--chmod=F{FILE_MODE:o},D{DIR_MODE:o}",
+            f"--chmod=F{self.file_mode:o},D{self.dir_mode:o}",
             str(source),
             str(target),
         ]
@@ -902,7 +910,7 @@ class Archiver:
 
         self.dest.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(str(self.dest), DIR_MODE)
+            os.chmod(str(self.dest), self.dir_mode)
         except OSError:
             pass
 
@@ -1102,7 +1110,7 @@ class Archiver:
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.chmod(str(log), FILE_MODE)
+            os.chmod(str(log), self.file_mode)
         except OSError:
             pass
 
@@ -1126,13 +1134,19 @@ class Archiver:
         entries.update(self._dest_hashes)
 
         body = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
+        if manifest.is_file() and manifest.read_text(
+            encoding="utf-8", errors="replace"
+        ) == body:
+            # An hourly no-op run must not rewrite (and fsync) a 33 GB manifest
+            # entry list that already says exactly this.
+            return len(entries)
         tmp = manifest.with_name(f".{SUMS_NAME}.tmp")
         try:
             with open(str(tmp), "w", encoding="utf-8") as handle:
                 handle.write(body)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(str(tmp), FILE_MODE)
+            os.chmod(str(tmp), self.file_mode)
             os.replace(str(tmp), str(manifest))
         finally:
             if tmp.exists():
@@ -1182,6 +1196,8 @@ class Archiver:
             "dest_mount": None if self.dest_mount is None else str(self.dest_mount),
             "min_age_days": self.min_age_days,
             "grace_minutes": self.grace_minutes,
+            "file_mode": f"{self.file_mode:o}",
+            "dir_mode": f"{self.dir_mode:o}",
             "age_gate_days": age_threshold_seconds(
                 self.min_age_days, self.grace_minutes
             ) / SECONDS_PER_DAY,
@@ -1220,6 +1236,22 @@ def _parse_sums_line(line: str) -> tuple[str, str] | None:
 
 
 # ── CLI ────────────────────────────────────────────────────────────────
+
+
+def _mode_argument(value: str) -> int:
+    """Parse an octal mode (``640``, ``0640`` or ``0o640``) for the mode options."""
+    text = value.strip().lower()
+    if text.startswith("0o"):
+        text = text[2:]
+    try:
+        mode = int(text, 8)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an octal mode: {value!r}") from None
+    if not 0 < mode <= 0o777:
+        raise argparse.ArgumentTypeError(
+            f"mode must be between 001 and 777 (octal): {value!r}"
+        )
+    return mode
 
 
 def _mount_argument(value: str) -> pathlib.Path | None:
@@ -1304,6 +1336,26 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--file-mode",
+        type=_mode_argument,
+        default=FILE_MODE,
+        metavar="OCTAL",
+        help=(
+            "mode for archived files, matching capture.file_mode "
+            f"(default: {FILE_MODE:o})"
+        ),
+    )
+    parser.add_argument(
+        "--dir-mode",
+        type=_mode_argument,
+        default=DIR_MODE,
+        metavar="OCTAL",
+        help=(
+            "mode for the archive directory, matching capture.directory_mode "
+            f"(default: {DIR_MODE:o})"
+        ),
+    )
+    parser.add_argument(
         "--lock-file",
         type=pathlib.Path,
         default=None,
@@ -1324,6 +1376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         json_output=args.json,
         copier=args.copier,
         lock_path=args.lock_file,
+        file_mode=args.file_mode,
+        dir_mode=args.dir_mode,
     )
     try:
         return archiver.run()

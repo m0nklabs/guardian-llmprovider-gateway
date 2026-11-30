@@ -570,16 +570,25 @@ def test_second_run_is_a_noop_and_appends_one_more_audit_line(sandbox: Sandbox) 
     manifest_before = (sandbox.dest / archive.SUMS_NAME).read_text(encoding="utf-8")
     dest_before = snapshot(sandbox.dest)
 
+    inodes_before = {
+        path.name: path.stat().st_ino for path in sandbox.dest.iterdir() if path.is_file()
+    }
+
     second = sandbox.archiver()
     assert second.run() == archive.EXIT_OK
 
     assert second.outcome.result == archive.RESULT_NOTHING
     assert (sandbox.dest / archive.SUMS_NAME).read_text(encoding="utf-8") == manifest_before
     after = snapshot(sandbox.dest)
-    # Only ARCHIVE.log changed: no file was re-copied.
+    # Only ARCHIVE.log changed: no file was re-copied, and the unchanged
+    # manifest is not even rewritten (inode and content both stay).
     assert {name for name in after if after[name] != dest_before.get(name)} == {
         archive.LOG_NAME
     }
+    inodes_after = {
+        path.name: path.stat().st_ino for path in sandbox.dest.iterdir() if path.is_file()
+    }
+    assert inodes_after == inodes_before, "a no-op run replaced a file needlessly"
 
     lines = audit_lines(sandbox)
     assert len(lines) == 2, "one audit line per run, no more"
