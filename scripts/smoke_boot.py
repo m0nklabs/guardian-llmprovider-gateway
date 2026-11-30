@@ -74,6 +74,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import importlib.util
 import os
@@ -86,7 +87,7 @@ import threading
 import sys
 import tempfile
 import time
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -810,9 +811,16 @@ def run(args: argparse.Namespace) -> int:
             ))
 
         # 6. Boot, and prove a freshly booted instance enforces authentication.
+        # The spawn window is opened here, in the caller: subprocess does not
+        # tear the child down when the parent raises before Popen() returns, so
+        # a handler that raised inside _launch_child() would arrive with `proc`
+        # still None and skip terminate_child() below. Deferring the signum lets
+        # `proc` be assigned first; closing the window re-raises it, and the
+        # finally then terminates the process group and reports honestly.
         env = child_environment(root, REPO, proxy_port, ui_port)
         try:
-            proc = _launch_child(root, log_path, env)
+            with spawn_window():
+                proc = _launch_child(root, log_path, env)
         except OSError as exc:
             exit_code = _fail(
                 "launch", f"could not start {sys.executable} -m app.main: {exc}", None
@@ -848,6 +856,69 @@ def begin_cleanup() -> None:
     CLEANUP_STARTED.set()
 
 
+#: Set for the duration of one spawn attempt: from just before ``Popen()`` until
+#: ``proc`` is assigned. ``subprocess`` does not tear the forked child down when
+#: the parent raises before ``Popen()`` returns — CPython 3.14's
+#: ``_execute_child`` has no ``except``, its ``finally`` blocks only close the
+#: errpipe fds, and ``Popen.__del__`` merely polls with ``WNOHANG`` and warns —
+#: so a handler that raised in this window left a live child in its own session
+#: (``start_new_session=True``), ``run()``'s ``finally`` skipped
+#: ``terminate_child()``, ``remove_root()`` deleted the root under that child and
+#: the report claimed a clean shutdown. Handlers record the signum here instead;
+#: ``run()`` re-raises the first one once ``proc`` exists.
+SPAWN_WINDOW = threading.Event()
+
+#: Signums recorded while :data:`SPAWN_WINDOW` is set, oldest first.
+PENDING_SIGNALS: list[int] = []
+
+
+def take_pending_signal() -> int | None:
+    """Return the first signum recorded in the spawn window; empty the list.
+
+    Only the first delivery unwinds: a later one is the same one-way
+    transition, and a leftover entry would resurface as a spurious interrupt
+    after the operator's stop has already been honoured.
+    """
+    if not PENDING_SIGNALS:
+        return None
+    first = PENDING_SIGNALS[0]
+    PENDING_SIGNALS.clear()
+    return first
+
+
+def signal_interrupt(signum: int) -> BaseException:
+    """Return the exception that unwinds because of *signum*.
+
+    One mapping for both users of it: the handler raises it immediately, and
+    :func:`spawn_window` re-raises it for a signum that arrived while the child
+    was being spawned.
+    """
+    if signum == signal.SIGINT:
+        return KeyboardInterrupt()
+    return SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def spawn_window() -> Iterator[None]:
+    """Record handler interrupts for the duration of one spawn attempt.
+
+    The window is opened by the caller rather than inside :func:`_launch_child`
+    because the deferred signum may only be re-raised *after* ``proc`` has been
+    assigned: that is what lets the caller's ``finally`` terminate the process
+    group instead of deleting the root under a live child. A launch failure is
+    replaced by the interrupt with the same reasoning — the operator asked to
+    stop, and in that case there is no child to leak.
+    """
+    SPAWN_WINDOW.set()
+    try:
+        yield
+    finally:
+        SPAWN_WINDOW.clear()
+        pending = take_pending_signal()
+        if pending is not None:
+            raise signal_interrupt(pending)
+
+
 def install_sigterm_cleanup() -> None:
     """Make SIGTERM unwind, so the ``finally`` that cleans up actually runs.
 
@@ -862,22 +933,45 @@ def install_sigterm_cleanup() -> None:
     the ``finally`` exactly like a second SIGTERM would. Both signals share one
     "already unwinding" flag, because the harm is re-entering the cleanup, not
     which signal caused it.
+
+    The spawn window is the third case and the only one that defers rather than
+    drops: while ``Popen()`` is running there is no ``proc`` to clean up yet, so
+    the signum is recorded and re-raised by :func:`spawn_window` once the child
+    is tracked.
     """
 
     def _swallow(signum: int) -> bool:
         """True when the handler must return instead of raising.
 
-        Two separate hazards, one answer: a delivery that arrives *while cleanup
-        is already running* must never raise, because raising there abandons the
-        remaining steps of the ``finally`` — the SIGKILL escalation, the
-        backend-contact report and ``remove_root()`` — and ``main()`` would then
-        report a cleanup that did not happen. Repeats are the second case: once
-        a signal has unwound once, another one has nothing left to unwind.
+        Three hazards, one answer, in this order:
+
+        * cleanup is already running — raising there abandons the remaining
+          steps of the ``finally`` (the SIGKILL escalation, the backend-contact
+          report and ``remove_root()``) and ``main()`` would report a cleanup
+          that did not happen;
+        * the child is being spawned — ``proc`` is still unset, so raising there
+          is the same damage in a different place: the root is deleted under a
+          live child that ``start_new_session=True`` set free of this process.
+          The signum is recorded instead and re-raised as soon as ``proc``
+          exists;
+        * a signal has already unwound once — another one has nothing left to
+          unwind.
         """
         if CLEANUP_STARTED.is_set():
             print(
                 f"\n(interrupt ignored — cleanup is already running; "
                 f"wait for it to finish, signum={signum})",
+                file=sys.stderr,
+            )
+            return True
+        if SPAWN_WINDOW.is_set():
+            PENDING_SIGNALS.append(signum)
+            # The recorded delivery is the one that unwinds, so anything that
+            # arrives before the cleanup window opens must not raise again.
+            delivered[0] = True
+            print(
+                f"\n(interrupt during the spawn window — recorded, it unwinds as "
+                f"soon as the child is tracked, signum={signum})",
                 file=sys.stderr,
             )
             return True
@@ -892,23 +986,20 @@ def install_sigterm_cleanup() -> None:
 
     delivered = [False]
 
-    def _raise_system_exit(signum: int, _frame: object) -> None:
+    def _raise_interrupt(signum: int, _frame: object) -> None:
         # Only the FIRST delivery unwinds. Cleanup can sit in a 15 s shutdown
         # wait with nothing printed, which invites a second Ctrl-C; letting it
         # raise again would abandon the rest of the finally — skipping the
         # SIGKILL escalation, the backend-contact report and remove_root() —
         # while main() still reported that everything had been cleaned up.
+        # One handler for both signals: what unwinds is decided by the signum
+        # (signal_interrupt), not by which slot it was registered in.
         if _swallow(signum):
             return
-        raise SystemExit(128 + signum)
+        raise signal_interrupt(signum)
 
-    def _raise_keyboard_interrupt(signum: int, _frame: object) -> None:
-        if _swallow(signum):
-            return
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, _raise_system_exit)
-    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    signal.signal(signal.SIGINT, _raise_interrupt)
 
 
 def build_parser() -> argparse.ArgumentParser:
