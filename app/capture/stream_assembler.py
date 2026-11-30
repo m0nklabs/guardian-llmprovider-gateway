@@ -18,6 +18,12 @@ import math
 from typing import Any
 
 from app.capture.responses_format import responses_status_to_finish_reason
+from app.capture.schema import (
+    STREAM_ERROR_FALLBACK_CODE,
+    sanitize_stream_error_metadata,
+    sanitize_upstream_model,
+)
+from app.sse import sse_data_payload
 
 logger = logging.getLogger("Guardian.Capture.StreamAssembler")
 
@@ -48,9 +54,19 @@ class StreamResponseAssembler:
         # Provider-reported serving provider slug (OpenRouter top-level
         # ``provider`` string on stream chunks).
         self._provider_name: str | None = None
+        # Provider-reported served model id (issue #127) — the same
+        # provider-reported field: a chat chunk or Responses event ``model``,
+        # bounded by ``sanitize_upstream_model``; latest usable value wins.
+        self._upstream_model: str | None = None
         self._has_content: bool = False
         self._line_count: int = 0
-        self._error: str | None = None
+        # In-stream upstream error metadata (issue #125).  Providers can
+        # deliver an error inside an HTTP 200 stream; only the machine-
+        # readable code/type are retained — never the message text and never
+        # the raw payload.
+        self._stream_error_seen: bool = False
+        self._error_code: str | None = None
+        self._error_type: str | None = None
 
     def add_sse_line(self, line: str) -> None:
         """Process one SSE line from the upstream stream.
@@ -65,13 +81,12 @@ class StreamResponseAssembler:
         # Anthropic SSE may have an event-type prefix line:
         #   event: content_block_delta
         #   data: {...}
-        # We handle the data lines.
-        if not line.startswith("data: "):
-            # Could be an Anthropic event-type line or just a blank separator
-            return
-
-        payload = line[6:].strip()
-        if not payload or payload == "[DONE]":
+        # Only data lines carry a chunk: an event-type line, a blank separator
+        # and the real ``data: [DONE]`` sentinel are all rejected by the one
+        # shared rule in :mod:`app.sse` (which this module may import because
+        # it pulls in nothing from ``app.*`` — issue #133).
+        payload = sse_data_payload(line)
+        if payload is None:
             return
 
         try:
@@ -82,11 +97,31 @@ class StreamResponseAssembler:
         if not isinstance(data, dict):
             return
 
+        # ── Upstream error delivered inside an HTTP 200 stream ─────────
+        # The payload is seen here and would otherwise be discarded,
+        # leaving only ``incomplete=True`` with no reason (issue #125).
+        stream_error = data.get("error")
+        if stream_error is not None:
+            self._absorb_stream_error(stream_error)
+
         # Provider-reported serving provider slug (OpenRouter includes a
         # top-level ``provider`` string on its chunks; latest wins).
         provider_name = data.get("provider")
         if isinstance(provider_name, str) and provider_name:
             self._provider_name = provider_name
+
+        # Provider-reported served model id (issue #127).  Chat-completions
+        # chunks carry it at the top level; OpenAI/llama.cpp Responses events
+        # carry it on the nested ``response`` object.  Only a usable model id
+        # is retained — the sanitiser decides that, so an adversarial or
+        # payload-shaped value never reaches the assembled dict at all.
+        reported_model = sanitize_upstream_model(data.get("model"))
+        if reported_model is None:
+            responses_object = data.get("response")
+            if isinstance(responses_object, dict):
+                reported_model = sanitize_upstream_model(responses_object.get("model"))
+        if reported_model is not None:
+            self._upstream_model = reported_model
 
         # ── OpenAI chat/completions delta ──────────────────────────────
         choices = data.get("choices")
@@ -217,6 +252,31 @@ class StreamResponseAssembler:
         if isinstance(usage, dict):
             self._extract_usage(usage)
 
+    def _absorb_stream_error(self, stream_error: Any) -> None:
+        """Retain bounded, sanitised metadata for a top-level stream error.
+
+        Accepts the two shapes providers use in a 200 stream — an error
+        object (``{"code": 502, "type": "provider_error", "message": ...}``)
+        and a bare error string.  Only identifier-shaped code/type values are
+        kept (see
+        :func:`~app.capture.schema.sanitize_stream_error_metadata`); the
+        message is payload and is never retained.  Later usable values win,
+        keeping a single authoritative error per stream.
+        """
+        if isinstance(stream_error, dict):
+            code = sanitize_stream_error_metadata(stream_error.get("code"))
+            error_type = sanitize_stream_error_metadata(stream_error.get("type"))
+        else:
+            # Bare string: a provider identifier when it is code-shaped,
+            # otherwise prose (a message) and deliberately dropped.
+            code = sanitize_stream_error_metadata(stream_error)
+            error_type = None
+        self._stream_error_seen = True
+        if code is not None:
+            self._error_code = code
+        if error_type is not None:
+            self._error_type = error_type
+
     def _merge_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
         """Merge incremental tool call deltas into the accumulated list."""
         for tc in tool_calls:
@@ -329,6 +389,11 @@ class StreamResponseAssembler:
         return self._provider_name
 
     @property
+    def upstream_model(self) -> str | None:
+        """Provider-reported served model id (None when not reported)."""
+        return self._upstream_model
+
+    @property
     def prompt_tokens(self) -> int | None:
         return self._prompt_tokens
 
@@ -369,4 +434,19 @@ class StreamResponseAssembler:
             "completion_tokens": self._completion_tokens,
             "incomplete": self._finish_reason is None or self._finish_reason == "null",
         }
+        # Additive (issue #125): an upstream error delivered inside a 200
+        # stream records its bounded metadata.  Both keys stay absent when no
+        # such error was seen, so a normal stream's dict is unchanged; an
+        # error with no retainable code/type still surfaces the stable
+        # fallback code instead of an invisible failure.
+        if self._stream_error_seen:
+            result["error_code"] = self._error_code or STREAM_ERROR_FALLBACK_CODE
+            if self._error_type is not None:
+                result["error_type"] = self._error_type
+        # Additive (issue #127): the provider-reported served model id.  The
+        # key stays absent when no chunk carried a usable one, so a stream
+        # without a ``model`` field assembles to the exact same dict as
+        # before — absent-stays-absent, never a fabricated value.
+        if self._upstream_model is not None:
+            result["upstream_model"] = self._upstream_model
         return result

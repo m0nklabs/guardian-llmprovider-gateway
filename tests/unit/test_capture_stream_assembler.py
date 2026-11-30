@@ -339,3 +339,282 @@ class TestStreamAssemblerResponses:
         result = asm.assemble()
         assert result["content"] == "AB"
         assert result["finish_reason"] == "stop"
+
+
+class TestStreamAssemblerUpstreamError:
+    """In-stream upstream errors (HTTP 200 carrying an error payload, #125).
+
+    The provider-defined code/type are metadata; the message is payload and
+    must never be retained.
+    """
+
+    def test_error_only_stream_retains_code_and_type(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line(
+            'data: {"error":{"code":502,"message":"Provider returned an empty '
+            'response","type":"provider_error"}}'
+        )
+        result = asm.assemble()
+        assert result["error_code"] == "502"
+        assert result["error_type"] == "provider_error"
+        # Existing contract untouched: no finish reason, still incomplete.
+        assert result["finish_reason"] is None
+        assert result["incomplete"] is True
+
+    def test_error_then_done_keeps_metadata(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":{"code":502,"type":"provider_error"}}')
+        asm.add_sse_line("data: [DONE]")
+        result = asm.assemble()
+        assert result["error_code"] == "502"
+        assert result["error_type"] == "provider_error"
+
+    def test_error_mixed_with_content_deltas(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"choices":[{"delta":{"content":"partial"}}]}')
+        asm.add_sse_line('data: {"error":{"code":429,"type":"rate_limit_exceeded"}}')
+        asm.add_sse_line('data: [DONE]')
+        result = asm.assemble()
+        assert result["content"] == "partial"
+        assert result["error_code"] == "429"
+        assert result["error_type"] == "rate_limit_exceeded"
+
+    def test_normal_tool_call_stream_is_unchanged(self):
+        """A normal stream keeps today's exact assembled key set (#125 is additive)."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line(
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+            '"type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}'
+        )
+        asm.add_sse_line('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}')
+        asm.add_sse_line("data: [DONE]")
+        result = asm.assemble()
+        # Full baseline: the pre-#125 assembled dict, compared as a whole so a
+        # dropped/corrupted value (e.g. lost tool arguments) cannot pass.
+        assert result == {
+            "content": "",
+            "finish_reason": "tool_calls",
+            "native_finish_reason": None,
+            "completion_tokens_details": None,
+            "native_tokens_reasoning": None,
+            "native_tokens_cached": None,
+            "cost": None,
+            "provider_name": None,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"},
+            }],
+            "reasoning_content": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "incomplete": False,
+        }
+
+    def test_message_text_is_never_retained(self):
+        message = "Provider returned an empty response"
+        asm = StreamResponseAssembler()
+        asm.add_sse_line(
+            'data: {"error":{"code":502,"message":"%s","type":"provider_error"}}'
+            % message
+        )
+        result = asm.assemble()
+        assert message not in json.dumps(result)
+        assert message.split()[0] not in json.dumps(result)
+
+    def test_bare_string_error_with_prose_keeps_no_text(self):
+        """A message-shaped bare string is dropped; the failure is still visible."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":"Provider returned an empty response"}')
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "error_type" not in result
+        assert "empty response" not in json.dumps(result)
+
+    def test_bare_string_error_code_shaped_is_retained(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":"rate_limited"}')
+        result = asm.assemble()
+        assert result["error_code"] == "rate_limited"
+
+    def test_payload_shaped_values_are_rejected(self):
+        """Whitespace-free payload is still payload (review finding #126).
+
+        Embedded JSON, URLs and query strings must never reach the event,
+        even though they contain no whitespace.
+        """
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":"{\\"prompt\\":\\"private\\"}"}')
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "private" not in json.dumps(result)
+
+    def test_url_and_query_shaped_values_are_rejected(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":"https://provider.example/secret"}')
+        assert asm.assemble()["error_code"] == "upstream_stream_error"
+
+        other = StreamResponseAssembler()
+        other.add_sse_line('data: {"error":{"code":"k=v&x=y","type":"a/b"}}')
+        result = other.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "error_type" not in result
+
+    def test_error_metadata_is_bounded_not_truncated(self):
+        """Over-long values are rejected, never truncated (PR #126 review)."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line(
+            'data: {"error":{"code":"%s","type":"%s"}}' % ("9" * 200, "t" * 200)
+        )
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "error_type" not in result
+
+    def test_long_identifier_prefix_with_prose_suffix_is_rejected(self):
+        """Review finding 2 (PR #126): validating after truncation let an
+        identifier-shaped 64-char prefix survive while the prose suffix that
+        proves it is not metadata fell off the end — a credential fragment
+        could leak as ``error_code``."""
+        leak = "sk-" + "a" * 80 + " was rejected"
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: ' + json.dumps({"error": leak}))
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "sk-" not in json.dumps(result)
+        assert "aaaa" not in json.dumps(result)
+
+    def test_fractional_error_code_is_not_rewritten(self):
+        """Review finding 3 (PR #126): ``502.5`` must not become ``"502"``."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":{"code":502.5,"type":"provider_error"}}')
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert result["error_type"] == "provider_error"
+
+    def test_integral_float_error_code_keeps_its_value(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":{"code":502.0,"type":"provider_error"}}')
+        assert asm.assemble()["error_code"] == "502"
+
+    def test_error_without_code_or_type_falls_back(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"error":{"message":"boom"}}')
+        result = asm.assemble()
+        assert result["error_code"] == "upstream_stream_error"
+        assert "error_type" not in result
+
+    def test_non_error_payload_does_not_set_error_keys(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"choices":[{"delta":{"content":"ok"}}]}')
+        asm.add_sse_line('data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}')
+        result = asm.assemble()
+        assert "error_code" not in result
+        assert "error_type" not in result
+
+
+class TestStreamAssemblerUpstreamModel:
+    """Issue #127 — the provider-reported served model id.
+
+    ``assemble()`` exposes ``upstream_model`` only when a chunk actually
+    carried a usable model id: absent-stays-absent, so a stream without the
+    field assembles to exactly the dict it produced before.
+    """
+
+    def test_chat_chunks_record_latest_model(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"model":"openai/gpt-4o-1","choices":[{"delta":{"content":"A"}}]}')
+        asm.add_sse_line('data: {"model":"openai/gpt-4o-2","choices":[{"delta":{"content":"B"}}]}')
+        asm.add_sse_line('data: {"model":"openai/gpt-4o-2","choices":[{"delta":{},"finish_reason":"stop"}]}')
+        result = asm.assemble()
+        assert result["upstream_model"] == "openai/gpt-4o-2"
+        assert result["content"] == "AB"
+
+    def test_responses_completed_event_records_response_model(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"type":"response.created","response":{"model":"qwen3.8-27b"}}')
+        asm.add_sse_line('data: {"type":"response.output_text.delta","delta":"Hi"}')
+        asm.add_sse_line(
+            'data: {"type":"response.completed","response":{"model":"qwen3.8-27b",'
+            '"status":"completed","usage":{"input_tokens":3,"output_tokens":1}}}'
+        )
+        result = asm.assemble()
+        assert result["upstream_model"] == "qwen3.8-27b"
+        assert result["content"] == "Hi"
+
+    def test_responses_terminal_event_alone_is_enough(self):
+        asm = StreamResponseAssembler()
+        asm.add_sse_line(
+            'data: {"type":"response.incomplete","response":{"model":"provider/model:floor",'
+            '"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}'
+        )
+        assert asm.assemble()["upstream_model"] == "provider/model:floor"
+
+    def test_stream_without_model_keeps_key_absent(self):
+        """Absent-stays-absent: the key is not added at all, so the dict is
+        byte-identical to the pre-#127 assembly."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"choices":[{"delta":{"content":"Hi"}}]}')
+        asm.add_sse_line('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}')
+        asm.add_sse_line("data: [DONE]")
+        result = asm.assemble()
+        assert "upstream_model" not in result
+        assert asm.upstream_model is None
+
+    def test_payload_shaped_model_is_rejected(self):
+        """Embedded JSON, URLs, query strings and prose are payload, not a
+        model id — the value never lands in the assembled dict."""
+        for bad in (
+            '{"prompt":"private"}',
+            "http://provider.example/secret",
+            "https://provider.example/secret",
+            "//provider.example/secret",
+            # Charset-valid addresses (review findings on PR #128) — rejected
+            # structurally (colon before the first slash, or any ``@``).
+            "mailto:alice@example.com",
+            "file:/private/path",
+            "tel:15551234567",
+            "sip:alice@example.com",
+            "model=gpt-4o&key=secret",
+            "gpt-4o was not found",
+            "gpt-4o\tsecret",
+        ):
+            asm = StreamResponseAssembler()
+            asm.add_sse_line(
+                "data: " + json.dumps({"model": bad, "choices": [{"delta": {"content": "x"}}]})
+            )
+            result = asm.assemble()
+            assert "upstream_model" not in result, bad
+            assert "private" not in json.dumps(result), bad
+
+    def test_over_long_model_is_rejected_not_truncated(self):
+        """Whole-value validation before bounding (PR #126 lesson): an
+        over-long value is dropped entirely, so no identifier-shaped prefix
+        leaks into the capture.  The leak class is closed by *rejecting*
+        over-long values, not by guessing which bounded tokens are secrets —
+        a bounded single token (``sk-…`` included) is a model-id-shaped value
+        and cannot be told apart from an id by shape alone."""
+        leak = "sk-" + "a" * 200
+        asm = StreamResponseAssembler()
+        asm.add_sse_line("data: " + json.dumps({"model": leak, "choices": [{"delta": {}}]}))
+        result = asm.assemble()
+        assert "upstream_model" not in result
+        assert "aaaa" not in json.dumps(result)
+
+    def test_adversarial_value_does_not_erase_a_usable_one(self):
+        """A late junk chunk must not overwrite a model id the provider did
+        report — "latest wins" means the latest *usable* value."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"model":"provider/model-v2","choices":[{"delta":{"content":"A"}}]}')
+        asm.add_sse_line('data: {"model":"https://leak.example/x","choices":[{"delta":{"content":"B"}}]}')
+        result = asm.assemble()
+        assert result["upstream_model"] == "provider/model-v2"
+        assert "leak.example" not in json.dumps(result)
+
+    def test_later_chunk_without_model_keeps_earlier_value(self):
+        """A model-less later chunk (usage-only final chunk) must not erase a
+        model id already captured."""
+        asm = StreamResponseAssembler()
+        asm.add_sse_line('data: {"model":"openai/gpt-4o","choices":[{"delta":{"content":"A"}}]}')
+        asm.add_sse_line('data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}')
+        asm.add_sse_line('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}')
+        assert asm.assemble()["upstream_model"] == "openai/gpt-4o"

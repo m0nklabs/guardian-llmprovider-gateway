@@ -25,8 +25,9 @@ from app.gateway.degeneration import log_cutoff, make_detector
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
+from app.cloud_inference.routing import CloudPolicyRequestError
 from app.capture.policy import PolicyResult
-from app.capture.schema import BuildContext
+from app.capture.schema import BuildContext, sanitize_upstream_model
 from app.capture.stream_assembler import StreamResponseAssembler
 from app.config_loader import CONFIG
 from app.gateway.caretaker_client import (
@@ -43,6 +44,7 @@ from app.gateway.queue_helpers import (
 from app.gateway.streaming import StreamProgressWatchdog
 from app.log_safety import clean_log_value
 from app.proxy.providers import ProviderRegistry, _expand_env
+from app.sse import sse_data_payload
 
 logger = logging.getLogger("Guardian")
 
@@ -366,8 +368,9 @@ def _extract_cloud_usage_mirror(payload: Any) -> dict[str, Any]:
     """Mirror rich upstream usage fields from a non-streaming response.
 
     Returns a dict with any of ``completion_tokens_details``,
-    ``native_tokens_reasoning``, ``native_tokens_cached``, ``cost`` and
-    ``provider_name`` — only the keys the upstream actually reported.
+    ``native_tokens_reasoning``, ``native_tokens_cached``, ``cost``,
+    ``provider_name`` and ``upstream_model`` — only the keys the upstream
+    actually reported.
     """
     mirror: dict[str, Any] = {}
     if not isinstance(payload, dict):
@@ -392,7 +395,45 @@ def _extract_cloud_usage_mirror(payload: Any) -> dict[str, Any]:
     reported_provider = payload.get("provider")
     if isinstance(reported_provider, str) and reported_provider:
         mirror["provider_name"] = reported_provider
+    # Provider-reported served model id (issue #127), the non-streaming twin
+    # of the stream assembler's capture.  Only a usable identifier is kept.
+    reported_model = sanitize_upstream_model(payload.get("model"))
+    if reported_model is not None:
+        mirror["upstream_model"] = reported_model
     return mirror
+
+
+def _sse_data_payload(line: str) -> str | None:
+    """Return the payload of one ordinary SSE data line, ``None`` for the rest.
+
+    The rule itself lives in one place — :func:`app.sse.sse_data_payload`,
+    importable from ``app.capture`` without the cycle that kept a third copy
+    alive (issue #133).  This name stays as the cloud-forwarding seam because
+    both consumers here (the model sniffer and the degeneration guard) call it
+    and ``tests/unit/test_cloud_forwarding.py`` pins the rule through it; it
+    holds no rule of its own, so the copies cannot drift apart again.
+    """
+    return sse_data_payload(line)
+
+
+def _reported_model_from_line(line: str) -> str | None:
+    """Return the usable provider-reported model id of one raw SSE line.
+
+    Only the real ``data: [DONE]`` sentinel is skipped: a JSON chunk whose
+    content happens to spell ``[DONE]`` is an ordinary data line and may carry
+    the model (review finding on PR #128: a substring test dropped exactly
+    those chunks, losing their model id).
+    """
+    payload = _sse_data_payload(line)
+    if payload is None:
+        return None
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return sanitize_upstream_model(data.get("model"))
 
 
 class _CloudClientDisconnected(Exception):
@@ -612,6 +653,21 @@ async def forward_to_cloud_provider(
             effective_path, candidate_json_body, candidate_body, needs_translation = (
                 _prepare_cloud_candidate_request(provider, upstream_model, path, json_body, cloud_key_fingerprint)
             )
+        except CloudPolicyRequestError as exc:
+            _finish_live_request_usage(request, status_code=400, response_bytes=0)
+            _dispatch_capture_request_failed(
+                capture_ctx,
+                error_code="service_tier_policy_conflict",
+                http_status=400,
+                sanitized_message=str(exc),
+                queue_wait_ms=0,
+                duration_ms=(time.monotonic() - cloud_capture_start_time) * 1000 if cloud_capture_start_time else None,
+                attempts=attempt_index + 1,
+                policy_result=capture_policy_result,
+            ) if capture_ctx is not None else None
+            raise HTTPException(status_code=400, detail={
+                "error": "service_tier_policy_conflict", "message": str(exc),
+            }) from exc
         except ResponsesRequestError as exc:
             logger.info(
                 "🌉 Responses bridge: rejecting /v1/responses request for '%s': %s",
@@ -1107,6 +1163,7 @@ async def forward_to_cloud_provider(
                     native_tokens_cached=_cloud_usage_mirror.get("native_tokens_cached"),
                     cost=_cloud_usage_mirror.get("cost"),
                     provider_name=_cloud_usage_mirror.get("provider_name"),
+                    upstream_model=_cloud_usage_mirror.get("upstream_model"),
                     http_status=resp.status_code,
                     degeneration_cutoff=_cloud_degeneration_cut,
                     streamed=False,
@@ -1170,8 +1227,15 @@ async def forward_to_cloud_provider(
                     headers={"Content-Type": "application/json", **debug_headers},
                 )
 
+            response_content = resp.content
+            if (getattr(provider, "service_tier_policy", "disabled") == "lowest_cost"
+                    and resp.status_code < 400 and isinstance(payload, dict) and "model" in payload
+                    and "error" not in payload and payload.get("type") != "error"):
+                # :floor is upstream routing syntax, not a new client model.
+                payload["model"] = response_model_name
+                response_content = json.dumps(payload).encode("utf-8")
             return Response(
-                content=resp.content,
+                content=response_content,
                 status_code=resp.status_code,
                 headers={**_sanitize_proxied_response_headers(resp.headers), **debug_headers},
             )
@@ -1202,14 +1266,26 @@ async def forward_to_cloud_provider(
 
     _cloud_deg_detector = make_detector()
     _cloud_degeneration_cut = False
+    # Provider-reported served model id (issue #127).  Sniffed from the RAW
+    # upstream chunks: the Anthropic/Responses cloud branches below hand the
+    # client — and therefore the capture assembler — Guardian's own
+    # client-facing model name, which is the requested identity, not what
+    # served the request.  Every chunk is inspected and the LAST usable value
+    # wins (the assembler's "latest usable wins" contract); a later chunk
+    # without a usable model never erases an earlier one.  Cost: one extra
+    # JSON parse per upstream chunk, and only while capture is on.
+    _cloud_reported_model: str | None = None
 
     async def _read_sse_lines():
         """Yield raw SSE lines from the upstream response with watchdog.
 
-        Degeneration guard: feed every content delta; on a detected
-        repetition loop stop consuming upstream and synthesize a clean
-        OpenAI finish (finish_reason "length") so the client sees a normal
-        stream end — no budget burned on the loop."""
+        Degeneration guard: feed every chunk's content delta — the real
+        ``data: [DONE]`` sentinel is the only line skipped, so a chunk whose
+        text merely spells the marker is observed like any other.  On a
+        detected repetition loop stop consuming upstream and synthesize a
+        clean OpenAI finish (finish_reason "length") so the client sees a
+        normal stream end — no budget burned on the loop."""
+        nonlocal _cloud_reported_model
         watchdog = StreamProgressWatchdog(provider.timeout_seconds)
         async for line in _iter_sse_lines_with_watchdog(
             resp,
@@ -1220,13 +1296,20 @@ async def forward_to_cloud_provider(
             model_name=model_name,
             heartbeat_interval_s=STREAM_HEARTBEAT_INTERVAL_S,
         ):
-            if (
-                _cloud_deg_detector.enabled
-                and line.startswith("data: ")
-                and "[DONE]" not in line
-            ):
+            if _cloud_assembler is not None:
+                _chunk_model = _reported_model_from_line(line)
+                # Only a usable value overwrites: an earlier valid id is never
+                # erased by a chunk that carries none.
+                if _chunk_model is not None:
+                    _cloud_reported_model = _chunk_model
+            # Only a real chunk is fed to the detector: ``_sse_data_payload``
+            # rejects the ``data: [DONE]`` sentinel by exact comparison, so a
+            # chunk whose content merely spells the marker is still observed
+            # (issue #129).
+            _deg_payload = _sse_data_payload(line) if _cloud_deg_detector.enabled else None
+            if _deg_payload is not None:
                 try:
-                    _deg_data = json.loads(line[6:])
+                    _deg_data = json.loads(_deg_payload)
                     _deg_delta = (_deg_data.get("choices") or [{}])[0].get("delta") or {}
                     _deg_text = (
                         _deg_delta.get("content")
@@ -1366,6 +1449,18 @@ async def forward_to_cloud_provider(
                     if line.startswith("data: "):
                         try:
                             data = json.loads(line[6:])
+                            if (getattr(provider, "service_tier_policy", "disabled") == "lowest_cost"
+                                    and isinstance(data, dict) and "error" not in data
+                                    and data.get("type") != "error"):
+                                identity_changed = "model" in data
+                                if identity_changed:
+                                    data["model"] = response_model_name
+                                message = data.get("message")
+                                if isinstance(message, dict) and "model" in message:
+                                    message["model"] = response_model_name
+                                    identity_changed = True
+                                if identity_changed:
+                                    line = "data: " + json.dumps(data)
                             usage = data.get("usage") or {}
                             if isinstance(usage, dict):
                                 usage_totals["prompt_tokens"] = max(
@@ -1445,6 +1540,11 @@ async def forward_to_cloud_provider(
                                 "native_tokens_cached",
                                 "cost",
                                 "provider_name",
+                                # In-stream upstream error metadata
+                                # (issue #125) — present only when the
+                                # assembler saw an error payload.
+                                "error_code",
+                                "error_type",
                             ):
                                 _mirror_val = _cloud_assembled.get(_mirror_key)
                                 if _mirror_val is not None:
@@ -1471,6 +1571,13 @@ async def forward_to_cloud_provider(
                         native_tokens_cached=_cloud_stream_mirror.get("native_tokens_cached"),
                         cost=_cloud_stream_mirror.get("cost"),
                         provider_name=_cloud_stream_mirror.get("provider_name"),
+                        # Provider-reported model, sniffed from the raw
+                        # upstream chunks — never the assembler's value,
+                        # which can be Guardian's translated client-facing
+                        # model name on the translation branches (#127).
+                        upstream_model=_cloud_reported_model,
+                        error_code=_cloud_stream_mirror.get("error_code"),
+                        error_type=_cloud_stream_mirror.get("error_type"),
                         prompt_tokens=usage_totals["prompt_tokens"],
                         completion_tokens=usage_totals["completion_tokens"],
                         http_status=resp.status_code,

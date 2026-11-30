@@ -1,0 +1,37 @@
+[Unit]
+Description=Guardian capture archive (verified move of cold *.jsonl.gz segments and their media)
+Documentation=file://@INSTALL_DIR@/docs/INSTALL.md
+# Template, not an installed unit. Rendering and installing it is an OPERATOR
+# STEP: scripts/install.sh renders the gateway unit and the nginx configs by
+# name and never touches this file, so nothing here is installed, enabled or
+# started by an installation. See "Capture archive timer" in docs/INSTALL.md.
+#
+# The mount check appears twice on purpose. ConditionPathIsMountPoint makes
+# systemd SKIP the unit (a skipped oneshot is not a failure) when the archive
+# disk is absent, and scripts/archive_capture.py refuses on its own — exit 2,
+# nothing written — if it ever runs with the destination on the root
+# filesystem. Without the mount, /mnt/barracuda2/guardian-capture-archive is an
+# ordinary directory on the disk the archive exists to relieve.
+ConditionPathIsMountPoint=/mnt/barracuda2
+# Deliberately NO Requires=/After= on guardian-llmprovider-gateway: this unit
+# only reads data/capture and writes the archive. It must never delay, restart
+# or fail Guardian, and archiving while Guardian is stopped (or mid-restart) is
+# fine — the capture tree is on disk, not in memory. The script never touches
+# the active WAL, and it enters media/ only to move a file a cold segment
+# references (after verifying it and only when no local segment needs it), so a
+# run cannot disturb a live capture.
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+WorkingDirectory=@INSTALL_DIR@
+# The script keeps the last 7 days local (--min-age-days 7) and archives only
+# colder segments, after a 10-minute rotation grace. It is a no-op most hours.
+ExecStart=@INSTALL_DIR@/venv/bin/python @INSTALL_DIR@/scripts/archive_capture.py
+# A 40 GB first run on a slow disk is legitimate; a wedged rsync is not allowed
+# to keep the unit "activating" forever.
+TimeoutStartSec=6h
+# This is background housekeeping: it must never compete with inference for CPU
+# or disk bandwidth.
+Nice=10
+IOSchedulingClass=idle

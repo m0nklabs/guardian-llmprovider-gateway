@@ -14,15 +14,16 @@ from __future__ import annotations
 import logging
 import os
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from app.capture.errors import CaptureConfigError
 from app.paths import global_settings_file
 
 logger = logging.getLogger("Guardian.Capture.Config")
+
 
 DEFAULT_CAPTURE_ROOT = "data/capture"
 DEFAULT_POLICY_VERSION = "1.0.0"
@@ -337,30 +338,79 @@ def _normalize_correlation_headers(raw: Any) -> list[str]:
     return normalized or list(DEFAULT_CORRELATION_HEADERS)
 
 
-def load_capture_config(settings_path: Path | None = None) -> CaptureConfig:
-    """Load capture configuration from global.settings.yaml with env-var overrides.
+#: Accepted spelling of the two permission modes, repeated verbatim in the
+#: rejection message for a malformed one so the operator sees the fix without
+#: reading this module.  ``416`` and ``0o640`` are the same mode, and both
+#: spellings have to work because PyYAML implements **YAML 1.1**, which has no
+#: ``0o`` integer form (that is YAML 1.2): a bare ``0640`` loads as the integer
+#: 416, while ``0o640`` loads as the *string* ``'0o640'`` and is read by the
+#: octal-string path below.  Dropping either path would reject a value the
+#: settings file can legitimately hold.
+_MODE_ACCEPTED_FORMS = (
+    "give an octal string such as '0640' or '0o640', or an integer "
+    "(416 is 0o640)"
+)
 
-    Returns a default (disabled) config if the section is absent or the file
-    is unreadable.
+
+def _parse_mode(key: str, raw: Any) -> int:
+    """Read one capture permission mode from its configured value.
+
+    Accepted forms: an octal string — ``'0640'``, ``'0o640'``, ``'640'``, i.e.
+    exactly what :func:`int` accepts with base 8, so every string that was
+    accepted before is still accepted — or an integer (``416``).  Which one you
+    get depends on YAML: PyYAML is YAML 1.1, so a bare ``0640`` arrives as the
+    integer 416 while ``0o640`` (a YAML 1.2 form PyYAML does not implement)
+    arrives as the string ``'0o640'``.
+
+    A ``bool`` is refused explicitly.  It is an ``int`` subclass, so ``True``
+    and ``False`` would otherwise be read as ``0o1``/``0o0``: the former tripped
+    the world-access refusal with a message about a mode nobody wrote, and the
+    latter was accepted silently as "no permissions at all".
+
+    Anything else raises :class:`CaptureConfigError` naming the key, the value
+    as written and the accepted forms, so a typo never surfaces as an ``int()``
+    traceback that names neither the setting nor the file it came from.
     """
-    if settings_path is None:
-        settings_path = global_settings_file()
+    if isinstance(raw, bool):
+        raise CaptureConfigError(
+            f"capture.{key}={raw!r} is not a valid mode (a bool is not a mode — "
+            f"it would mean {oct(int(raw))}); {_MODE_ACCEPTED_FORMS}"
+        )
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw, 8)
+        except ValueError:
+            pass  # fall through to the shared rejection below
+    raise CaptureConfigError(
+        f"capture.{key}={raw!r} is not a valid mode; {_MODE_ACCEPTED_FORMS}"
+    )
 
-    capture_section: dict[str, Any] = {}
-    try:
-        if settings_path.exists():
-            with open(settings_path, "r") as f:
-                full_cfg = yaml.safe_load(f) or {}
-            capture_section = full_cfg.get("capture", {}) or {}
-    except Exception as exc:
-        logger.warning("Failed to load capture config from %s: %s — using defaults", settings_path, exc)
-        capture_section = {}
+
+def capture_config_from_section(
+    capture_section: Mapping[str, Any] | None,
+) -> CaptureConfig:
+    """Build a validated :class:`CaptureConfig` from a parsed ``capture:`` section.
+
+    Pure: it never touches the filesystem, so the values it produces come from
+    the mapping the caller already holds.  :func:`load_capture_config` reads the
+    settings file and delegates here; a caller that has already parsed and
+    validated a document (the permission audit) uses this directly, so the modes
+    it validated are the modes that get used with no second read in between —
+    the loader's documented fallback would otherwise be able to substitute the
+    0640/0750 defaults for a configured 0600/0700 mid-run.
+
+    ``None`` and an empty mapping mean "nothing configured" and yield the
+    documented defaults (capture disabled, 0640/0750).
+    """
+    section = capture_section or {}
 
     # The client_ref secret is never stored in YAML; read from env at runtime.
     # It is NOT passed into the config object itself.
 
     def _get(key: str, default: Any) -> Any:
-        val = capture_section.get(key, default)
+        val = section.get(key, default)
         if isinstance(val, str) and val.startswith("${") and val.endswith("}"):
             env_var = val[2:-1]
             val = os.environ.get(env_var, "")
@@ -369,7 +419,7 @@ def load_capture_config(settings_path: Path | None = None) -> CaptureConfig:
     file_mode_raw = _get("file_mode", DEFAULT_FILE_MODE)
     dir_mode_raw = _get("directory_mode", DEFAULT_DIRECTORY_MODE)
 
-    config = CaptureConfig(
+    return CaptureConfig(
         enabled=bool(_get("enabled", False)),
         local_capture=bool(_get("local_capture", False)),
         cloud_capture=bool(_get("cloud_capture", False)),
@@ -394,8 +444,8 @@ def load_capture_config(settings_path: Path | None = None) -> CaptureConfig:
         max_pending_events=int(_get("max_pending_events", DEFAULT_MAX_PENDING_EVENTS)),
         max_file_bytes=int(_get("max_file_bytes", DEFAULT_MAX_FILE_BYTES)),
         max_file_age_seconds=int(_get("max_file_age_seconds", DEFAULT_MAX_FILE_AGE_SECONDS)),
-        file_mode=int(file_mode_raw, 8) if isinstance(file_mode_raw, str) else file_mode_raw,
-        directory_mode=int(dir_mode_raw, 8) if isinstance(dir_mode_raw, str) else dir_mode_raw,
+        file_mode=_parse_mode("file_mode", file_mode_raw),
+        directory_mode=_parse_mode("directory_mode", dir_mode_raw),
         capture_root=str(_get("capture_root", DEFAULT_CAPTURE_ROOT)),
         policy_version=str(_get("policy_version", DEFAULT_POLICY_VERSION)),
         instance_id=str(_get("instance_id", str(uuid.uuid4()))),
@@ -403,6 +453,46 @@ def load_capture_config(settings_path: Path | None = None) -> CaptureConfig:
             _get("correlation_headers", list(DEFAULT_CORRELATION_HEADERS))
         ),
     )
+
+
+def load_capture_config(settings_path: Path | None = None) -> CaptureConfig:
+    """Load capture configuration from global.settings.yaml with env-var overrides.
+
+    Returns a default (disabled) config if the section is absent or the file
+    is unreadable.  That fail-open behaviour is deliberate for a writer — which
+    is why the permission audit does not use it to resolve the modes it will
+    ``chmod`` to (see :func:`capture_config_from_section`).
+
+    A capture value that *is* readable but invalid is never fail-open: a
+    malformed mode raises :class:`CaptureConfigError` naming the setting, the
+    value as written and the accepted forms, prefixed with this file's path.
+    """
+    # PyYAML is imported here, not at module scope: this package must stay
+    # importable without it so `guardianctl --help` (and the CLI's own
+    # "PyYAML not installed" message for `permissions`) still work on a machine
+    # where the parser is missing.  Everything that really needs YAML arrives
+    # through this function (issue #135).
+    import yaml
+
+    if settings_path is None:
+        settings_path = global_settings_file()
+
+    capture_section: Mapping[str, Any] = {}
+    try:
+        if settings_path.exists():
+            with open(settings_path, "r") as f:
+                full_cfg = yaml.safe_load(f) or {}
+            capture_section = full_cfg.get("capture", {}) or {}
+    except Exception as exc:
+        logger.warning("Failed to load capture config from %s: %s — using defaults", settings_path, exc)
+        capture_section = {}
+
+    try:
+        config = capture_config_from_section(capture_section)
+    except CaptureConfigError as exc:
+        # This is where a misconfigured startup surfaces, so name the file:
+        # capture_config_from_section() is pure and has no path to name.
+        raise CaptureConfigError(f"{settings_path}: {exc}") from exc
 
     logger.info(
         "Capture config loaded: enabled=%s, local=%s, cloud=%s, cloud_allowlist=%s, "

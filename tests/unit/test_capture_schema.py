@@ -25,6 +25,7 @@ from app.capture.schema import (
     compute_client_ref,
     compute_event_id,
     compute_record_auth,
+    sanitize_upstream_model,
 )
 
 # ── Constants ──────────────────────────────────────────────────────────
@@ -80,9 +81,10 @@ class TestSchemaIdentity:
         assert SCHEMA_VERSION.startswith("1.")
         assert re.match(r"^1\.\d+\.\d+$", SCHEMA_VERSION)
 
-    def test_schema_version_bumped_to_1_2_0(self):
-        # Additive minor bumps: C1-C11 batch (1.1.0), degeneration_cutoff field (1.2.0).
-        assert SCHEMA_VERSION == "1.2.0"
+    def test_schema_version_bumped_to_1_3_0(self):
+        # Additive minor bumps: C1-C11 batch (1.1.0), degeneration_cutoff
+        # (1.2.0), in-stream upstream error metadata (1.3.0, issue #125).
+        assert SCHEMA_VERSION == "1.3.0"
 
 
 # ── Event ID computation ───────────────────────────────────────────────
@@ -763,6 +765,69 @@ class TestIntCoercionC2:
 # ── Capture-feedback 1.1.0: correlation header config (C6) ──────────────
 
 
+class TestLoadFallbackIsFailOpen:
+    """The runtime loader's fallback is fail-open — deliberately.
+
+    A writer must keep capturing when its settings file is unreadable, so
+    ``load_capture_config`` substitutes the documented defaults.  That means the
+    fallback also substitutes the *modes*: a configured ``0600``/``0700`` becomes
+    ``0640``/``0750``, i.e. group read is granted.  This pins the behaviour (and
+    the reason the permission audit builds its config from the document it
+    validated instead of re-reading the file).
+    """
+
+    def test_missing_file_falls_back_to_the_documented_defaults(self, tmp_path):
+        from app.capture.config import (
+            DEFAULT_DIRECTORY_MODE,
+            DEFAULT_FILE_MODE,
+            load_capture_config,
+        )
+
+        cfg = load_capture_config(tmp_path / "absent.yaml")
+        assert (cfg.file_mode, cfg.directory_mode) == (
+            DEFAULT_FILE_MODE,
+            DEFAULT_DIRECTORY_MODE,
+        )
+
+    def test_unparsable_file_falls_back_to_the_documented_defaults(self, tmp_path):
+        from app.capture.config import (
+            DEFAULT_DIRECTORY_MODE,
+            DEFAULT_FILE_MODE,
+            load_capture_config,
+        )
+
+        settings = tmp_path / "global.settings.yaml"
+        settings.write_text("capture: [unparsable\n")
+        cfg = load_capture_config(settings)
+        assert (cfg.file_mode, cfg.directory_mode) == (
+            DEFAULT_FILE_MODE,
+            DEFAULT_DIRECTORY_MODE,
+        )
+
+    def test_the_fallback_mode_grants_group_read(self):
+        from app.capture.config import DEFAULT_DIRECTORY_MODE, DEFAULT_FILE_MODE
+
+        assert (DEFAULT_FILE_MODE, DEFAULT_DIRECTORY_MODE) == (0o640, 0o750)
+        assert DEFAULT_FILE_MODE & 0o040, "the fallback is fail-open on the mode"
+        assert DEFAULT_DIRECTORY_MODE & 0o050
+
+    def test_a_section_keeps_the_configured_stricter_modes(self, tmp_path):
+        from app.capture.config import (
+            DEFAULT_DIRECTORY_MODE,
+            DEFAULT_FILE_MODE,
+            load_capture_config,
+        )
+
+        settings = tmp_path / "global.settings.yaml"
+        settings.write_text(
+            "capture:\n  file_mode: '0600'\n  directory_mode: '0700'\n"
+        )
+        cfg = load_capture_config(settings)
+        assert (cfg.file_mode, cfg.directory_mode) == (0o600, 0o700)
+        assert cfg.file_mode != DEFAULT_FILE_MODE
+        assert cfg.directory_mode != DEFAULT_DIRECTORY_MODE
+
+
 class TestCorrelationHeaderConfigC6:
     def test_default_is_x_request_id(self):
         cfg = CaptureConfig()
@@ -1091,3 +1156,550 @@ class TestCaptureDispatchExtractionC4C5C6:
             requested_model="llama3.2-3b",
         )
         assert stub.received_kwargs["caller_request_id"] is None
+
+
+class TestCompletedEventStreamError:
+    """Issue #125 — an upstream error delivered inside an HTTP 200 stream.
+
+    The code/type are metadata and land on ``request_completed``; the
+    message text never does, and a normal completion is byte-identical to
+    before (absent-stays-absent).
+    """
+
+    def test_error_metadata_recorded_when_present(self, capture_config, base_ctx):
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            finish_reason=None,
+            incomplete=True,
+            http_status=200,
+            error_code="502",
+            error_type="provider_error",
+            sequence=1,
+        )
+        assert event["error_code"] == "502"
+        assert event["error_type"] == "provider_error"
+        # Existing keys keep their value/type: the stream really did end
+        # without a finish reason.
+        assert event["finish_reason"] is None
+        assert event["incomplete"] is True
+
+    def test_error_fields_absent_on_normal_completion(self, capture_config, base_ctx):
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="Hello!",
+            finish_reason="stop",
+            http_status=200,
+            sequence=1,
+        )
+        assert "error_code" not in event
+        assert "error_type" not in event
+
+    def test_message_text_never_lands_on_event(self, capture_config, base_ctx):
+        message = "Provider returned an empty response"
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code="502",
+            error_type=message,  # prose passed by mistake must not be stored
+            sequence=1,
+        )
+        assert event["error_code"] == "502"
+        assert "error_type" not in event
+        assert message not in json.dumps(event)
+
+    def test_prose_as_code_is_rejected(self, capture_config, base_ctx):
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code="Provider returned an empty response",
+            sequence=1,
+        )
+        assert "error_code" not in event
+
+    def test_payload_shaped_metadata_is_rejected(self, capture_config, base_ctx):
+        """Finding from PR #126 review: whitespace-free JSON/URL/key-value is
+        payload, not metadata, and must never land on the event."""
+        for bad in ('{"prompt":"private"}', "https://provider.example/secret", "k=v&x=y"):
+            event = build_request_completed_event(
+                capture_config, base_ctx,
+                response_content="",
+                http_status=200,
+                error_code=bad,
+                error_type=bad,
+                sequence=1,
+            )
+            assert "error_code" not in event, bad
+            assert "error_type" not in event, bad
+
+    def test_metadata_is_bounded_not_truncated(self, capture_config, base_ctx):
+        """Over-long values are rejected, never truncated (PR #126 review)."""
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code="9" * 200,
+            error_type="t" * 200,
+            sequence=1,
+        )
+        assert "error_code" not in event
+        assert "error_type" not in event
+
+    def test_credential_prefix_with_prose_suffix_is_rejected(self, capture_config, base_ctx):
+        """Review finding 2 (PR #126): the whole stripped value is validated,
+        so truncation cannot leave an identifier-shaped credential prefix."""
+        leak = "sk-" + "a" * 80 + " was rejected"
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code=leak,
+            error_type=leak,
+            sequence=1,
+        )
+        assert "error_code" not in event
+        assert "error_type" not in event
+        assert "sk-" not in json.dumps(event)
+
+    def test_fractional_error_code_is_dropped(self, capture_config, base_ctx):
+        """Review finding 3 (PR #126): a numeric ``502.5`` must not be
+        rewritten into the different code ``"502"``; it is omitted, while
+        ``502.0`` keeps its numeric identity."""
+        dropped = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code=502.5,
+            error_type="provider_error",
+            sequence=1,
+        )
+        assert "error_code" not in dropped
+        assert dropped["error_type"] == "provider_error"
+
+        integral = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code=502.0,
+            sequence=1,
+        )
+        assert integral["error_code"] == "502"
+
+    def test_string_error_code_stays_opaque(self, capture_config, base_ctx):
+        """A *string* code is metadata as reported — dotted codes are legal
+        provider identifiers and are stored verbatim."""
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            http_status=200,
+            error_code="provider.rate_limited",
+            sequence=1,
+        )
+        assert event["error_code"] == "provider.rate_limited"
+
+    def test_stream_dispatch_pulls_error_metadata_from_assembler(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.capture.stream_assembler import StreamResponseAssembler
+        from app.gateway import capture_dispatch
+
+        stub = _StubCaptureController()
+        monkeypatch.setattr(capture_dispatch, "get_capture_controller", lambda: stub)
+        assembler = StreamResponseAssembler()
+        assembler.add_sse_line(
+            'data: {"error":{"code":502,"message":"Provider returned an empty '
+            'response","type":"provider_error"}}'
+        )
+        assembler.add_sse_line("data: [DONE]")
+        ctx = BuildContext(
+            request_id="req-stream-error-1",
+            endpoint="/v1/chat/completions",
+            ingress_protocol=PROTOCOL_OPENAI,
+            route_type=ROUTE_LOCAL,
+            requested_model="llama3.2-3b",
+            resolved_model="llama3.2-3b",
+            capture_policy_version="1.0.0",
+            instance_id=TEST_INSTANCE_ID,
+            client_fingerprint=TEST_FINGERPRINT,
+        )
+        capture_dispatch.dispatch_capture_stream_completed(
+            None, "req-stream-error-1", "cli", "llama3.2-3b",
+            ctx, SimpleNamespace(should_capture=True), assembler,
+            {"prompt_tokens": 0, "completion_tokens": 0}, "chat/completions", 200,
+        )
+        kwargs = stub.completed_kwargs[0]
+        assert kwargs["error_code"] == "502"
+        assert kwargs["error_type"] == "provider_error"
+        # The failure was previously invisible: no finish reason, incomplete.
+        assert kwargs["finish_reason"] is None
+        assert kwargs["incomplete"] is True
+
+    def test_stream_dispatch_omits_error_metadata_on_normal_stream(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.capture.stream_assembler import StreamResponseAssembler
+        from app.gateway import capture_dispatch
+
+        stub = _StubCaptureController()
+        monkeypatch.setattr(capture_dispatch, "get_capture_controller", lambda: stub)
+        assembler = StreamResponseAssembler()
+        assembler.add_sse_line('data: {"choices":[{"delta":{"content":"Hi"}}]}')
+        assembler.add_sse_line('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}')
+        assembler.add_sse_line("data: [DONE]")
+        ctx = BuildContext(
+            request_id="req-stream-error-2",
+            endpoint="/v1/chat/completions",
+            ingress_protocol=PROTOCOL_OPENAI,
+            route_type=ROUTE_LOCAL,
+            requested_model="llama3.2-3b",
+            resolved_model="llama3.2-3b",
+            capture_policy_version="1.0.0",
+            instance_id=TEST_INSTANCE_ID,
+            client_fingerprint=TEST_FINGERPRINT,
+        )
+        capture_dispatch.dispatch_capture_stream_completed(
+            None, "req-stream-error-2", "cli", "llama3.2-3b",
+            ctx, SimpleNamespace(should_capture=True), assembler,
+            {"prompt_tokens": 0, "completion_tokens": 0}, "chat/completions", 200,
+        )
+        kwargs = stub.completed_kwargs[0]
+        assert kwargs["error_code"] is None
+        assert kwargs["error_type"] is None
+        assert kwargs["finish_reason"] == "stop"
+
+
+class TestUpstreamModelSanitizer:
+    """Issue #127 — a model identifier is not an enum member.
+
+    It legitimately carries ``/ . : - _ @`` and digits, so it gets its own
+    bounded identifier rule instead of the ``error_code`` charset.
+    """
+
+    @pytest.mark.parametrize("value", [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "openai/gpt-5.1",
+        "openai/gpt-4o-2024-08-06",
+        "anthropic/claude-4.5-sonnet",
+        "anthropic/claude-sonnet-4.5",
+        "claude-3.5-sonnet",
+        "models/gemini-2.5-flash",
+        "meta-llama/llama-3.3-70b-instruct",
+        "DeepSeek-V3.2-Exp",
+        # Provider-qualified ``:variant`` ids keep the colon: the colon comes
+        # after the first slash, so it is a variant separator, not a scheme.
+        "openrouter/openai/gpt-4o:floor",
+        "google/gemini-3-pro:free",
+        "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+        "nvidia/llama-3.1-nemotron-70b-instruct:floor",
+        "m",
+        "9",
+    ])
+    def test_accepts_real_model_ids(self, value):
+        assert sanitize_upstream_model(value) == value
+
+    def test_strips_surrounding_whitespace(self):
+        assert sanitize_upstream_model("  openai/gpt-4o\n") == "openai/gpt-4o"
+
+    def test_boundary_length_is_128_and_129_is_rejected(self):
+        longest = "a" * 128
+        assert sanitize_upstream_model(longest) == longest
+        assert sanitize_upstream_model("a" * 129) is None
+
+    @pytest.mark.parametrize("value", [
+        # Embedded JSON.
+        '{"prompt":"private"}',
+        '{"model":"x"}',
+        # URLs — the colon and slash alone are legal *inside* an id, so the
+        # scheme/authority separator is what makes this a URL.
+        "http://provider.example/secret",
+        "https://provider.example/secret",
+        "HTTP://provider.example/secret",
+        "//provider.example/secret",
+        # Addresses are rejected structurally, not by a scheme list, so this
+        # covers every scheme — including ones nobody has invented yet
+        # (review findings on PR #128: ``mailto:``/``file:``, then
+        # ``tel:``/``sip:``).
+        "mailto:alice@example.com",
+        "MAILTO:Alice@Example.com",
+        "tel:15551234567",
+        "tel:+15551234567",
+        "sip:alice@example.com",
+        "file:/private/path",
+        "File:/etc/passwd",
+        "data:text/plain;base64,QQ==",
+        "javascript:alert",
+        "http:provider.example",
+        "ws://provider.example/secret",
+        "wss://provider.example/secret",
+        "ftp:provider.example/secret",
+        "ssh://provider.example/secret",
+        "gopher:/provider.example/secret",
+        "unknownscheme:whatever/next",
+        # Deliberate trade-off of the structural rule: a provider-less tag id
+        # has a colon before any slash, which is indistinguishable from an
+        # address scheme.  ``qwen2.5-coder:32b`` and ``llama3.1:8b`` therefore
+        # yield ``null`` (see the dedicated trade-off test below and
+        # docs/schema.md).
+        "qwen2.5-coder:32b",
+        "llama3.1:8b",
+        # An empty path segment is not a model id either (no scheme needed).
+        "openai//gpt-4o",
+        "openrouter/openai//gpt-4o",
+        # An ``@`` makes a value a contact address; no model id needs one.
+        "qwen2.5-coder:32b@q4_k_m",
+        "openai/gpt-4o@provider",
+        # Query strings / key-value pairs.
+        "k=v&x=y",
+        "model=gpt-4o",
+        # Prose and any whitespace.
+        "Provider returned an empty response",
+        "gpt-4o was not found",
+        "gpt\t4o",
+        "gpt 4o",
+        # Non-id shapes.
+        "",
+        "   ",
+        "/gpt-4o",
+        "gpt-4o/",
+        "-gpt-4o",
+        "gpt-4o,",
+        "openai/gpt-4o;",
+        None,
+        502,
+        4.5,
+        True,
+        ["gpt-4o"],
+        {"model": "gpt-4o"},
+    ])
+    def test_rejects_payload_shapes_and_non_strings(self, value):
+        assert sanitize_upstream_model(value) is None
+
+    def test_whole_value_validated_before_bounding(self):
+        """PR #126 lesson: validating after truncation would keep an
+        identifier-shaped 128-char prefix while the suffix that proves it is
+        not a model id falls off the end — a credential fragment could leak
+        as ``upstream_model``.  Over-long values are rejected outright."""
+        leak = "sk-" + "a" * 200 + " was rejected"
+        assert sanitize_upstream_model(leak) is None
+        # Same shape without the prose suffix is still over-long → rejected,
+        # never truncated to its first 128 characters.
+        assert sanitize_upstream_model("sk-" + "a" * 200) is None
+        assert sanitize_upstream_model("a" * 128 + "B") is None
+
+
+class TestCompletedEventUpstreamModel:
+    """Issue #127 — ``request_completed.upstream_model`` is provider-decided.
+
+    It is populated only when the provider reported a usable value; unknown
+    stays exactly as before (``null``), so no consumer breaks.
+    """
+
+    def test_provider_reported_model_lands_on_event(self, capture_config, base_ctx):
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="Hello!",
+            finish_reason="stop",
+            upstream_model="openai/gpt-4o-2024-08-06",
+            http_status=200,
+            sequence=1,
+        )
+        assert event["upstream_model"] == "openai/gpt-4o-2024-08-06"
+
+    def test_absent_when_provider_reported_nothing(self, capture_config, base_ctx):
+        """The key keeps its pre-#127 contract: present, and null."""
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="Hello!",
+            finish_reason="stop",
+            http_status=200,
+            sequence=1,
+        )
+        assert event["upstream_model"] is None
+
+    def test_never_inferred_from_resolved_model(self, capture_config, base_ctx):
+        """What Guardian decided (``resolved_model``) is not what served."""
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="Hello!",
+            finish_reason="stop",
+            http_status=200,
+            sequence=1,
+        )
+        assert base_ctx.resolved_model == "llama3.2-3b"
+        assert event["upstream_model"] is None
+
+    def test_payload_shaped_values_rejected_at_event_level(self, capture_config, base_ctx):
+        """The event builder is the final guarantee: a payload-shaped value
+        reaching it must not land on the wire."""
+        for bad in (
+            '{"prompt":"private"}',
+            "https://provider.example/secret",
+            "k=v&x=y",
+            "Provider returned an empty response",
+            # Review findings on PR #128: charset-valid addresses.  The rule is
+            # structural (colon before the first slash, or any ``@``), so these
+            # hold for schemes nobody listed yet.
+            "mailto:alice@example.com",
+            "file:/private/path",
+            "tel:15551234567",
+            "sip:alice@example.com",
+            "data:text/plain",
+            "javascript:alert",
+        ):
+            event = build_request_completed_event(
+                capture_config, base_ctx,
+                response_content="",
+                upstream_model=bad,
+                http_status=200,
+                sequence=1,
+            )
+            assert event["upstream_model"] is None, bad
+            assert "private" not in json.dumps(event), bad
+            assert "alice@example.com" not in json.dumps(event), bad
+
+    def test_provider_free_variant_survives_event_level(self, capture_config, base_ctx):
+        """Regression for the same finding: a provider-qualified
+        ``:free``/``:variant`` id keeps its colon — after the first slash the
+        colon is a variant separator, not a scheme."""
+        for good in (
+            "google/gemini-3-pro:free",
+            "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+            "openrouter/openai/gpt-4o:floor",
+        ):
+            event = build_request_completed_event(
+                capture_config, base_ctx,
+                response_content="",
+                upstream_model=good,
+                http_status=200,
+                sequence=1,
+            )
+            assert event["upstream_model"] == good, good
+
+    def test_providerless_tag_id_is_the_deliberate_tradeoff(self, capture_config, base_ctx):
+        """The structural address rule costs provider-less tag ids.
+
+        ``qwen2.5-coder:32b`` / ``llama3.1:8b`` have a colon before any slash,
+        which no shape rule can tell apart from an address scheme
+        (``tel:15551234567`` has the same shape).  They are rejected and the
+        event records ``null`` — documented in ``docs/schema.md`` as the price
+        for closing the address class; a provider-aware rule (trusted local
+        configuration vs. unreliable upstream string) is a later improvement.
+        """
+        for tag in ("qwen2.5-coder:32b", "llama3.1:8b"):
+            assert sanitize_upstream_model(tag) is None, tag
+            event = build_request_completed_event(
+                capture_config, base_ctx,
+                response_content="",
+                upstream_model=tag,
+                http_status=200,
+                sequence=1,
+            )
+            assert event["upstream_model"] is None, tag
+        # Provider-qualified ids are unaffected, so the loss is bounded to
+        # provider-less tags.
+        assert sanitize_upstream_model("openrouter/qwen/qwen2.5-coder:32b") == (
+            "openrouter/qwen/qwen2.5-coder:32b"
+        )
+
+    def test_over_long_value_is_not_truncated_on_event(self, capture_config, base_ctx):
+        event = build_request_completed_event(
+            capture_config, base_ctx,
+            response_content="",
+            upstream_model="sk-" + "a" * 200,
+            http_status=200,
+            sequence=1,
+        )
+        assert event["upstream_model"] is None
+        assert "aaaa" not in json.dumps(event)
+
+    def test_context_value_still_sanitised(self, capture_config, base_ctx):
+        """A routing-time value on the context is bounded the same way."""
+        ctx = replace(base_ctx, upstream_model="https://provider.example/secret")
+        event = build_request_completed_event(
+            capture_config, ctx,
+            response_content="",
+            http_status=200,
+            sequence=1,
+        )
+        assert event["upstream_model"] is None
+
+    def test_stream_dispatch_pulls_model_from_assembler(self, monkeypatch, base_ctx):
+        from types import SimpleNamespace
+
+        from app.capture.stream_assembler import StreamResponseAssembler
+        from app.gateway import capture_dispatch
+
+        stub = _StubCaptureController()
+        monkeypatch.setattr(capture_dispatch, "get_capture_controller", lambda: stub)
+        assembler = StreamResponseAssembler()
+        assembler.add_sse_line('data: {"model":"openai/gpt-4o","choices":[{"delta":{"content":"Hi"}}]}')
+        assembler.add_sse_line('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}')
+        capture_dispatch.dispatch_capture_stream_completed(
+            None, "req-model-1", "cli", "openai/gpt-4o",
+            base_ctx, SimpleNamespace(should_capture=True), assembler,
+            {"prompt_tokens": 0, "completion_tokens": 0}, "chat/completions", 200,
+        )
+        kwargs = stub.completed_kwargs[0]
+        assert kwargs["upstream_model"] == "openai/gpt-4o"
+
+    def test_nonstream_body_model_becomes_upstream_model(self, monkeypatch):
+        import time as _time
+        from types import SimpleNamespace
+
+        from app.gateway import capture_dispatch
+
+        stub = _StubCaptureController()
+        monkeypatch.setattr(capture_dispatch, "get_capture_controller", lambda: stub)
+        ctx = BuildContext(
+            request_id="req-model-2",
+            endpoint="/v1/chat/completions",
+            ingress_protocol=PROTOCOL_OPENAI,
+            route_type=ROUTE_LOCAL,
+            requested_model="orion/chat",
+            resolved_model="orion/chat",
+            capture_policy_version="1.0.0",
+            instance_id=TEST_INSTANCE_ID,
+            client_fingerprint=TEST_FINGERPRINT,
+        )
+        payload = {
+            "model": "meta-llama/llama-3.3-70b-instruct",
+            "choices": [{"message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+        }
+        capture_dispatch.dispatch_capture_nonstream_completed(
+            None, "req-model-2", "cli", "orion/chat",
+            ctx, SimpleNamespace(should_capture=True), payload, 200,
+            _time.monotonic(),
+        )
+        kwargs = stub.completed_kwargs[0]
+        assert kwargs["upstream_model"] == "meta-llama/llama-3.3-70b-instruct"
+
+    def test_nonstream_body_without_model_reports_none(self, monkeypatch):
+        import time as _time
+        from types import SimpleNamespace
+
+        from app.gateway import capture_dispatch
+
+        stub = _StubCaptureController()
+        monkeypatch.setattr(capture_dispatch, "get_capture_controller", lambda: stub)
+        ctx = BuildContext(
+            request_id="req-model-3",
+            endpoint="/v1/chat/completions",
+            ingress_protocol=PROTOCOL_OPENAI,
+            route_type=ROUTE_LOCAL,
+            requested_model="orion/chat",
+            resolved_model="orion/chat",
+            capture_policy_version="1.0.0",
+            instance_id=TEST_INSTANCE_ID,
+            client_fingerprint=TEST_FINGERPRINT,
+        )
+        payload = {"choices": [{"message": {"content": "Hi"}, "finish_reason": "stop"}]}
+        capture_dispatch.dispatch_capture_nonstream_completed(
+            None, "req-model-3", "cli", "orion/chat",
+            ctx, SimpleNamespace(should_capture=True), payload, 200,
+            _time.monotonic(),
+        )
+        assert stub.completed_kwargs[0]["upstream_model"] is None

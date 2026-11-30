@@ -374,6 +374,7 @@ class CaptureController:
         native_tokens_cached: int | None = None,
         cost: float | None = None,
         provider_name: str | None = None,
+        upstream_model: str | None = None,
         queue_wait_ms: float | None = None,
         duration_ms: float | None = None,
         http_status: int | None = None,
@@ -383,6 +384,8 @@ class CaptureController:
         incomplete: bool | None = None,
         attempts: int | None = None,
         degeneration_cutoff: bool | None = None,
+        error_code: str | None = None,
+        error_type: str | None = None,
         sequence: int = 1,
     ) -> None:
         """Dispatch a request_completed event (fail-open)."""
@@ -410,6 +413,7 @@ class CaptureController:
                 native_tokens_cached=native_tokens_cached,
                 cost=cost,
                 provider_name=provider_name,
+                upstream_model=upstream_model,
                 queue_wait_ms=queue_wait_ms,
                 duration_ms=duration_ms,
                 http_status=http_status,
@@ -419,6 +423,8 @@ class CaptureController:
                 incomplete=incomplete,
                 attempts=attempts,
                 degeneration_cutoff=degeneration_cutoff,
+                error_code=error_code,
+                error_type=error_type,
                 sequence=sequence,
             )
             self._dispatch(event)

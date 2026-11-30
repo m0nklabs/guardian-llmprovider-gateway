@@ -11,8 +11,17 @@
   reject unknown names.
 - `schema_version` bumps **additively** within the contract: fields are only
   ever added (or made more reliably present), never removed or renamed.
-  Current version: **1.1.0** (2026-08-30). 1.0.0-era records remain readable —
-  every 1.1.0 field is optional per record.
+  Current version: **1.3.0** (2026-11-22). 1.0.0-era records remain readable —
+  every later field is optional per record. History: 1.1.0 (2026-08-30,
+  C1–C11 feedback batch), 1.2.0 (`degeneration_cutoff`), 1.3.0 (in-stream
+  upstream error metadata `error_code` / `error_type`, issue #125).
+- **#127 did not bump the version.** Populating `upstream_model` adds, removes
+  and renames no field: the key already existed on every event and has always
+  been `null`. Its *value* becomes available when the provider reports one —
+  the "more reliably present" case the policy allows within a version, not a
+  new optional field. Readers that handle `null` (all of them, since the field
+  has never been anything else) are unaffected; a reader that needs to know
+  whether a value is real checks for non-`null`, not `schema_version`.
 
 ## On-disk layout
 
@@ -59,7 +68,8 @@ One inference request produces a small event sequence sharing one `request_id`:
 | `guardian_instance_id`, `client_ref`, `endpoint`, `ingress_protocol`, `route_type`, `requested_model`, `resolved_model`, `capture_policy_version` | — | Context; `client_ref` is an HMAC of the key fingerprint (no keys in records). |
 | `caller_request_id` | str ≤256 | **1.1.0 (C6)** — caller-supplied correlation id echoed from the configured inbound headers (`capture.correlation_headers`, default `["x-request-id"]`). Absent when the client did not send one. |
 | `app_title` / `app_referer` | str ≤256 | **1.1.0 (C5)** — the client's `x-title` / `http-referer` headers when present (OpenRouter-style app attribution). Never fabricated. |
-| `upstream_model`, `provider`, `failover_group` | — | Routing metadata; see provider timing below. |
+| `upstream_model` | str ≤128 \| **null** | **Provider-reported** served model id (issue #127) — what the provider says served the request, never what Guardian decided (`requested_model` / `resolved_model`). See the section below. |
+| `provider`, `failover_group` | — | Routing metadata; see provider timing below. |
 | `record_auth` | obj | Per-record HMAC-SHA256 (`{alg, key_id, mac}`) when `GUARDIAN_CAPTURE_RECORD_AUTH_SECRET` is set. MAC is computed over the line without the `record_auth` field. |
 
 ## `request_received` extras
@@ -87,6 +97,8 @@ One inference request produces a small event sequence sharing one `request_id`:
 | `native_tokens_reasoning` / `native_tokens_cached` | int | **1.1.0 (C5)** — upstream native token accounting when reported. |
 | `cost` | float | **1.1.0 (C5)** — upstream-reported cost when available. |
 | `provider_name` | str | **1.1.0 (C5)** — the actual serving backend from the upstream response (e.g. `Baidu`, `Z.AI`), distinct from the configured `provider` (e.g. `openrouter`). |
+| `error_code` | str ≤64 | **1.3.0 (#125)** — a provider error delivered **inside** an HTTP 200 stream (`{"error":{"code":502,…}}`). Provider-defined code, stringified (an integral `502.0` becomes `"502"`); a normal completion omits the key. Values longer than 64 chars, non-integral numbers, prose and payload-shaped strings are dropped rather than stored or truncated. When the error carries no retainable code/type, the stable Guardian value `upstream_stream_error` is recorded instead, so the failure is never invisible. |
+| `error_type` | str ≤64 | **1.3.0 (#125)** — the provider-defined error type from the same in-stream error payload (e.g. `provider_error`). Omitted when the provider reported none. |
 | `http_status`, `duration_ms`, `attempts` | — | `attempts` is the winning 1-based provider attempt on cloud routes. |
 | `streamed` | bool | Compatibility flag — **the ingress leg** (client requested streaming). |
 | `streamed_ingress` / `streamed_upstream` | bool | **1.1.0 (C8)** — explicit per-leg flags. |
@@ -94,6 +106,97 @@ One inference request produces a small event sequence sharing one `request_id`:
 `request_failed` adds `error_code` / `sanitized_message`; `request_cancelled`
 adds `cancel_reason`. Terminal events also carry the 1.1.0 timing/correlation
 fields.
+
+`error_code` / `error_type` on `request_completed` are **metadata only**: the
+provider's human-readable message is payload and is never stored, the raw
+error object is never stored, and values must be identifier-shaped — leading
+alphanumeric plus `A-Za-z0-9_.:-`, at most 64 characters. The rule is applied
+to the **whole** value and **before** any length cap, so embedded JSON, URLs,
+query strings, prose, and prose behind an identifier prefix
+(`"sk-aaa… was rejected"`) are all rejected; an over-long value is dropped,
+never truncated, because truncating first would strip exactly the suffix that
+proves the prefix is not metadata. A fractional numeric code (`502.5`) is
+dropped too: storing it would silently change the provider's code. This
+distinguishes "the upstream answered with an in-stream error" from "the stream
+was truncated" — before 1.3.0 both looked like `finish_reason: null` +
+`incomplete: true`.
+
+## `upstream_model` — provider-reported served model (#127)
+
+`upstream_model` is **what the provider says served the request** — not what
+the client asked for (`requested_model`), not what Guardian routed to
+(`resolved_model`) and not the configured provider. It is populated on
+`request_completed` only when the provider actually reported a usable value:
+
+- **Non-streaming:** the top-level `model` of the upstream response body.
+- **Streaming:** the top-level `model` of the upstream SSE chunks (OpenAI
+  chat deltas) or of the nested `response` object (Responses-style events).
+  The latest usable value wins; a provider that reports none leaves the field
+  at `null`.
+- **Cloud translation branches** (`/v1/messages`, `/v1/responses`): the
+  client — and therefore the stream assembler — sees Guardian's client-facing
+  model identity, not the provider's. Cloud forwarding sniffs the model from
+  the **raw** upstream chunks and that value wins, so a translated stream can
+  never present the requested identity as the served one. The sniffer applies
+  the same latest-usable-wins rule as the assembler: every chunk is inspected,
+  a later chunk without a usable model never erases an earlier value, and the
+  cost is one extra JSON parse per upstream chunk while capture is on.
+
+The key stays present on **every** event as before; on `request_received`,
+`request_failed` and `request_cancelled` it is `null` (nothing had served the
+request yet, or nothing did), and only `request_completed` can carry a value.
+
+The value is a bounded model identifier, not free text and not an enum
+member: it legitimately contains `/ . : - _` and digits
+(`openai/gpt-4o-2024-08-06`, `anthropic/claude-4.5-sonnet`,
+`openrouter/openai/gpt-4o:floor`). It is one token of at most 128 characters,
+alphanumeric at both ends. Embedded JSON, addresses, query strings
+(`k=v&x=y`), prose/whitespace and pure separator soup are dropped — they are
+payload or an address, not a model id.
+
+**Addresses are rejected structurally, not by a scheme list.** A deny-list of
+schemes only ever loses the next scheme someone invents (`mailto:` was
+followed by `file:`, then `tel:`/`sip:`), so the rule is shape-based:
+
+- `@` may not occur at all — every contact address carries one
+  (`sip:alice@example.com`, `mailto:alice@example.com`) and no model id needs
+  it;
+- a `:` is legal only **after** the first `/`. A model id is either plain
+  (`openai/gpt-5.1`) or provider-qualified (`google/gemini-3-pro:free`,
+  `openrouter/openai/gpt-4o:floor`), and in the qualified form the colon is a
+  *variant* separator. Before the first slash a colon can only be an address
+  scheme — `tel:15551234567`, `sip:…`, `mailto:…`, `file:/private/path`,
+  `data:…`, `javascript:…`, `https://host` all fail that one rule, whatever
+  the scheme is called;
+- an empty path segment (`//`) is not a model id either.
+
+**Deliberate cost, accepted 2026-11-22 (PR #128 review):** a provider-less tag
+id — Ollama-style `qwen2.5-coder:32b`, `llama3.1:8b` — has a colon before any
+slash, which no shape rule can tell apart from an address scheme, so it is
+rejected and the event records `null`. Provider-qualified forms of the same
+model (`openrouter/qwen/qwen2.5-coder:32b`) still record. Closing the address
+class is worth more than naming a local tag: a provider-aware rule (trusted
+local configuration vs. an unreliable upstream string) is a **later
+improvement, not something half-built here**.
+
+The rule is applied to the **whole** value before any length cap: an
+over-long value is rejected, never truncated, so an identifier-shaped
+credential prefix cannot survive as `upstream_model` (the PR #126 lesson).
+Unknown stays `null` — the field is never inferred from `resolved_model`.
+
+Before #127 the field was dead metadata (`null` on 71/71 completed events in
+the production WAL at 2026-11-21) because no caller populated it; see issue
+#127 for the evidence and the routing questions this answers (OpenRouter
+cheapest-eligible selection, alias/prefix drift, and naming the model that
+actually served an incident).
+
+Verification after the next operator-approved restart:
+
+```bash
+# Served-model distribution of completed events (null = provider reported none)
+jq -r 'select(.event_type=="request_completed") | .upstream_model // "null"' \
+  data/capture/guardian_capture_current.jsonl | sort | uniq -c | sort -rn
+```
 
 ## Provider field timing (C11)
 
@@ -141,6 +244,29 @@ resolved during forwarding, so:
 
 Operational CLI: `scripts/guardianctl.py` (`status`, `files`, `rotate`,
 `export`, …) shows capture config, retention, and WAL health.
+
+## Verification
+
+```bash
+# Contract pin for every capture field, including the 1.3.0 in-stream
+# upstream error metadata (`error_code` / `error_type`) and the
+# provider-reported `upstream_model` (#127).
+./venv/bin/python -m pytest tests/unit/ -k capture -q
+```
+
+The streaming error path is pinned end-to-end in
+`tests/unit/test_capture_stream_assembler.py` (error-only, error + `[DONE]`,
+error mixed with content, unchanged tool-call stream),
+`tests/unit/test_capture_schema.py`,
+`tests/unit/test_capture_dispatch_contract.py` (absent-stays-absent on the
+completed event) and `tests/unit/test_cloud_forwarding.py` (the production
+cloud streaming path).
+
+`upstream_model` is pinned in the same suites: stream chunks and
+Responses-style events (latest usable wins, absent-stays-absent),
+non-streaming bodies, the sanitiser contract and its adversarial values, and
+the provenance rule that a translated cloud stream records the raw upstream
+model rather than the client-facing identity.
 
 ## Related docs
 
