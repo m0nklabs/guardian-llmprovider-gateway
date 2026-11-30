@@ -65,12 +65,36 @@ cannot be proven:
 9. **Record** the run in ``<dest>/ARCHIVE.log`` and fold this run's hashes into
    ``<dest>/SHA256SUMS`` (kept sorted and pruned of entries whose file is gone).
 
-Deletion happens only when *every* frozen candidate copied and verified: a
-partial archive is a bug report, not a partial delete.
+**Media travels with its segment (operator decision, 2026-11-30).**  A capture
+segment is not self-contained: image payloads live in ``media/`` and the event
+carries a reference (``{"type": "image_media", "image_media": {"path":
+"media/<name>", "sha256": "<hex>", ...}}``).  Archiving the segment alone left the
+archive with references into a tree that no longer held the bytes, and the
+measured tree had **11 311 media files / 4.47 GB referenced only by segments that
+were already archived**.  Each frozen segment is now parsed, every referenced file
+is copied to ``<dest>/media/<name>`` (the same relative layout, so
+``image_media.path`` resolves against the archive root), verified against **the
+sha256 the reference itself records**, registered in ``SHA256SUMS`` as
+``media/<name>``, and deleted from the source only when **no remaining local
+segment references it** — the reference set of the segments that stay local is
+computed, not assumed, because a re-sent image can legitimately produce a shared
+reference.  No symlinks: media moves.  ``--no-media`` restores segments-only
+archiving.
 
-**Never touched.**  The active WAL, ``media/``, ``*.tmp`` leftovers (the writer's
-startup sweep owns those), and anything outside the source directory.  A
-segment's ``.sha256`` sidecar travels with it (copied, verified, removed
+**Deletion happens only when *every* frozen candidate copied and verified**: a
+partial archive is a bug report, not a partial delete.  A **media** defect is
+finer-grained on purpose: it keeps the one segment that references it local (that
+segment is still replayable there, and the pair stays inspectable as a pair),
+continues with every other segment — an unattended hourly job that stops archiving
+everything over one damaged file is the wedge this script exists to avoid — and
+exits 1 with ``result=media-failed`` so the operator sees it.  A reference whose
+file is already gone is *not* a defect: there is nothing to move and nothing to
+delete, so it is reported as ``[SKIP]`` and the segment still archives.
+
+**Never touched.**  The active WAL, ``*.tmp`` leftovers (the writer's startup sweep
+owns those), and anything outside the source directory.  ``media/`` is entered only
+for a file a frozen segment references: no directory walk, no unreferenced file.
+A segment's ``.sha256`` sidecar travels with it (copied, verified, removed
 together) because nothing else would ever prune it: retention is disabled, and
 an orphaned sidecar is exactly what the manual run of 2026-11-30 left behind.
 
@@ -104,10 +128,12 @@ delete), ``2`` refused for safety (unmounted target, missing source, no space).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
 import errno
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -116,7 +142,8 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Callable, Sequence
+import zlib
+from typing import Any, BinaryIO, Callable, Collection, Iterator, Sequence, TextIO
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -156,6 +183,46 @@ ACTIVE_NAMES = frozenset(
 )
 FORBIDDEN_NAME_FRAGMENT = "current"
 
+#: The media tree (``app/capture/media.py``).  Image payloads are stored
+#: out-of-band beneath ``<capture root>/media/`` and referenced from the WAL
+#: events as ``{"type": "image_media", "image_media": {"path": "media/<name>",
+#: "sha256": "<hex>", ...}}``, so a segment and the files it references are one
+#: archive unit: moving the segment without them leaves an archive whose
+#: references point into a tree that no longer has the bytes.
+MEDIA_SUBDIR = "media"
+MEDIA_REF_TYPE = "image_media"
+MEDIA_REF_KEY = "image_media"
+#: Byte marker every reference necessarily carries in its serialized JSON (the
+#: producer's own ``"type": "image_media"`` literal).  It gates the expensive
+#: JSON parse: the overwhelming majority of segments contain no image at all, so
+#: a plain substring scan over the decompressed stream answers "nothing here"
+#: without parsing a line.  :func:`read_segment_media` stays authoritative.
+MEDIA_MARKER = b"image_media"
+MEDIA_REF_MARKER = "image_media"
+#: Suffixes of the local files that can carry a reference and therefore protect
+#: a media file from deletion: rotated segments and the *active* WAL (which is
+#: uncompressed and also references media).
+LOCAL_REF_SUFFIXES = (SEGMENT_SUFFIX, ".jsonl")
+#: A media file name is ``<request_id>_<idx>.<ext>`` (request-scoped, never
+#: content-addressed).  The allowlist is deliberately narrow: a name ends up in
+#: a ``SHA256SUMS`` line and is joined to a directory path, so whitespace, a
+#: separator or a leading dot is refused rather than sanitised — a sanitised
+#: name could collide with a different real file.
+MEDIA_NAME_MAX_LEN = 200
+_MEDIA_NAME_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789._+-"
+)
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+#: Everything a truncated or corrupt gzip stream can raise.  ``zlib.error`` is the
+#: one that matters: it is **not** an ``OSError``, so a bare ``except OSError``
+#: around a segment read lets a damaged stream escape as a crash.  The archive of
+#: 2026-11-30 held exactly one such segment (see ``docs/HANDOFF.md``), which is why
+#: every decompression in this script goes through :data:`GZIP_ERRORS`.
+GZIP_ERRORS = (OSError, EOFError, ValueError, zlib.error)
+
 #: Modes the capture tree uses for its artefacts (``CaptureConfig.file_mode`` /
 #: ``directory_mode``), applied to the archive so both sides look the same. They
 #: are overridable (``--file-mode``/``--dir-mode``) because an installation may
@@ -183,11 +250,17 @@ RESULT_NOTHING = "nothing-to-do"
 RESULT_COPY_FAILED = "copy-failed"
 RESULT_VERIFY_FAILED = "verify-failed"
 RESULT_DELETE_FAILED = "delete-failed"
+#: A media reference could not be archived (unsafe path, digest mismatch, copy or
+#: verify failure).  Distinct from the segment results on purpose: a media defect
+#: keeps one segment local, it never blocks the other segments, and it must not be
+#: reported as a clean run.
+RESULT_MEDIA_FAILED = "media-failed"
 
 _RESULT_EXIT = {
     RESULT_COPY_FAILED: EXIT_FAILURE,
     RESULT_VERIFY_FAILED: EXIT_FAILURE,
     RESULT_DELETE_FAILED: EXIT_FAILURE,
+    RESULT_MEDIA_FAILED: EXIT_FAILURE,
 }
 
 
@@ -574,6 +647,327 @@ def probe_lock(path: pathlib.Path) -> str:
         os.close(fd)
 
 
+# ── Media: the payload a segment references ────────────────────────────
+#
+# A capture segment is not self-contained.  An image arrives as a content block,
+# ``app/capture/media.py`` writes the bytes to ``<capture root>/media/<name>`` and
+# replaces the block with a reference that carries the file's SHA-256.  Archiving
+# the segment alone therefore leaves the archive with references into a tree that
+# no longer holds the bytes (and the measured tree had 11 311 such files, 4.47 GB,
+# referenced only by segments that were already archived).  Media moves with its
+# segment, into the same relative layout (``<archive>/media/<name>``), so
+# ``image_media.path`` resolves against the archive root instead of ``data/capture``.
+#
+# Two safety properties this section exists for:
+#
+# * a copy is verified against the **reference digest the segment carries**, not
+#   against the copy itself — an independent check that the right bytes travelled;
+# * a source media file is deleted only when **no remaining local segment**
+#   references it.  That set is computed from the segments that stay local, never
+#   assumed: the trees are disjoint today, but the same image sent twice would
+#   produce a shared reference and deleting it would break a local segment.
+
+
+@dataclasses.dataclass(frozen=True)
+class MediaReference:
+    """One ``image_media`` reference: a path relative to the capture root.
+
+    ``sha256`` is the producer's digest of the bytes (see
+    ``app.capture.media._write_media_file``).  It is the authority a copy is
+    checked against, which is why a reference without a usable digest is a
+    problem rather than something to work around.
+    """
+
+    rel: str
+    sha256: str
+    size_bytes: int = 0
+
+    @property
+    def name(self) -> str:
+        """The bare file name (``<request_id>_<idx>.<ext>``)."""
+        return self.rel.split("/", 1)[1]
+
+    @property
+    def archive_name(self) -> str:
+        """The archive- and manifest-relative name (``media/<name>``)."""
+        return f"{MEDIA_SUBDIR}/{self.name}"
+
+
+def is_hex_digest(value: object) -> bool:
+    """True for a 64-character lowercase hex SHA-256."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in _HEX_DIGITS for char in value)
+    )
+
+
+def safe_media_name(rel: object) -> str | None:
+    """Return the basename of a safe ``media/<name>`` reference, or ``None``.
+
+    The reference is resolved by whoever reads the capture tree, so it must be
+    exactly one component below ``media/``: not absolute, no ``.``/``..``, no
+    nested directory, no backslash, no NUL, no whitespace (a manifest line would
+    otherwise become unparsable).  A rejected name is refused, never repaired.
+    """
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        return None
+    parts = rel.split("/")
+    if len(parts) != 2 or parts[0] != MEDIA_SUBDIR:
+        return None
+    name = parts[1]
+    if not name or len(name) > MEDIA_NAME_MAX_LEN or name.startswith("."):
+        return None
+    if "\\" in name or name != os.path.basename(name):
+        return None
+    if any(char not in _MEDIA_NAME_CHARS for char in name):
+        return None
+    return name
+
+
+def iter_media_references(event: object) -> Iterator[dict[str, Any]]:
+    """Yield every ``image_media`` payload in a parsed capture event.
+
+    Walks arbitrary JSON instead of a fixed path: the reference sits inside the
+    request ``messages`` today, but a reader that hard-codes that position breaks
+    silently the day the shape changes — and "no reference found" is exactly the
+    answer that would let a delete proceed.  A payload the producer wrote with an
+    ``error`` marker (no ``path``) references no file and is skipped.
+    """
+    stack: list[Any] = [event]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("type") == MEDIA_REF_TYPE:
+                payload = node.get(MEDIA_REF_KEY)
+                if isinstance(payload, dict) and "path" in payload:
+                    yield payload
+                    # The payload's own values are scalars; not worth descending
+                    # into, and a second visit would duplicate the reference.
+                    continue
+            # Reversed so the stack pops them back into document order.
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
+
+
+def segment_mentions_media(path: pathlib.Path) -> bool | None:
+    """Does *path* contain a media reference at all?  ``None`` when unreadable.
+
+    A streaming substring scan over the decompressed bytes, with a one-marker
+    overlap so a literal split across two chunks is still found.  ``False`` is
+    trustworthy: a reference is impossible without the ``image_media`` literal in
+    the JSON text, which is what the producer serializes (pinned against the real
+    producer in the tests).
+    """
+    carry = b""
+    try:
+        with open_segment_bytes(path) as handle:
+            while True:
+                chunk = handle.read(HASH_CHUNK)
+                if not chunk:
+                    return False
+                if MEDIA_MARKER in carry + chunk:
+                    return True
+                carry = chunk[-(len(MEDIA_MARKER) - 1) :]
+    except GZIP_ERRORS:
+        return None
+
+
+@contextlib.contextmanager
+def open_segment_bytes(path: pathlib.Path) -> Iterator[BinaryIO]:
+    """Open a capture file for reading, decompressing it only when it is gzipped.
+
+    The rotated segments are ``.jsonl.gz``, but the **active** WAL
+    (``guardian_capture_current.jsonl``) is plain JSONL — and it references media
+    too.  Treating every local file as gzip would make the one file that is
+    certainly live unreadable, which would withhold all media deletion forever.
+    """
+    if path.name.endswith(".gz"):
+        with gzip.open(str(path), "rb") as handle:
+            yield handle
+        return
+    with open(str(path), "rb") as handle:
+        yield handle
+
+
+@contextlib.contextmanager
+def open_segment_text(path: pathlib.Path) -> Iterator[TextIO]:
+    """The text-mode counterpart of :func:`open_segment_bytes`."""
+    if path.name.endswith(".gz"):
+        with gzip.open(str(path), "rt", encoding="utf-8", errors="replace") as handle:
+            yield handle
+        return
+    with open(str(path), "rt", encoding="utf-8", errors="replace") as handle:
+        yield handle
+
+
+def read_segment_media(
+    path: pathlib.Path,
+) -> tuple[tuple[MediaReference, ...], tuple[str, ...], str]:
+    """Read every media reference out of one gzip JSONL segment.
+
+    Returns ``(references, problems, error)``: ``error`` is ``""`` when the whole
+    segment was parsed, ``problems`` are per-reference reasons the reference
+    cannot be trusted (an unsafe path, no usable digest).  A reference that
+    cannot be trusted makes its segment stay local — moving the segment while
+    leaving unverifiable bytes behind is the failure mode this guards.
+    """
+    references: list[MediaReference] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+    try:
+        with open_segment_text(path) as handle:
+            for line in handle:
+                if MEDIA_REF_MARKER not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    problems.append(
+                        "a line carrying an image_media marker is not valid JSON"
+                    )
+                    continue
+                for payload in iter_media_references(event):
+                    name = safe_media_name(payload.get("path"))
+                    if name is None:
+                        problems.append(
+                            f"unsafe media path {payload.get('path')!r} "
+                            "(not a plain file directly under media/)"
+                        )
+                        continue
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    digest = payload.get("sha256")
+                    recorded_size = payload.get("size_bytes")
+                    references.append(
+                        MediaReference(
+                            rel=f"{MEDIA_SUBDIR}/{name}",
+                            sha256=digest.lower()
+                            if is_hex_digest(
+                                digest.lower() if isinstance(digest, str) else ""
+                            )
+                            else "",
+                            size_bytes=recorded_size
+                            if isinstance(recorded_size, int)
+                            else 0,
+                        )
+                    )
+                    if not is_hex_digest(
+                        digest.lower() if isinstance(digest, str) else ""
+                    ):
+                        problems.append(
+                            f"{MEDIA_SUBDIR}/{name}: the reference carries no usable "
+                            "sha256, so the copy could not be verified against it"
+                        )
+    except GZIP_ERRORS as exc:
+        return tuple(references), tuple(problems), f"{type(exc).__name__}: {exc}"
+    return tuple(references), tuple(problems), ""
+
+
+@dataclasses.dataclass(frozen=True)
+class MediaScan:
+    """The media names referenced by the segments that stay local."""
+
+    names: frozenset[str] = frozenset()
+    #: Segments that really contributed references (not merely scanned).
+    segments: int = 0
+    #: Local files whose reference set could not be read.  Their references are
+    #: unknown, so no media file may be deleted while one exists.
+    unreadable: tuple[str, ...] = ()
+
+
+def collect_local_media_references(
+    source: pathlib.Path,
+    *,
+    excluded: Collection[pathlib.Path] = (),
+) -> MediaScan:
+    """Collect the media files referenced by every segment that stays local.
+
+    *exclude* holds the segments this run is archiving.  Everything else in the
+    source directory that can carry a reference counts as local and protects its
+    media: the young segments inside the retention window, a segment the age gate
+    or gzip check rejected, and the active WAL — which is uncompressed and does
+    reference media.  Directories are never entered, so ``media/`` is not scanned
+    (it holds no references, only bytes).
+
+    An unreadable local file is named in :attr:`MediaScan.unreadable` rather than
+    silently contributing an empty set: "this segment references nothing" and "I
+    could not read this segment" are opposite answers with opposite consequences.
+    """
+    excluded_paths = {str(path) for path in excluded}
+    names: set[str] = set()
+    segments = 0
+    unreadable: list[str] = []
+    try:
+        with os.scandir(source) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if entry.name.startswith("."):
+                    continue
+                if not entry.name.endswith(LOCAL_REF_SUFFIXES):
+                    continue
+                path = pathlib.Path(entry.path)
+                if str(path) in excluded_paths:
+                    continue
+                mentions = segment_mentions_media(path)
+                if mentions is None:
+                    unreadable.append(entry.name)
+                    continue
+                if not mentions:
+                    continue
+                references, _problems, error = read_segment_media(path)
+                if error:
+                    unreadable.append(entry.name)
+                    continue
+                segments += 1
+                names.update(reference.name for reference in references)
+    except OSError:
+        # An unreadable source directory was already refused by the source guard;
+        # reaching here means it vanished mid-run.
+        unreadable.append(str(source))
+    return MediaScan(
+        names=frozenset(names), segments=segments, unreadable=tuple(unreadable)
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class MediaTransfer:
+    """One distinct media file a run takes responsibility for.
+
+    Keyed by file name because that is what the reference names: two frozen
+    segments can reference the same file (a re-sent image with the same request
+    id), and it must then be copied and deleted exactly once.
+    """
+
+    reference: MediaReference
+    source_path: pathlib.Path
+    #: Size of the file on disk (the reference's ``size_bytes`` is a claim).
+    size: int
+    source_digest: str = ""
+    copy: bool = True
+    #: A remaining local segment also references this file: it may be archived,
+    #: never deleted from the source.
+    protected: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.reference.name
+
+    @property
+    def archive_name(self) -> str:
+        return self.reference.archive_name
+
+    @property
+    def bytes_needed(self) -> int:
+        return self.size if self.copy else 0
+
+
 # ── The run ────────────────────────────────────────────────────────────
 
 
@@ -588,6 +982,17 @@ class RunOutcome:
     bytes_moved: int = 0
     bytes_freed: int = 0
     stale_sidecars: int = 0
+    #: Distinct media files this run took responsibility for.
+    media_references: int = 0
+    #: Media files copied *and* deleted from the source (moved).
+    media_files: int = 0
+    media_bytes: int = 0
+    #: Media files kept local because a remaining local segment references them.
+    media_kept: int = 0
+    #: References whose file is already absent: nothing to move, nothing deleted.
+    media_skipped: int = 0
+    #: Media files the run deliberately did not delete (unknown reference set).
+    media_withheld: int = 0
     failures: tuple[str, ...] = ()
 
     @property
@@ -618,6 +1023,7 @@ class Archiver:
         margin_bytes: int = SPACE_MARGIN_BYTES,
         file_mode: int = FILE_MODE,
         dir_mode: int = DIR_MODE,
+        media: bool = True,
         is_mount: Callable[[str], bool] = os.path.ismount,
         free_bytes: Callable[[pathlib.Path], int] | None = None,
         now: Callable[[], float] | None = None,
@@ -637,6 +1043,9 @@ class Archiver:
         # host); they are options because a deployment may legitimately differ.
         self.file_mode = int(file_mode)
         self.dir_mode = int(dir_mode)
+        #: Archive media together with the segments that reference it (operator
+        #: decision 2026-11-30).  ``--no-media`` restores segments-only behaviour.
+        self.media = bool(media)
         self._is_mount = is_mount
         self._free_bytes_hook = free_bytes
         self._now = now if now is not None else dt.datetime.now().timestamp
@@ -651,6 +1060,18 @@ class Archiver:
         self._source_hashes: dict[str, str] = {}
         #: name -> SHA-256 measured on the DESTINATION side during verification.
         self._dest_hashes: dict[str, str] = {}
+        #: Candidate name -> its media references (each scanned at most once).
+        self._candidate_media: dict[str, tuple[MediaReference, ...]] = {}
+        #: Media files this run will copy/verify/delete, keyed by file name.
+        self._media_transfers: tuple[MediaTransfer, ...] = ()
+        #: Media names a remaining local segment references: never deleted.
+        self._protected_media: frozenset[str] = frozenset()
+        #: Candidate name -> why it must stay local (media defect).
+        self._blocked: dict[str, str] = {}
+        #: Reasons media deletion is withheld for the whole run.
+        self._media_delete_withheld: str = ""
+        #: Media failures: reported, and never allowed to pass as a clean run.
+        self._media_failures: list[str] = []
         self._use_rsync = self.copier == "rsync" or (
             self.copier == "auto" and shutil.which("rsync") is not None
         )
@@ -785,7 +1206,8 @@ class Archiver:
             )
         self._detail(
             f"ignored: {scan.ignored_files} non-segment file(s), "
-            f"{scan.ignored_dirs} directory(ies) — media/ is never entered"
+            f"{scan.ignored_dirs} directory(ies) — media/ is entered only for a "
+            "file a frozen segment references"
         )
         self._record("candidates", PASS)
 
@@ -801,6 +1223,11 @@ class Archiver:
             self._line(SKIP, "deletion withheld: nothing is ever deleted unverified")
             self._record("delete", SKIP)
             return self._finish(self._record_run())
+        # Media is planned after the segments and before the space guard: the guard
+        # must count the bytes this run really writes, and a media defect has to
+        # withdraw that one segment before anything is copied.
+        if self.media:
+            self._plan_media()
         to_copy, already, pending = self._plan_totals()
         needed = pending + self.margin_bytes
         free = self._free_bytes(self._mount_root if self._mount_root else self.dest)
@@ -808,7 +1235,13 @@ class Archiver:
             f"{pending} byte(s) to copy for {to_copy} of {len(self._transfers)} "
             f"segment(s) ({already} already archived) + {self.margin_bytes} margin"
         )
-        if self._transfers and free < needed:
+        media_pending = sum(media.bytes_needed for media in self._media_transfers)
+        if media_pending:
+            scope += (
+                f", {len(self._media_transfers)} media file(s) / "
+                f"{media_pending} byte(s)"
+            )
+        if (self._transfers or self._media_transfers) and free < needed:
             self._line(FAIL, f"{free} byte(s) free on the target, {needed} needed ({scope})")
             self._record("free-space", FAIL)
             return self._refuse("insufficient free space on the target")
@@ -825,25 +1258,48 @@ class Archiver:
 
         # 6. copy
         self._step("6/9 copy to archive")
+        # Media first: a media copy failure withdraws its segment here, before the
+        # segment's own bytes are written, so the archive never receives a segment
+        # whose referenced bytes could not travel with it.
+        media_copy_failures = self._copy_media() if self.media else []
         copy_failures = self._copy_all()
         if copy_failures:
             self._line(FAIL, "copy failed for: " + ", ".join(copy_failures))
+            self._record("copy", FAIL)
+        elif media_copy_failures:
+            self._line(
+                FAIL,
+                "media copy failed for: "
+                + ", ".join(media_copy_failures)
+                + " — the segment(s) referencing them stay local",
+            )
             self._record("copy", FAIL)
         elif self.dry_run:
             to_copy, already, pending = self._plan_totals()
             self._line(
                 SKIP,
                 f"dry-run: {to_copy} of {len(self._transfers)} segment(s) to copy "
-                f"({already} already present), {pending} byte(s) to {self.dest}",
+                f"({already} already present), {pending} byte(s) to {self.dest}"
+                + (
+                    f", {len(self._media_transfers)} media file(s) "
+                    f"({sum(m.bytes_needed for m in self._media_transfers)} byte(s))"
+                    if self._media_transfers
+                    else ""
+                ),
             )
             self._record("copy", SKIP)
         else:
             self._line(
                 PASS,
-                f"{len(scan.candidates)} segment(s) in place in {self.dest}"
+                f"{len(self._transfers)} segment(s) in place in {self.dest}"
                 + (
                     f" ({self.outcome.files_skipped} already present)"
                     if self.outcome.files_skipped
+                    else ""
+                )
+                + (
+                    f", with {len(self._media_transfers)} media file(s)"
+                    if self._media_transfers
                     else ""
                 ),
             )
@@ -861,6 +1317,7 @@ class Archiver:
                 f"{name}: archive copy does not match the source sidecar — not "
                 "registered in SHA256SUMS, source sidecar kept",
             )
+        media_mismatches = self._verify_media() if self.media else []
         if copy_failures or mismatches:
             for name in copy_failures:
                 self._line(FAIL, f"{name}: copy failed — source kept")
@@ -877,48 +1334,99 @@ class Archiver:
         if self.dry_run:
             self._line(
                 SKIP,
-                f"dry-run: would verify {len(scan.candidates)} segment(s) with "
-                "SHA-256 on both sides",
+                f"dry-run: would verify {len(self._transfers)} segment(s) with "
+                "SHA-256 on both sides"
+                + (
+                    f" plus {len(self._media_transfers)} media file(s) against the "
+                    "sha256 their own reference records"
+                    if self._media_transfers
+                    else ""
+                ),
             )
             self._record("verify", SKIP)
         else:
             self._line(
                 PASS,
-                f"{len(scan.candidates)}/{len(scan.candidates)} segment(s) verified "
+                f"{len(self._transfers)}/{len(self._transfers)} segment(s) verified "
                 f"identical on both sides; {len(self._dest_hashes)} file(s) "
                 "registered in the manifest",
             )
-            self._record("verify", PASS)
+            self._record("verify", FAIL if media_mismatches else PASS)
 
         # 8. delete
         self._step("8/9 delete verified source segments")
         if self.dry_run:
-            for candidate in scan.candidates:
-                self._detail(f"would delete {candidate.name}")
+            for transfer in self._transfers:
+                self._detail(f"would delete {transfer.candidate.name}")
+            for media in self._media_transfers:
+                if media.protected:
+                    self._detail(
+                        f"would keep {media.archive_name} — a local segment still "
+                        "references it"
+                    )
+                elif self._media_delete_withheld:
+                    self._detail(
+                        f"would keep {media.archive_name} — media deletion is "
+                        "withheld for this run"
+                    )
+                else:
+                    self._detail(
+                        f"would delete {media.archive_name} from the source"
+                    )
             freed = self._freed_if_deleted()
             to_copy, already, pending = self._plan_totals()
+            media_freed = sum(
+                media.size
+                for media in self._media_transfers
+                if not media.protected and not self._media_delete_withheld
+            )
+            if self._media_delete_withheld:
+                self._line(
+                    SKIP,
+                    f"dry-run: media deletion would be withheld — "
+                    f"{self._media_delete_withheld}; {len(self._media_transfers)} "
+                    "media file(s) would stay local with their verified archive "
+                    "copies in place",
+                )
             self._line(
                 SKIP,
-                f"dry-run: would delete {len(scan.candidates)} segment(s), freeing "
-                f"{freed} byte(s)",
+                f"dry-run: would delete {len(self._transfers)} segment(s), freeing "
+                f"{freed} byte(s)"
+                + (
+                    f"; {sum(1 for m in self._media_transfers if not m.protected)} "
+                    f"media file(s) / {media_freed} byte(s)"
+                    if self._media_transfers
+                    else ""
+                ),
             )
             self._record("delete", SKIP)
-            self.outcome.files_moved = len(scan.candidates)
+            self.outcome.files_moved = len(self._transfers)
             self.outcome.bytes_moved = pending
             self.outcome.bytes_freed = freed
+            self._fill_dry_run_media_totals()
             self._step("9/9 record")
             self._line(SKIP, f"dry-run: would append to {self.dest / LOG_NAME}")
             self._record("record", SKIP)
             return self._finish(
                 EXIT_OK,
-                f"✅ DRY RUN complete — {len(scan.candidates)} segment(s), "
-                f"{scan.total_bytes} byte(s) would move; nothing changed",
+                f"✅ DRY RUN complete — {len(self._transfers)} segment(s), "
+                f"{scan.total_bytes} byte(s) would move"
+                + (
+                    f"; {self.outcome.media_files} media file(s) / "
+                    f"{self.outcome.media_bytes} byte(s) would move, "
+                    f"{self.outcome.media_kept} kept local"
+                    if self._media_transfers
+                    else ""
+                )
+                + "; nothing changed",
             )
 
         delete_failures, freed, deleted = self._delete_all()
         self.outcome.files_moved = deleted
         self.outcome.bytes_moved = scan.total_bytes
         self.outcome.bytes_freed = freed
+        media_failures, media_freed, media_deleted = self._delete_media()
+        self.outcome.bytes_freed += media_freed
         if delete_failures:
             self._line(FAIL, "could not delete: " + ", ".join(delete_failures))
             self._record("delete", FAIL)
@@ -927,9 +1435,15 @@ class Archiver:
         else:
             self._line(
                 PASS,
-                f"deleted {deleted} segment(s) and their sidecars, freed {freed} byte(s)",
+                f"deleted {deleted} segment(s) and their sidecars, freed {freed} byte(s)"
+                + (
+                    f"; {media_deleted} media file(s) freed {media_freed} byte(s), "
+                    f"{self.outcome.media_kept} kept for a local segment"
+                    if self._media_transfers
+                    else ""
+                ),
             )
-            self._record("delete", PASS)
+            self._record("delete", FAIL if media_failures else PASS)
             self.outcome.result = RESULT_OK
 
         # 9. record
@@ -1052,9 +1566,15 @@ class Archiver:
         )
 
     def _plan_totals(self) -> tuple[int, int, int]:
-        """``(segments_to_copy, already_present, bytes_to_write)`` from the plan."""
+        """``(segments_to_copy, already_present, bytes_to_write)`` from the plan.
+
+        The byte count includes the planned media: the free-space guard has to see
+        everything this run writes, or a segment backlog plus its images can pass a
+        check that only counted the segments.
+        """
         to_copy = sum(1 for transfer in self._transfers if transfer.copy_segment)
         pending = sum(transfer.bytes_needed for transfer in self._transfers)
+        pending += sum(media.bytes_needed for media in self._media_transfers)
         return to_copy, len(self._transfers) - to_copy, pending
 
     def _freed_if_deleted(self) -> int:
@@ -1129,6 +1649,419 @@ class Archiver:
                     self._detail(f"{candidate.sidecar.name}: {exc}")
                     failures.append(candidate.sidecar.name)
         return failures
+
+    # ── media (the payload a segment references) ───────────────────────
+
+    def _media_source_path(self, name: str) -> pathlib.Path:
+        return self.source / MEDIA_SUBDIR / name
+
+    def _media_dest_path(self, name: str) -> pathlib.Path:
+        return self.dest / MEDIA_SUBDIR / name
+
+    def _block_referencing(self, media_name: str, reason: str) -> None:
+        """Withdraw every frozen segment that references *media_name*."""
+        for candidate in self._frozen:
+            references = self._candidate_media.get(candidate.name, ())
+            if any(reference.name == media_name for reference in references):
+                self._block_segment(candidate.name, reason)
+
+    def _block_segment(self, candidate_name: str, reason: str) -> None:
+        """Keep one frozen segment local: its media cannot travel with it.
+
+        Only that segment is withdrawn — the rest of the run continues, because an
+        unattended hourly job that stops archiving everything over one damaged
+        file is the wedge this script exists to avoid.
+        """
+        if candidate_name in self._blocked:
+            return
+        self._blocked[candidate_name] = reason
+        self._transfers = tuple(
+            transfer
+            for transfer in self._transfers
+            if transfer.candidate.name != candidate_name
+        )
+
+    def _plan_media(self) -> None:
+        """Work out which media bytes belong with the frozen segments.
+
+        Runs inside the plan step, before the free-space guard and before any
+        write, so a media defect withdraws its segment while nothing has been
+        copied yet.  The reference digest is the authority: a file that does not
+        hash to what the segment records is left alone entirely, and the segment
+        that names it stays local so the pair can still be inspected as a pair.
+
+        A reference whose file is already *gone* is not a defect of this run: there
+        is nothing to move and nothing to delete, so it is counted and reported and
+        the segment still archives — refusing it instead would keep the archive
+        stalled on a condition this script cannot repair.
+        """
+        for transfer in tuple(self._transfers):
+            candidate = transfer.candidate
+            references, problems, error = read_segment_media(candidate.path)
+            self._candidate_media[candidate.name] = references
+            if error:
+                self._block_segment(candidate.name, "unreadable")
+                self._media_delete_withheld = (
+                    f"{candidate.name} could not be read, so which media files stay "
+                    "local is unknown"
+                )
+                self._line(
+                    FAIL, f"{candidate.name}: cannot be read ({error}) — kept local"
+                )
+                self._media_failures.append(f"{candidate.name}: unreadable segment")
+                continue
+            if problems:
+                self._block_segment(candidate.name, "unusable media reference")
+                for problem in problems:
+                    self._line(
+                        FAIL, f"{candidate.name}: {problem} — segment kept local"
+                    )
+                self._media_failures.append(
+                    f"{candidate.name}: unusable media reference"
+                )
+
+        wanted: dict[str, MediaReference] = {}
+        order: list[str] = []
+        conflicted: set[str] = set()
+        for candidate in self._frozen:
+            if candidate.name in self._blocked:
+                continue
+            for reference in self._candidate_media.get(candidate.name, ()):
+                known = wanted.get(reference.name)
+                if known is None:
+                    wanted[reference.name] = reference
+                    order.append(reference.name)
+                elif known.sha256 != reference.sha256:
+                    # Two segments claim different bytes for one name: no copy can
+                    # satisfy both, so neither segment moves and nothing is copied.
+                    conflicted.add(reference.name)
+                    self._line(
+                        FAIL,
+                        f"{reference.rel}: two frozen segments record different "
+                        "sha256 values for this file — nothing copied, both segments "
+                        "kept local",
+                    )
+                    self._media_failures.append(
+                        f"{reference.rel}: conflicting sha256 between references"
+                    )
+        if not order:
+            return
+
+        # The protected set: every media file a segment that stays local refers to.
+        scan = collect_local_media_references(
+            self.source, excluded=[candidate.path for candidate in self._frozen]
+        )
+        self._protected_media = scan.names
+        if scan.unreadable:
+            self._media_delete_withheld = (
+                f"{scan.unreadable[0]}"
+                + (
+                    f" and {len(scan.unreadable) - 1} other local file(s)"
+                    if len(scan.unreadable) > 1
+                    else ""
+                )
+                + " could not be read, so which media files stay local is unknown"
+            )
+            for name in scan.unreadable:
+                self._line(
+                    FAIL,
+                    f"{name}: local segment cannot be read — its media references "
+                    "are unknown, so no media file is deleted in this run",
+                )
+        if scan.names:
+            self._detail(
+                f"{len(scan.names)} media file(s) are referenced by a segment that "
+                "stays local and are therefore never deleted"
+            )
+
+        for name in conflicted:
+            # Whichever bytes were copied, one of the two segments would be wrong.
+            self._block_referencing(name, "conflicting reference")
+
+        transfers: list[MediaTransfer] = []
+        for name in order:
+            if name in conflicted:
+                continue
+            reference = wanted[name]
+            source_path = self._media_source_path(name)
+            if not is_regular_file(source_path):
+                if source_path.is_symlink() or os.path.lexists(str(source_path)):
+                    # A symlink is exactly what the operator ruled out, and a
+                    # non-regular file has no verifiable content: never follow it.
+                    self._block_referencing(name, "media is not a regular file")
+                    self._line(
+                        FAIL,
+                        f"{reference.rel}: not a regular file in {self.source / MEDIA_SUBDIR} — "
+                        "nothing copied, nothing deleted, segment kept local",
+                    )
+                    self._media_failures.append(
+                        f"{reference.rel}: not a regular file"
+                    )
+                else:
+                    self.outcome.media_skipped += 1
+                    self._line(
+                        SKIP,
+                        f"{reference.rel}: referenced by a frozen segment but absent "
+                        f"from {self.source / MEDIA_SUBDIR} — nothing to move, nothing "
+                        "deleted",
+                    )
+                continue
+            try:
+                size = os.lstat(str(source_path)).st_size
+                digest = sha256_file(source_path)
+            except OSError as exc:
+                self._block_referencing(name, "media unreadable")
+                self._line(
+                    FAIL,
+                    f"{reference.rel}: cannot be read ({exc}) — segment kept local",
+                )
+                self._media_failures.append(f"{reference.rel}: unreadable source file")
+                continue
+            if digest != reference.sha256:
+                self._block_referencing(name, "media digest mismatch")
+                self._line(
+                    FAIL,
+                    f"{reference.rel}: the file hashes to {digest[:16]}… but the "
+                    f"reference records {reference.sha256[:16]}… — nothing copied, "
+                    "nothing deleted, segment kept local",
+                )
+                self._media_failures.append(
+                    f"{reference.rel}: SHA-256 differs from the reference"
+                )
+                continue
+            target = self._media_dest_path(name)
+            copy = True
+            if is_regular_file(target):
+                try:
+                    copy = sha256_file(target) != digest
+                except OSError:
+                    copy = True  # an unreadable archive copy is overwritten
+            transfers.append(
+                MediaTransfer(
+                    reference=reference,
+                    source_path=source_path,
+                    size=size,
+                    source_digest=digest,
+                    copy=copy,
+                    protected=name in self._protected_media,
+                )
+            )
+        self._media_transfers = tuple(transfers)
+        self.outcome.media_references = len(self._media_transfers)
+
+    def _copy_media(self) -> list[str]:
+        """Copy the planned media into ``<dest>/media/``; return the failures."""
+        if not self._media_transfers:
+            return []
+        failures: list[str] = []
+        media_root = self.dest / MEDIA_SUBDIR
+        if self.dry_run:
+            for media in self._media_transfers:
+                if not media.copy:
+                    self._detail(
+                        f"would skip {media.archive_name} — already archived with a "
+                        "matching hash"
+                    )
+                    continue
+                self._detail(
+                    f"would copy {media.archive_name} ({media.size} bytes) to "
+                    f"{media_root}"
+                )
+            for media in self._media_transfers:
+                if media.protected:
+                    self._detail(
+                        f"would keep {media.archive_name} in place — a segment that "
+                        "stays local references it"
+                    )
+            return failures
+
+        try:
+            media_root.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(media_root), self.dir_mode)
+        except OSError as exc:
+            for media in self._media_transfers:
+                failures.append(media.archive_name)
+                self._block_referencing(media.name, "media directory unwritable")
+            self._line(
+                FAIL,
+                f"cannot create {media_root} ({exc}) — no media copied, the "
+                "segment(s) referencing them stay local",
+            )
+            self._media_failures.append(f"{media_root}: cannot be created ({exc})")
+            self._media_transfers = ()
+            return failures
+
+        survivors: list[MediaTransfer] = []
+        for media in self._media_transfers:
+            if not media.copy:
+                self._detail(
+                    f"{media.archive_name}: already archived with a matching hash — "
+                    "not copied again"
+                )
+                survivors.append(media)
+                continue
+            try:
+                self._copy_one(media.source_path, media_root / media.name)
+            except (OSError, RuntimeError) as exc:
+                self._detail(f"{media.archive_name}: {exc}")
+                failures.append(media.archive_name)
+                self._block_referencing(media.name, "media copy failed")
+                self._line(
+                    FAIL,
+                    f"{media.archive_name}: copy failed ({exc}) — nothing deleted, "
+                    "the segment referencing it stays local",
+                )
+                self._media_failures.append(f"{media.archive_name}: copy failed")
+                continue
+            self._detail(f"copied {media.archive_name} ({media.size} bytes)")
+            survivors.append(media)
+        self._media_transfers = tuple(survivors)
+        return failures
+
+    def _verify_media(self) -> list[str]:
+        """Verify every archive media copy against the digest its reference records.
+
+        The reference is the independent claim — reading the copy's hash and
+        comparing it with a hash taken from the copy would prove nothing.  A copy
+        that fails keeps its source file and withdraws the segment that names it.
+        """
+        mismatches: list[str] = []
+        if self.dry_run or not self._media_transfers:
+            return mismatches
+        survivors: list[MediaTransfer] = []
+        for media in self._media_transfers:
+            try:
+                actual = sha256_file(self._media_dest_path(media.name))
+            except OSError as exc:
+                self._detail(f"{media.archive_name}: archive copy unreadable ({exc})")
+                mismatches.append(media.archive_name)
+                self._block_referencing(media.name, "archive copy unreadable")
+                self._media_failures.append(
+                    f"{media.archive_name}: archive copy unreadable"
+                )
+                continue
+            if actual != media.reference.sha256:
+                mismatches.append(media.archive_name)
+                self._block_referencing(media.name, "archive copy does not verify")
+                self._line(
+                    FAIL,
+                    f"{media.archive_name}: the archive copy hashes to "
+                    f"{actual[:16]}… but the reference records "
+                    f"{media.reference.sha256[:16]}… — source kept, segment kept local",
+                )
+                self._media_failures.append(
+                    f"{media.archive_name}: archive copy does not match the reference"
+                )
+                continue
+            self._dest_hashes[media.archive_name] = actual
+            survivors.append(media)
+        self._media_transfers = tuple(survivors)
+        return mismatches
+
+    def _delete_media(self) -> tuple[list[str], int, int]:
+        """Delete source media files that no remaining local segment references.
+
+        Returns ``(failures, bytes_freed, files_deleted)``.
+
+        The remaining-local set is computed here, from evidence, not from the plan:
+        the segments that were never candidates (protected set), plus every frozen
+        segment that is *still on disk* — withdrawn by a media defect, or a failed
+        unlink — because such a segment still references its media from a tree that
+        is meant to be replayable.  When any local file's references could not be
+        read, nothing is deleted at all: "it references nothing" is a claim only a
+        readable file can make.
+        """
+        if not self.media or not self._media_transfers:
+            return [], 0, 0
+        failures: list[str] = []
+        if self._media_delete_withheld:
+            self.outcome.media_withheld = len(self._media_transfers)
+            self._line(
+                SKIP,
+                f"media deletion withheld — {self._media_delete_withheld}. "
+                f"{len(self._media_transfers)} media file(s) stay local; their "
+                "verified archive copies are in place",
+            )
+            self._media_failures.append(
+                f"media deletion withheld: {self._media_delete_withheld}"
+            )
+            return failures, 0, 0
+
+        still_local = set(self._protected_media)
+        for candidate in self._frozen:
+            if is_regular_file(candidate.path):
+                still_local.update(
+                    reference.name
+                    for reference in self._candidate_media.get(candidate.name, ())
+                )
+
+        media_root_real = pathlib.Path(os.path.realpath(self.source / MEDIA_SUBDIR))
+        survivors: list[MediaTransfer] = []
+        freed = 0
+        deleted = 0
+        for media in self._media_transfers:
+            if media.archive_name not in self._dest_hashes:
+                # Its archive copy never verified (step 7 said so): keep the source.
+                failures.append(media.archive_name)
+                survivors.append(media)
+                continue
+            if media.name in still_local:
+                self.outcome.media_kept += 1
+                survivors.append(media)
+                continue
+            if not self._deletable(media.source_path, media_root_real):
+                self._detail(
+                    f"{media.archive_name}: no longer a regular file in "
+                    f"{self.source / MEDIA_SUBDIR} — kept"
+                )
+                failures.append(media.archive_name)
+                survivors.append(media)
+                continue
+            try:
+                os.unlink(str(media.source_path))
+            except OSError as exc:
+                self._detail(f"{media.archive_name}: unlink failed ({exc})")
+                failures.append(media.archive_name)
+                survivors.append(media)
+                continue
+            freed += media.size
+            deleted += 1
+        for name in failures:
+            self._media_failures.append(f"{name}: media not deleted")
+        for media in survivors:
+            if media.name in still_local:
+                self._line(
+                    SKIP,
+                    f"{media.archive_name}: kept local — a remaining local segment "
+                    "references it (its archive copy is verified and registered)",
+                )
+        self._media_transfers = tuple(survivors)
+        self.outcome.media_files = deleted
+        self.outcome.media_bytes = freed
+        return failures, freed, deleted
+
+    def _fill_dry_run_media_totals(self) -> None:
+        """Dry-run counters: what a real run would move and what it would keep.
+
+        Honest about the withheld case: when a local reference set could not be
+        read, a real run would copy the media and delete none of it, so promising
+        deletions here would be the one number an operator plans on being wrong.
+        """
+        self.outcome.media_references = len(self._media_transfers)
+        self.outcome.media_kept = sum(
+            1 for media in self._media_transfers if media.protected
+        )
+        if self._media_delete_withheld:
+            self.outcome.media_withheld = len(self._media_transfers)
+            self.outcome.media_files = 0
+            self.outcome.media_bytes = 0
+            return
+        self.outcome.media_files = sum(
+            1 for media in self._media_transfers if not media.protected
+        )
+        self.outcome.media_bytes = sum(
+            media.size for media in self._media_transfers if not media.protected
+        )
 
     # ── step 7: verify ─────────────────────────────────────────────────
 
@@ -1261,6 +2194,7 @@ class Archiver:
     def _record_run(self) -> int:
         """Write the audit line and fold this run's hashes into ``SHA256SUMS``."""
         self._step("9/9 record")
+        self._finalize_result()
         if self.dry_run:
             self._line(SKIP, "dry-run: nothing recorded")
             self._record("record", SKIP)
@@ -1283,6 +2217,11 @@ class Archiver:
             f"bytes={self.outcome.bytes_moved} freed={self.outcome.bytes_freed} "
             f"skipped={self.outcome.files_skipped} "
             f"stale_sidecar={self.outcome.stale_sidecars} "
+            f"media_files={self.outcome.media_files} "
+            f"media_bytes={self.outcome.media_bytes} "
+            f"media_kept={self.outcome.media_kept} "
+            f"media_skipped={self.outcome.media_skipped} "
+            f"media_withheld={self.outcome.media_withheld} "
             f"result={self.outcome.result}"
         )
         try:
@@ -1294,6 +2233,20 @@ class Archiver:
         self._line(PASS, f"{LOG_NAME}: {line}")
         self._record("audit", PASS)
         return self.outcome.exit_code
+
+    def _finalize_result(self) -> None:
+        """A media defect never passes as a clean run.
+
+        Segments can still archive (that is the point of keeping the failure local
+        to one segment), but the audit line and the exit code say ``media-failed``:
+        an operator reading a green timer would never learn that a reference could
+        not be moved.
+        """
+        if not self._media_failures:
+            return
+        self.outcome.failures = self.outcome.failures + tuple(self._media_failures)
+        if self.outcome.result in (RESULT_OK, RESULT_NOTHING):
+            self.outcome.result = RESULT_MEDIA_FAILED
 
     def _append_audit(self, line: str) -> None:
         log = self.dest / LOG_NAME
@@ -1307,46 +2260,8 @@ class Archiver:
             pass
 
     def _update_manifest(self) -> int:
-        """Merge this run's verified hashes into ``<dest>/SHA256SUMS``.
-
-        Existing entries are preserved — re-hashing 33 GB every hour is not an
-        option — but entries whose file is gone are pruned, so the manifest stays
-        self-consistent; the result is sorted by name and written atomically.
-        """
-        manifest = self.dest / SUMS_NAME
-        entries: dict[str, str] = {}
-        if manifest.is_file():
-            text = manifest.read_text(encoding="utf-8", errors="replace")
-            for raw in text.splitlines():
-                parsed = _parse_sums_line(raw)
-                if parsed is not None:
-                    entries[parsed[0]] = parsed[1]
-        for name in [name for name in entries if not self._dest_path(name).is_file()]:
-            del entries[name]
-        entries.update(self._dest_hashes)
-
-        body = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
-        if manifest.is_file() and manifest.read_text(
-            encoding="utf-8", errors="replace"
-        ) == body:
-            # An hourly no-op run must not rewrite (and fsync) a 33 GB manifest
-            # entry list that already says exactly this.
-            return len(entries)
-        tmp = manifest.with_name(f".{SUMS_NAME}.tmp")
-        try:
-            with open(str(tmp), "w", encoding="utf-8") as handle:
-                handle.write(body)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(str(tmp), self.file_mode)
-            os.replace(str(tmp), str(manifest))
-        finally:
-            if tmp.exists():
-                try:
-                    os.unlink(str(tmp))
-                except OSError:
-                    pass
-        return len(entries)
+        """Merge this run's verified hashes into ``<dest>/SHA256SUMS``."""
+        return update_manifest(self.dest, self.file_mode, self._dest_hashes)
 
     # ── finish ─────────────────────────────────────────────────────────
 
@@ -1369,6 +2284,13 @@ class Archiver:
                 f"✅ archive run complete ({self.outcome.result}): "
                 f"{self.outcome.files_moved} segment(s), "
                 f"{self.outcome.bytes_freed} byte(s) freed"
+                + (
+                    f"; {self.outcome.media_files} media file(s) "
+                    f"({self.outcome.media_bytes} byte(s)) moved, "
+                    f"{self.outcome.media_kept} kept local"
+                    if self.media and (self.outcome.media_files or self.outcome.media_kept)
+                    else ""
+                )
                 + (
                     f" — {self.outcome.stale_sidecars} stale .sha256 sidecar(s) "
                     "left in the source (see the [SKIP] line)"
@@ -1396,6 +2318,7 @@ class Archiver:
             "grace_minutes": self.grace_minutes,
             "file_mode": f"{self.file_mode:o}",
             "dir_mode": f"{self.dir_mode:o}",
+            "media": self.media,
             "age_gate_days": age_threshold_seconds(
                 self.min_age_days, self.grace_minutes
             ) / SECONDS_PER_DAY,
@@ -1406,18 +2329,86 @@ class Archiver:
             "stale_sidecars": self.outcome.stale_sidecars,
             "bytes_moved": self.outcome.bytes_moved,
             "bytes_freed": self.outcome.bytes_freed,
+            "media_references": self.outcome.media_references,
+            "media_files": self.outcome.media_files,
+            "media_bytes": self.outcome.media_bytes,
+            "media_kept": self.outcome.media_kept,
+            "media_skipped": self.outcome.media_skipped,
+            "media_withheld": self.outcome.media_withheld,
+            "media_blocked_segments": sorted(self._blocked),
             "failures": list(self.outcome.failures),
             "steps": {name: status for name, status in self.results},
         }
 
 
-def _parse_sums_line(line: str) -> tuple[str, str] | None:
-    """Parse one ``sha256sum`` line into ``(name, digest)``, or ``None``.
+def update_manifest(
+    dest: pathlib.Path, file_mode: int, new_entries: dict[str, str]
+) -> int:
+    """Merge verified hashes into ``<dest>/SHA256SUMS``; return the entry count.
 
-    Bare filenames only: an entry carrying a path separator is dropped, so a
-    corrupted or hand-edited manifest can never make this script touch anything
-    outside the destination directory.
+    Existing entries are preserved — re-hashing 33 GB every hour is not an
+    option — but entries whose file is gone are pruned, so the manifest stays
+    self-consistent; the result is sorted and written atomically.  Shared with
+    ``scripts/backfill_archived_media.py``: an archive must have exactly one
+    manifest, maintained by one implementation.
     """
+    manifest = dest / SUMS_NAME
+    entries: dict[str, str] = {}
+    if manifest.is_file():
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+        for raw in text.splitlines():
+            parsed = _parse_sums_line(raw)
+            if parsed is not None:
+                entries[parsed[0]] = parsed[1]
+    for name in [name for name in entries if not (dest / name).is_file()]:
+        del entries[name]
+    entries.update(new_entries)
+
+    body = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
+    if manifest.is_file() and manifest.read_text(
+        encoding="utf-8", errors="replace"
+    ) == body:
+        # An hourly no-op run must not rewrite (and fsync) a 33 GB manifest
+        # entry list that already says exactly this.
+        return len(entries)
+    tmp = manifest.with_name(f".{SUMS_NAME}.tmp")
+    try:
+        with open(str(tmp), "w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(str(tmp), file_mode)
+        os.replace(str(tmp), str(manifest))
+    finally:
+        if tmp.exists():
+            try:
+                os.unlink(str(tmp))
+            except OSError:
+                pass
+    return len(entries)
+
+
+def manifest_entry_name(name: str) -> str | None:
+    """Return *name* when it is a safe manifest entry, else ``None``.
+
+    Two shapes are allowed and nothing else: a bare archived filename (segments
+    and their sidecars), and ``media/<name>`` where the name passes
+    :func:`safe_media_name`.  A ``media/`` prefix with a separator, a ``..`` or
+    whitespace in the tail is refused, so a corrupted or hand-edited manifest can
+    never make this script touch anything outside the destination directory.
+    """
+    if not name or "\x00" in name:
+        return None
+    if "/" in name:
+        tail = safe_media_name(name)
+        return f"{MEDIA_SUBDIR}/{tail}" if tail else None
+    if name.startswith(".") or name != os.path.basename(name):
+        return None
+    return name
+
+
+def _parse_sums_line(line: str) -> tuple[str, str] | None:
+    """Parse one ``sha256sum`` line into ``(name, digest)``, or ``None``."""
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return None
@@ -1429,9 +2420,10 @@ def _parse_sums_line(line: str) -> tuple[str, str] | None:
         name = name[1:]
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
         return None
-    if not name or name != os.path.basename(name) or name.startswith("."):
+    checked = manifest_entry_name(name)
+    if checked is None:
         return None
-    return name, digest
+    return checked, digest
 
 
 # ── CLI ────────────────────────────────────────────────────────────────
@@ -1463,14 +2455,16 @@ def _mount_argument(value: str) -> pathlib.Path | None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Archive rotated Guardian capture segments (*.jsonl.gz) to a verified "
-            "external archive, deleting a source file only after both sides hash "
-            "identically."
+            "Archive rotated Guardian capture segments (*.jsonl.gz) — with the "
+            "media files their image_media references point at — to a verified "
+            "external archive, deleting a source file only after it hashes "
+            "identically on both sides and no remaining local segment needs it."
         ),
         epilog=(
-            "Exit codes: 0 success or nothing to do, 1 copy/verify/delete failure, "
-            "2 refused for safety (target not a mount point, missing source, no "
-            "space). The active WAL and media/ are never touched."
+            "Exit codes: 0 success or nothing to do, 1 copy/verify/delete/media "
+            "failure, 2 refused for safety (target not a mount point, missing "
+            "source, no space). The active WAL is never touched, and media/ is "
+            "entered only for a file a frozen segment references."
         ),
     )
     parser.add_argument(
@@ -1560,6 +2554,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"single-instance lock file (default: <dest>/{LOCK_NAME})",
     )
+    parser.add_argument(
+        "--no-media",
+        dest="media",
+        action="store_false",
+        help=(
+            "archive segments only and leave the media/ tree completely alone "
+            "(the pre-2026-11-30 behaviour); by default every media file a frozen "
+            "segment references moves with it"
+        ),
+    )
     return parser
 
 
@@ -1577,6 +2581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lock_path=args.lock_file,
         file_mode=args.file_mode,
         dir_mode=args.dir_mode,
+        media=args.media,
     )
     try:
         return archiver.run()
