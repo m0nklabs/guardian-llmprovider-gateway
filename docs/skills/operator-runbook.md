@@ -153,6 +153,47 @@ The service restart that activates a writer change is the usual
 live capture tree without an explicit operator decision (issue #49 forbids a
 silent rewrite).
 
+## Capture archive — cold segments leave the disk hourly
+
+The capture tree is never pruned by Guardian (`capture.retention_days: -1`), so
+rotated `*.jsonl.gz` segments accumulate at roughly 450 MB/day. The optional
+`guardian-capture-archive.timer` runs `scripts/archive_capture.py` hourly and
+moves only segments **older than 7 days** (plus a 10-minute rotation grace) to
+`/mnt/barracuda2/guardian-capture-archive`; the last week stays local for fast
+debugging. `media/` can never be archived — the WAL events reference those
+files, so moving them breaks replay — and the timer bounds segment growth only.
+
+Two things to remember when it misbehaves:
+
+* **Exit `2` is a refusal, not a failure.** Either `/mnt/barracuda2` is not
+  mounted (systemd skips the unit via `ConditionPathIsMountPoint=`, and the
+  script refuses by itself if started by hand), the source directory is missing,
+  or the target lacks the space for `bytes + 1 GiB`.
+* **Exit `1` keeps every source file.** A hash mismatch, a copy error or a
+  failed unlink deletes nothing; `<dest>/ARCHIVE.log` carries the last run with
+  `result=copy-failed|verify-failed|delete-failed` and `<dest>/SHA256SUMS` is
+  the manifest to verify against.
+* **A stale `.sha256` sidecar is not an error.** If the sidecar's digest does not
+  match the segment it names, the run prints a `[SKIP]` line naming both hashes,
+  archives the segment anyway (its copy is verified on both sides), leaves the
+  stale sidecar in `data/capture` as evidence and records `stale_sidecar=<n>` in
+  `ARCHIVE.log` (that counter includes a sidecar whose archive copy failed to
+  verify). It never travels into the archive, so `sha256sum -c` over the archive
+  stays meaningful — the manifest lists every archived file, not just the ones the
+  last run had to copy.
+
+Check what a run would do before it does it — the dry-run prints every eligible
+segment with its age in days and writes nothing at all:
+
+```bash
+/home/flip/guardian-llmprovider-gateway/venv/bin/python \
+    /home/flip/guardian-llmprovider-gateway/scripts/archive_capture.py --dry-run
+tail -5 /mnt/barracuda2/guardian-capture-archive/ARCHIVE.log
+```
+
+Installation is an operator step; see "Capture archive timer" in
+[`docs/INSTALL.md`](../INSTALL.md).
+
 ## Discovering served models
 
 ```bash

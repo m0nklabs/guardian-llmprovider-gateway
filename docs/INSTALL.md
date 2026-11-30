@@ -146,3 +146,85 @@ evidence, the script then scans the child's log on every exit path, a failed
 boot included, for the strings `app/` writes when it switches the backend,
 starts or stops a unit, frees GPU memory or kills a port listener: any hit
 fails the run with the offending lines quoted.
+
+## Capture archive timer (optional — the operator installs it)
+
+`data/capture` grows by roughly 450 MB/day and capture retention is deliberately
+infinite (`capture.retention_days: -1`), so Guardian never deletes a rotated
+segment. On 2026-11-30 the tree held 43 GB on a root filesystem at 95%: 1795
+rotated `guardian_capture_<ts>_<n>.jsonl.gz` segments (33.2 GB) plus `media/`
+(9 GB) and the active WAL. A one-off verified archive to
+`/mnt/barracuda2/guardian-capture-archive` freed 33 GB;
+`scripts/archive_capture.py` repeats that procedure, and
+`deploy/systemd/guardian-capture-archive.{service,timer}` schedule it hourly.
+
+The policy is **the last 7 days stay on the fast local disk**; only colder
+segments move to the archive (`--min-age-days 7`, plus a 10-minute rotation
+grace so a just-rotated segment is never raced). At the measured growth that
+bounds the segment part of the tree at roughly 3 GB. It does **not** bound
+`media/`, which can never be archived: media files are referenced from the WAL
+events, so moving them would break replay of the records next to them.
+
+What a run guarantees, in order:
+
+* **A mount check before anything is written.** `--dest` must sit on a
+  dedicated mount point. With `/mnt/barracuda2` unmounted the archive path is an
+  ordinary directory on `/` — the disk the archive exists to relieve — so the
+  run refuses (exit `2`) and writes nothing at all.
+* **Free space** on the target (`bytes this run still has to write + 1 GiB`, not
+  the whole backlog: a rerun after an interrupted copy only needs room for what is
+  actually missing) and an existing, readable source directory, or the run refuses.
+* **A frozen candidate list**: regular `*.jsonl.gz` files *directly in*
+  `data/capture`, past the age gate, gzip-magic-checked, never a name containing
+  `current`. `media/` is never entered, and the active WAL is never touched.
+* **Copy, then SHA-256 on both sides.** Any single mismatch keeps every source
+  file, deletes nothing, and exits `1` naming the files.
+* **Delete only what verified**, re-checked as a regular file inside the source
+  directory. A segment's `.sha256` sidecar travels with it.
+* **One audit line per run** in `<dest>/ARCHIVE.log` and a reconciled, sorted
+  `<dest>/SHA256SUMS` that covers **every** file in the archive — including the
+  ones this run did not have to copy — so `sha256sum -c` there always means what
+  it looks like. A rerun after an interrupted run completes the manifest instead
+  of covering only its own work.
+* A `.sha256` sidecar that disagrees with the segment it names (a stale writer
+  registration, e.g. `guardian_capture_1788307867_137`) — or whose archive copy
+  does not verify — is reported with a `[SKIP]` line, is kept out of the manifest,
+  is never deleted from the source, and does not stop the run: the segment is still deleted only after its own copy verifies on
+  both sides, and the audit line records `stale_sidecar=<n>`.
+
+Exit codes: `0` archived or nothing to do, `1` copy/verify/delete failure
+(sources kept), `2` refused for safety. One `[PASS]`/`[FAIL]`/`[SKIP]` line per
+step, like `scripts/pre_restart_check.py`.
+
+Dry-run first — it prints every eligible segment with its age in days, and it
+changes nothing (no copy, no delete, no directory, no log line, no lock file):
+
+```bash
+venv/bin/python scripts/archive_capture.py --dry-run
+venv/bin/python scripts/archive_capture.py --dry-run --json   # machine-readable
+```
+
+Installing the timer is an **operator step**. Nothing does it for you:
+`scripts/install.sh` renders the gateway unit and the nginx configs by name and
+never touches these files.
+
+```bash
+sudo install -m 644 deploy/systemd/guardian-capture-archive.service \
+                    deploy/systemd/guardian-capture-archive.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now guardian-capture-archive.timer
+systemctl list-timers guardian-capture-archive.timer      # next elapse
+```
+
+The templates carry the same `@INSTALL_DIR@`/`@RUN_USER@` placeholders as the
+other deploy files, so either substitute them by hand or render them with the
+`sed` from `scripts/install.sh` before installing. `ConditionPathIsMountPoint=`
+makes systemd skip the unit while `/mnt/barracuda2` is not mounted; the script
+refuses on its own even if it is started by hand.
+
+The **first run happens after you enable it**, not before: nothing is scheduled
+until then, and because `Persistent=true` and the timer has no previous trigger,
+enabling fires one run almost immediately. That run moves everything past the
+7-day gate, so dry-run it first if the backlog is large. Watch it with
+`journalctl -u guardian-capture-archive.service -n 40` and the audit line in
+`/mnt/barracuda2/guardian-capture-archive/ARCHIVE.log`.

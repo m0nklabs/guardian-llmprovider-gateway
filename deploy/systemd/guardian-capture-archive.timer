@@ -1,0 +1,31 @@
+[Unit]
+Description=Hourly Guardian capture archive (cold segments only)
+Documentation=file://@INSTALL_DIR@/docs/INSTALL.md
+# Template, not an installed unit. Enabling this timer is an OPERATOR STEP and
+# nothing does it for you: scripts/install.sh does not render or install it.
+#
+# THE FIRST RUN HAPPENS ONLY AFTER YOU ENABLE IT. Nothing is scheduled while the
+# timer is not enabled; `sudo systemctl enable --now guardian-capture-archive.timer`
+# installs the schedule and, because Persistent=true and the timer has no record
+# of a previous trigger, fires one run almost immediately. That first run is the
+# big one (every local segment past the 7-day gate), so dry-run it first:
+#   sudo -u @RUN_USER@ @INSTALL_DIR@/venv/bin/python \
+#       @INSTALL_DIR@/scripts/archive_capture.py --dry-run
+# `systemctl list-timers guardian-capture-archive.timer` shows the next run.
+
+[Timer]
+# Rotation produces at most one segment per hour (max_file_bytes 256 MB OR
+# max_file_age_seconds 3600), and only segments older than 7 days are eligible,
+# so an hourly run is almost always a no-op. Hourly is still the right cadence:
+# it keeps the local tree bounded at roughly a week of segments (~3-4 GB at the
+# measured ~450 MB/day) without ever letting a backlog build up.
+OnCalendar=hourly
+# A missed run (host down, disk unmounted) is caught up on next boot/enable.
+Persistent=true
+# Do not wake the box at exactly :00 with every other hourly unit.
+RandomizedDelaySec=5min
+AccuracySec=1min
+Unit=guardian-capture-archive.service
+
+[Install]
+WantedBy=timers.target
