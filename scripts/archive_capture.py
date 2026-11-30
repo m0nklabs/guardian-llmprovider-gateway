@@ -138,9 +138,14 @@ ACTIVE_NAMES = frozenset(
 FORBIDDEN_NAME_FRAGMENT = "current"
 
 #: Modes the capture tree uses for its artefacts (``CaptureConfig.file_mode`` /
-#: ``directory_mode``), applied to the archive so both sides look the same.
+#: ``directory_mode``), applied to the archive so both sides look the same. They
+#: are overridable (``--file-mode``/``--dir-mode``) because an installation may
+#: configure different ones.
 FILE_MODE = 0o640
 DIR_MODE = 0o750
+#: The single-instance lock file carries no data and nobody but its owner ever
+#: opens it, so it does not follow the archive modes.
+LOCK_MODE = 0o600
 
 #: Headroom demanded on the target beyond the bytes being transferred.
 SPACE_MARGIN_BYTES = 1 << 30  # 1 GiB
@@ -460,7 +465,7 @@ class InstanceLock:
     The lock dies with the process, so a killed run never wedges the timer.
     """
 
-    def __init__(self, path: pathlib.Path, mode: int = FILE_MODE) -> None:
+    def __init__(self, path: pathlib.Path, mode: int = LOCK_MODE) -> None:
         self.path = path
         self.mode = mode
         self._fd: int | None = None
@@ -659,7 +664,7 @@ class Archiver:
 
         # 3. single-instance lock
         self._step("3/9 single-instance lock")
-        lock = InstanceLock(self.lock_path, self.file_mode)
+        lock = InstanceLock(self.lock_path, LOCK_MODE)
         if self.dry_run:
             state = probe_lock(self.lock_path)
             if state == "busy":
