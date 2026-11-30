@@ -1,0 +1,966 @@
+"""Unit tests for ``scripts/archive_capture.py`` (reclaiming capture segments).
+
+Every fixture is synthetic and lives in ``tmp_path``: the real ``data/capture``
+tree and the real ``/mnt/barracuda2`` archive are never touched, and no test
+archives a real production byte.  Mount detection, free space and the clock are
+injected, so the safety guards are exercised against a fake mount point instead
+of the host's real layout.
+
+Two test levels:
+
+* **In-process** — the module is loaded and ``Archiver`` is driven directly.
+  This is where the copy/verify/delete pipeline and the guards are checked, and
+  it is the level that gives most of the line coverage.
+* **Subprocess** — ``main()`` end-to-end through the CLI, for the exit codes and
+  argument handling.  One test additionally runs a real archive into a
+  *temporary directory on a real mount point* discovered at run time (tmpfs
+  ``/dev/shm`` or the user runtime dir), which is the only case that exercises
+  the real ``os.path.ismount`` and the real ``rsync`` binary; it is skipped when
+  no writable mount point exists.
+
+The retention policy under test (operator decision, 2026-11-30): the last
+**7 days** stay on the fast local disk, only colder segments are archived, and a
+segment must also be past a 10-minute rotation grace.  The effective gate is the
+stricter of the two, so ``--min-age-days 0`` alone never lets a just-rotated
+segment through.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "archive_capture.py"
+
+_SEGMENT_A = b'{"schema_name":"guardian_capture_v1","event_id":"a"}\n'
+_SEGMENT_B = b'{"schema_name":"guardian_capture_v1","event_id":"b"}\n'
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location(
+        "archive_capture_under_test", SCRIPT_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("archive_capture_under_test", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+archive = _load_module()
+
+#: A fixed clock (2027-01-15ish) so the age gate is deterministic.
+NOW = 1_800_000_000.0
+DAY = 86400.0
+#: 8 days old: past the 7-day retention gate.
+COLD = NOW - 8 * DAY
+#: 3 days old: inside the retention window, must stay local.
+WARM = NOW - 3 * DAY
+#: 1 minute old: inside the rotation grace.
+FRESH = NOW - 60.0
+
+
+# ── Fixture builders ───────────────────────────────────────────────────
+
+
+def make_segment(
+    directory: pathlib.Path,
+    name: str,
+    *,
+    mtime: float,
+    payload: bytes = _SEGMENT_A,
+) -> pathlib.Path:
+    """Create a gzip-magic segment with a realistic completion mtime."""
+    path = directory / name
+    path.write_bytes(gzip.compress(payload, mtime=0))
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def make_sidecar(
+    segment: pathlib.Path, *, correct: bool = True, mtime: float = COLD
+) -> pathlib.Path:
+    """Write the ``.sha256`` sidecar the WAL writer emits next to a segment."""
+    digest = hashlib.sha256(segment.read_bytes()).hexdigest()
+    if not correct:
+        digest = "0" * 64
+    sidecar = segment.with_suffix(".sha256")
+    sidecar.write_text(f"{digest}  {segment.name}\n", encoding="utf-8")
+    os.utime(sidecar, (mtime, mtime))
+    return sidecar
+
+
+@dataclasses.dataclass
+class Sandbox:
+    """A fake capture tree plus a fake mount point, all inside ``tmp_path``."""
+
+    root: pathlib.Path
+    source: pathlib.Path
+    dest: pathlib.Path
+    mount: pathlib.Path
+    clock: list[float] = dataclasses.field(default_factory=lambda: [NOW])
+    free: int = 10**12
+
+    def is_mount(self, path: str) -> bool:
+        return os.path.realpath(path) == str(self.mount)
+
+    def archiver(self, **overrides) -> "archive.Archiver":
+        options = {
+            "source": self.source,
+            "dest": self.dest,
+            "dest_mount": self.mount,
+            "min_age_days": 7.0,
+            "grace_minutes": 10.0,
+            "is_mount": self.is_mount,
+            "free_bytes": lambda _path: self.free,
+            "now": lambda: self.clock[0],
+            # Deterministic: no external binary involved unless a test asks.
+            "copier": "python",
+        }
+        options.update(overrides)
+        return archive.Archiver(**options)
+
+
+@pytest.fixture()
+def sandbox(tmp_path: pathlib.Path) -> Sandbox:
+    root = tmp_path / "rootfs"
+    source = root / "data" / "capture"
+    source.mkdir(parents=True)
+    mount = root / "mnt" / "barracuda2"
+    mount.mkdir(parents=True)
+    dest = mount / "guardian-capture-archive"
+    return Sandbox(root=root, source=source, dest=dest, mount=mount)
+
+
+def snapshot(root: pathlib.Path) -> dict[str, tuple[int, int, int]]:
+    """Modes, sizes and mtimes of everything under *root* (recursively)."""
+    entries: dict[str, tuple[int, int, int]] = {}
+    for path in sorted(root.rglob("*")):
+        stat_result = path.lstat()
+        entries[str(path.relative_to(root))] = (
+            stat_result.st_mode,
+            stat_result.st_size,
+            int(stat_result.st_mtime),
+        )
+    return entries
+
+
+def dest_files(sandbox: Sandbox) -> set[str]:
+    if not sandbox.dest.is_dir():
+        return set()
+    return {path.name for path in sandbox.dest.iterdir() if not path.name.startswith(".")}
+
+
+def audit_lines(sandbox: Sandbox) -> list[str]:
+    log = sandbox.dest / archive.LOG_NAME
+    if not log.is_file():
+        return []
+    return [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def sums_entries(sandbox: Sandbox) -> dict[str, str]:
+    manifest = sandbox.dest / archive.SUMS_NAME
+    if not manifest.is_file():
+        return {}
+    entries: dict[str, str] = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            entries[parts[1]] = parts[0]
+    return entries
+
+
+def populate(sandbox: Sandbox) -> dict[str, pathlib.Path]:
+    """A capture tree with the shapes that matter: cold segments, sidecars,
+    media, the active WAL, and leftovers the script must ignore."""
+    created: dict[str, pathlib.Path] = {}
+    created["a"] = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    make_sidecar(created["a"])
+    created["b"] = make_segment(
+        sandbox.source,
+        "guardian_capture_1700003600_2.jsonl.gz",
+        mtime=COLD,
+        payload=_SEGMENT_B,
+    )
+    make_sidecar(created["b"])
+    # the live writer's files
+    active = sandbox.source / "guardian_capture_current.jsonl"
+    active.write_bytes(_SEGMENT_A)
+    os.utime(active, (COLD, COLD))
+    legacy_active = sandbox.source / "guardian_capture_current.jsonl.gz"
+    legacy_active.write_bytes(gzip.compress(_SEGMENT_A, mtime=0))
+    os.utime(legacy_active, (COLD, COLD))
+    created["active"] = active
+    created["legacy_active"] = legacy_active
+    # media/ is referenced from the WAL events: never moved
+    media = sandbox.source / "media"
+    media.mkdir()
+    media_file = media / "2026-08-26" / "abc.png"
+    media_file.parent.mkdir()
+    media_file.write_bytes(b"\x89PNG-not-really")
+    os.utime(media_file, (COLD, COLD))
+    created["media_file"] = media_file
+    # a leftover the writer's own sweep owns
+    state = sandbox.source / ".capture_state.json"
+    state.write_text("{}", encoding="utf-8")
+    created["state"] = state
+    return created
+
+
+# ── Guard 1: the mount check (the guard that matters most) ─────────────
+
+
+def test_refuses_when_destination_is_not_on_a_mount_point(sandbox: Sandbox) -> None:
+    """The exact production hazard: /mnt/barracuda2 not mounted, so the archive
+    path is an ordinary directory on the root filesystem."""
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    make_sidecar(segment)
+    unmounted = sandbox.root / "mnt" / "barracuda2-not-mounted"
+    unmounted_dest = unmounted / "archive"
+
+    # is_mount reports "only / is a mount", exactly what an absent /mnt gives.
+    archiver = sandbox.archiver(
+        dest=unmounted_dest,
+        dest_mount=unmounted,
+        is_mount=lambda path: os.path.realpath(path) == "/",
+    )
+    code = archiver.run()
+
+    assert code == archive.EXIT_REFUSED
+    assert not unmounted_dest.exists(), "a refused run must not create the target"
+    assert segment.exists(), "a refused run must not delete anything"
+    assert not (sandbox.dest / archive.LOG_NAME).exists()
+
+
+def test_refuses_when_root_is_the_mount_root(sandbox: Sandbox) -> None:
+    """A derived mount root of ``/`` means the archive would eat the tight disk."""
+    status, message = archive.judge_target_mount(
+        sandbox.root / "elsewhere", None, is_mount=lambda path: path == "/"
+    )
+    assert status == archive.FAIL
+    assert "root filesystem" in message
+
+
+def test_declared_mount_must_really_be_a_mount_point(sandbox: Sandbox) -> None:
+    status, message = archive.judge_target_mount(
+        sandbox.dest, sandbox.mount, is_mount=lambda path: False
+    )
+    assert status == archive.FAIL
+    assert str(sandbox.mount) in message
+    assert "not a mount point" in message
+
+
+def test_destination_must_be_inside_the_declared_mount(sandbox: Sandbox) -> None:
+    outside = sandbox.root / "data" / "sneaky"
+    status, _message = archive.judge_target_mount(
+        outside, sandbox.mount, is_mount=sandbox.is_mount
+    )
+    assert status == archive.FAIL
+
+
+def test_mount_guard_passes_with_a_real_mount_root(sandbox: Sandbox) -> None:
+    status, message = archive.judge_target_mount(
+        sandbox.dest, sandbox.mount, is_mount=sandbox.is_mount
+    )
+    assert (status, "on mount" in message) == (archive.PASS, True)
+
+
+def test_derived_mount_root_walks_up_from_the_destination(sandbox: Sandbox) -> None:
+    deep = sandbox.mount / "a" / "b" / "archive"
+    status, _message = archive.judge_target_mount(deep, None, is_mount=sandbox.is_mount)
+    assert status == archive.PASS
+    assert archive.derive_mount_root(deep, is_mount=sandbox.is_mount) == sandbox.mount
+
+
+# ── Guard 2: source and free space ─────────────────────────────────────
+
+
+def test_refuses_when_source_directory_is_missing(sandbox: Sandbox) -> None:
+    missing = sandbox.root / "data" / "no-such-capture"
+    assert sandbox.archiver(source=missing).run() == archive.EXIT_REFUSED
+    assert not sandbox.dest.exists()
+
+
+def test_refuses_when_target_free_space_is_insufficient(sandbox: Sandbox) -> None:
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    make_sidecar(segment)
+    before = snapshot(sandbox.source)
+    sandbox.free = 8
+
+    code = sandbox.archiver(margin_bytes=8).run()
+
+    assert code == archive.EXIT_REFUSED
+    assert snapshot(sandbox.source) == before
+    assert dest_files(sandbox) == set()
+    assert not (sandbox.dest / archive.LOG_NAME).exists()
+
+
+def test_free_space_reads_the_real_filesystem_by_default(sandbox: Sandbox) -> None:
+    """Production has no injected hook: the guard must query the real mount."""
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    archiver = archive.Archiver(
+        source=sandbox.source,
+        dest=sandbox.dest,
+        dest_mount=sandbox.mount,
+        is_mount=sandbox.is_mount,
+        now=lambda: NOW,
+        copier="python",
+        margin_bytes=0,
+    )
+    assert archiver.run() == archive.EXIT_OK
+    assert not segment.exists()
+
+
+def test_derived_mount_is_enough_for_a_full_run(sandbox: Sandbox) -> None:
+    """``--dest-mount auto``: the mount root is derived from --dest."""
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    assert sandbox.archiver(dest_mount=None).run() == archive.EXIT_OK
+    assert not segment.exists()
+    assert (sandbox.dest / segment.name).is_file()
+
+
+def test_utc_stamp_is_iso8601_utc() -> None:
+    assert archive.utc_stamp(0.0) == "1970-01-01T00:00:00Z"
+    assert archive.utc_stamp().endswith("Z")
+
+
+def test_free_space_check_allows_enough_room(sandbox: Sandbox) -> None:
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    size = segment.stat().st_size
+    sandbox.free = size + 1
+    assert sandbox.archiver(margin_bytes=1).run() == archive.EXIT_OK
+
+
+# ── Freeze: what is and is not a candidate ─────────────────────────────
+
+
+def test_current_files_are_never_candidates(sandbox: Sandbox) -> None:
+    made = populate(sandbox)
+    scan = archive.select_candidates(sandbox.source, now=NOW)
+    names = {candidate.name for candidate in scan.candidates}
+
+    assert made["active"].name not in names
+    assert made["legacy_active"].name not in names
+    assert all("current" not in name for name in names)
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert made["active"].is_file(), "the active WAL must survive every run"
+    assert made["legacy_active"].is_file(), "the legacy gzip WAL must survive too"
+
+
+def test_media_is_never_entered_or_moved(sandbox: Sandbox) -> None:
+    made = populate(sandbox)
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert made["media_file"].is_file()
+    assert made["media_file"].read_bytes() == b"\x89PNG-not-really"
+    assert not any(name.startswith("media") for name in dest_files(sandbox))
+
+
+def test_last_seven_days_stay_local(sandbox: Sandbox) -> None:
+    """The retention policy: a 3-day-old segment is not a candidate at all."""
+    warm = make_segment(
+        sandbox.source, "guardian_capture_1700600000_8.jsonl.gz", mtime=WARM
+    )
+    make_sidecar(warm, mtime=WARM)
+
+    scan = archive.select_candidates(sandbox.source, now=NOW)
+    assert scan.candidates == ()
+    assert scan.too_young == ((warm.name, pytest.approx(3.0)),)
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert warm.is_file(), "a segment inside the retention window is left alone"
+    assert dest_files(sandbox) == {archive.LOG_NAME, archive.SUMS_NAME}
+    assert sums_entries(sandbox) == {}
+    assert "result=nothing-to-do" in audit_lines(sandbox)[0]
+
+
+def test_cold_and_warm_segments_are_split_by_the_gate(sandbox: Sandbox) -> None:
+    cold = make_segment(
+        sandbox.source, "guardian_capture_1699990000_7.jsonl.gz", mtime=COLD
+    )
+    warm = make_segment(
+        sandbox.source, "guardian_capture_1700600000_8.jsonl.gz", mtime=WARM
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert not cold.exists(), "a segment past the 7-day gate is archived"
+    assert warm.is_file(), "a segment inside the window is not"
+
+
+def test_grace_minutes_keeps_a_just_rotated_segment(sandbox: Sandbox) -> None:
+    """``--min-age-days 0`` must not race a rotation that finished a minute ago."""
+    fresh = make_segment(
+        sandbox.source, "guardian_capture_1700009999_9.jsonl.gz", mtime=FRESH
+    )
+    scan = archive.select_candidates(sandbox.source, min_age_days=0, now=NOW)
+    assert scan.candidates == ()
+    assert [name for name, _age in scan.too_young] == [fresh.name]
+
+    assert sandbox.archiver(min_age_days=0.0).run() == archive.EXIT_OK
+    assert fresh.is_file()
+
+
+def test_age_gate_takes_the_stricter_of_both_bounds() -> None:
+    day = archive.SECONDS_PER_DAY
+    assert archive.age_threshold_seconds(7, 10) == 7 * day
+    assert archive.age_threshold_seconds(0, 10) == 600.0
+    assert archive.age_threshold_seconds(0.01, 10) == 864.0
+    assert archive.age_threshold_seconds(7, 0) == 7 * day
+
+
+def test_age_boundary_is_inclusive(sandbox: Sandbox) -> None:
+    exactly = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=NOW - 7 * DAY
+    )
+    scan = archive.select_candidates(sandbox.source, now=NOW)
+    assert [candidate.name for candidate in scan.candidates] == [exactly.name]
+
+
+def test_warm_segment_already_in_the_archive_is_not_touched(sandbox: Sandbox) -> None:
+    """A copy in the archive must not pull a young local segment into the run."""
+    warm = make_segment(
+        sandbox.source, "guardian_capture_1700600000_8.jsonl.gz", mtime=WARM
+    )
+    make_sidecar(warm, mtime=WARM)
+    sandbox.dest.mkdir(parents=True)
+    archived = sandbox.dest / warm.name
+    shutil.copy2(warm, archived)
+    os.utime(archived, (1, 1))
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert archiver.outcome.result == archive.RESULT_NOTHING
+    assert archiver.outcome.files_skipped == 0
+    assert warm.is_file()
+    assert os.stat(archived).st_mtime == 1
+
+
+def test_symlink_and_non_gzip_pretenders_are_left_alone(sandbox: Sandbox) -> None:
+    real = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    link = sandbox.source / "guardian_capture_1700000002_2.jsonl.gz"
+    link.symlink_to(real)
+    plain = sandbox.source / "guardian_capture_1700000003_3.jsonl.gz"
+    plain.write_bytes(b"not gzip at all")
+    os.utime(plain, (COLD, COLD))
+
+    scan = archive.select_candidates(sandbox.source, now=NOW)
+    assert [candidate.name for candidate in scan.candidates] == [real.name]
+    assert scan.not_gzip == (plain.name,)
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert link.is_symlink()
+    assert plain.is_file()
+
+
+# ── Dry run ────────────────────────────────────────────────────────────
+
+
+def test_dry_run_changes_nothing(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    populate(sandbox)
+    before_source = snapshot(sandbox.source)
+
+    code = sandbox.archiver(dry_run=True).run()
+
+    assert code == archive.EXIT_OK
+    assert snapshot(sandbox.source) == before_source
+    assert not sandbox.dest.exists(), "a dry-run must not create the archive directory"
+    output = capsys.readouterr().out
+    assert "DRY RUN" in output
+    assert "would copy guardian_capture_1700000000_1.jsonl.gz" in output
+    assert "would delete guardian_capture_1700000000_1.jsonl.gz" in output
+    assert "[PASS] 2 segment(s) frozen" in output
+
+
+def test_dry_run_shows_the_age_of_every_candidate(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    """The age in days is the evidence that the 7-day gate is what decides."""
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=NOW - 8 * DAY)
+    make_segment(sandbox.source, "guardian_capture_1700300000_3.jsonl.gz", mtime=NOW - 9 * DAY)
+    warm = make_segment(sandbox.source, "guardian_capture_1700600000_8.jsonl.gz", mtime=WARM)
+
+    assert sandbox.archiver(dry_run=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "age gate 7.00 day(s)" in output
+    assert "guardian_capture_1700000000_1.jsonl.gz: 8.00 day(s) old — over the age gate" in output
+    assert "guardian_capture_1700300000_3.jsonl.gz: 9.00 day(s) old — over the age gate" in output
+    assert f"kept local, younger than the age gate: {warm.name} (3.00 day(s) old)" in output
+    assert f"would copy {warm.name}" not in output
+
+
+def test_dry_run_does_not_touch_an_existing_archive(sandbox: Sandbox) -> None:
+    populate(sandbox)
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    before_dest = snapshot(sandbox.dest)
+    before_source = snapshot(sandbox.source)
+
+    assert sandbox.archiver(dry_run=True).run() == archive.EXIT_OK
+    assert snapshot(sandbox.dest) == before_dest
+    assert snapshot(sandbox.source) == before_source
+
+
+# ── The real thing: copy, verify, delete, record ───────────────────────
+
+
+def test_verified_run_moves_segments_and_records_the_audit_line(sandbox: Sandbox) -> None:
+    made = populate(sandbox)
+    sizes = {name: made[name].stat().st_size for name in ("a", "b")}
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+
+    for name in ("a", "b"):
+        assert not made[name].exists(), "a verified segment is deleted from the source"
+        assert (sandbox.dest / made[name].name).is_file()
+        assert (sandbox.dest / made[name].with_suffix(".sha256").name).is_file()
+
+    entries = sums_entries(sandbox)
+    assert set(entries) == {
+        made["a"].name,
+        made["a"].with_suffix(".sha256").name,
+        made["b"].name,
+        made["b"].with_suffix(".sha256").name,
+    }
+    archived = (sandbox.dest / made["a"].name).read_bytes()
+    assert entries[made["a"].name] == hashlib.sha256(archived).hexdigest()
+
+    lines = audit_lines(sandbox)
+    assert len(lines) == 1
+    assert "result=ok" in lines[0]
+    assert "files=2" in lines[0]
+    assert f"freed={sum(sizes.values()) + 2 * _sidecar_size(sandbox)}" in lines[0]
+    assert (sandbox.dest / archive.LOG_NAME).stat().st_mode & 0o777 == 0o640
+
+
+def _sidecar_size(sandbox: Sandbox) -> int:
+    """Size of one archived sidecar (they are all the same length here)."""
+    sidecars = [path for path in sandbox.dest.iterdir() if path.suffix == ".sha256"]
+    return sidecars[0].stat().st_size if sidecars else 0
+
+
+def test_second_run_is_a_noop_and_appends_one_more_audit_line(sandbox: Sandbox) -> None:
+    populate(sandbox)
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    manifest_before = (sandbox.dest / archive.SUMS_NAME).read_text(encoding="utf-8")
+    dest_before = snapshot(sandbox.dest)
+
+    second = sandbox.archiver()
+    assert second.run() == archive.EXIT_OK
+
+    assert second.outcome.result == archive.RESULT_NOTHING
+    assert (sandbox.dest / archive.SUMS_NAME).read_text(encoding="utf-8") == manifest_before
+    after = snapshot(sandbox.dest)
+    # Only ARCHIVE.log changed: no file was re-copied.
+    assert {name for name in after if after[name] != dest_before.get(name)} == {
+        archive.LOG_NAME
+    }
+
+    lines = audit_lines(sandbox)
+    assert len(lines) == 2, "one audit line per run, no more"
+    assert "result=ok" in lines[0]
+    assert "result=nothing-to-do" in lines[1]
+
+
+def test_already_archived_file_is_skipped_and_still_cleaned_up(sandbox: Sandbox) -> None:
+    """A crashed run may have copied a segment but not deleted it: the rerun must
+    verify the existing copy, not recopy it, and then finish the deletion."""
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    existing = sandbox.dest / made["a"].name
+    shutil.copy2(made["a"], existing)
+    os.utime(existing, (1, 1))
+    inode_before = existing.stat().st_ino
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert archiver.outcome.files_skipped == 1
+    assert existing.stat().st_ino == inode_before, "the archive copy was not rewritten"
+    assert not made["a"].exists(), "the verified source file is finally deleted"
+
+
+def test_a_destination_file_with_a_different_hash_is_replaced(sandbox: Sandbox) -> None:
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    corrupt = sandbox.dest / made["a"].name
+    corrupt.write_bytes(b"stale archive copy")
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert not made["a"].exists()
+    assert corrupt.read_bytes() != b"stale archive copy"
+    entries = sums_entries(sandbox)
+    assert entries[made["a"].name] == hashlib.sha256(corrupt.read_bytes()).hexdigest()
+
+
+def test_single_sidecar_travels_with_its_segment(sandbox: Sandbox) -> None:
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    sidecar = make_sidecar(segment)
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert not segment.exists()
+    assert not sidecar.exists(), "an orphan sidecar must not be left behind"
+    expected = hashlib.sha256((sandbox.dest / segment.name).read_bytes()).hexdigest()
+    assert (sandbox.dest / sidecar.name).read_text(encoding="utf-8") == (
+        f"{expected}  {segment.name}\n"
+    )
+
+
+# ── Verify failures keep the source ────────────────────────────────────
+
+
+def test_hash_mismatch_keeps_the_source_and_exits_1(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = populate(sandbox)
+
+    def corrupt_copy(self, source, target):
+        pathlib.Path(target).write_bytes(b"corrupted in transit")
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", corrupt_copy)
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert made["a"].is_file() and made["b"].is_file(), "nothing is deleted on a mismatch"
+    assert "[FAIL] guardian_capture_1700000000_1.jsonl.gz: SHA-256 differs" in output
+    assert "[SKIP] deletion withheld" in output
+    lines = audit_lines(sandbox)
+    assert len(lines) == 1
+    assert "result=verify-failed" in lines[0]
+    assert "freed=0" in lines[0]
+
+
+def test_copy_failure_keeps_the_source_and_exits_1(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = populate(sandbox)
+
+    def exploding_copy(self, source, target):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", exploding_copy)
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert made["a"].is_file() and made["b"].is_file()
+    assert "[FAIL] copy failed for:" in output
+    assert "result=copy-failed" in audit_lines(sandbox)[0]
+
+
+def test_sidecar_that_disagrees_with_the_segment_keeps_it(sandbox: Sandbox) -> None:
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    make_sidecar(segment, correct=False)
+
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+    assert segment.is_file()
+    assert "result=verify-failed" in audit_lines(sandbox)[0]
+
+
+def test_verify_does_not_delete_anything_when_one_of_two_fails(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = populate(sandbox)
+    original = archive.Archiver._copy_one
+
+    def copy_but_break_the_first(self, source, target):
+        original(self, source, target)
+        if pathlib.Path(source).name == made["a"].name:
+            pathlib.Path(target).write_bytes(b"broken")
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", copy_but_break_the_first)
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+    assert made["a"].is_file() and made["b"].is_file(), (
+        "one mismatch withholds every deletion, including the verified segment"
+    )
+
+
+def test_delete_failure_is_reported_and_the_verified_copy_stays(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unlink that fails must not be reported as a clean run."""
+    made = populate(sandbox)
+    real_unlink = os.unlink
+
+    def stubborn_unlink(path, *args, **kwargs):
+        if str(path).endswith(archive.SEGMENT_SUFFIX):
+            raise OSError("read-only filesystem")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "unlink", stubborn_unlink)
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert made["a"].is_file() and made["b"].is_file()
+    assert (sandbox.dest / made["a"].name).is_file(), "the verified copy must stay"
+    assert "[FAIL] could not delete:" in output
+    assert "result=delete-failed" in audit_lines(sandbox)[0]
+
+
+def test_json_summary_reports_the_run(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD)
+
+    assert sandbox.archiver(json_output=True).run() == archive.EXIT_OK
+    captured = capsys.readouterr()
+
+    summary = json.loads(captured.out)
+    assert summary["exit_code"] == archive.EXIT_OK
+    assert summary["result"] == archive.RESULT_OK
+    assert summary["files_moved"] == 1
+    assert summary["age_gate_days"] == pytest.approx(7.0)
+    assert summary["min_age_days"] == pytest.approx(7.0)
+    assert summary["steps"]["target-mount"] == archive.PASS
+    assert "── 1/9 target mount" in captured.err, "progress moves to stderr under --json"
+
+
+# ── The single-instance lock ───────────────────────────────────────────
+
+
+def test_lock_blocks_a_concurrent_run(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    lock_path = sandbox.dest / archive.LOCK_NAME
+
+    holder = archive.InstanceLock(lock_path)
+    assert holder.acquire() is True
+    try:
+        code = sandbox.archiver().run()
+    finally:
+        holder.release()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_OK, "a blocked run is not a failure"
+    assert "already running" in output
+    assert made["a"].is_file(), "the blocked run archived nothing"
+    assert not audit_lines(sandbox), "the blocked run logged nothing"
+
+
+def test_dry_run_detects_a_running_instance_without_creating_a_lock(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    populate(sandbox)
+    sandbox.dest.mkdir(parents=True)
+    lock_path = sandbox.dest / archive.LOCK_NAME
+    holder = archive.InstanceLock(lock_path)
+    assert holder.acquire() is True
+    try:
+        assert sandbox.archiver(dry_run=True).run() == archive.EXIT_OK
+    finally:
+        holder.release()
+    assert "already running" in capsys.readouterr().out
+
+
+def test_lock_is_released_after_a_run(sandbox: Sandbox) -> None:
+    populate(sandbox)
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert archive.probe_lock(sandbox.dest / archive.LOCK_NAME) == "free"
+
+
+# ── The manifest ───────────────────────────────────────────────────────
+
+
+def test_manifest_is_sorted_and_prunes_vanished_entries(sandbox: Sandbox) -> None:
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD)
+    sandbox.dest.mkdir(parents=True)
+    stale = "f" * 64 + "  guardian_capture_1500000000_9.jsonl.gz\n"
+    comment = "# hand-written note\n"
+    (sandbox.dest / archive.SUMS_NAME).write_text(comment + stale, encoding="utf-8")
+    (sandbox.dest / "guardian_capture_1700000000_1.jsonl.gz").write_text("old copy")
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+
+    body = (sandbox.dest / archive.SUMS_NAME).read_text(encoding="utf-8").splitlines()
+    names = [line.split()[1] for line in body]
+    assert names == sorted(names), "the manifest stays sorted"
+    assert "guardian_capture_1500000000_9.jsonl.gz" not in names, "vanished entries are pruned"
+    assert "guardian_capture_1700000000_1.jsonl.gz" in names
+
+
+def test_manifest_path_traversal_lines_are_dropped(sandbox: Sandbox) -> None:
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD)
+    sandbox.dest.mkdir(parents=True)
+    evil = "a" * 64 + "  ../../etc/passwd\n"
+    (sandbox.dest / archive.SUMS_NAME).write_text(evil, encoding="utf-8")
+
+    assert archive._parse_sums_line(evil.strip()) is None
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert "../../etc/passwd" not in (sandbox.dest / archive.SUMS_NAME).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_archive_modes_match_the_capture_tree(sandbox: Sandbox) -> None:
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD)
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    archived = sandbox.dest / "guardian_capture_1700000000_1.jsonl.gz"
+    assert archived.stat().st_mode & 0o777 == 0o640
+    assert (sandbox.dest / archive.SUMS_NAME).stat().st_mode & 0o777 == 0o640
+    assert sandbox.dest.stat().st_mode & 0o777 == 0o750
+
+
+# ── rsync as the copier ────────────────────────────────────────────────
+
+
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is not installed")
+def test_rsync_copier_archives_identically(sandbox: Sandbox) -> None:
+    made = populate(sandbox)
+    assert sandbox.archiver(copier="rsync").run() == archive.EXIT_OK
+    entries = sums_entries(sandbox)
+    for name in ("a", "b"):
+        assert not made[name].exists()
+        archived = sandbox.dest / made[name].name
+        assert hashlib.sha256(archived.read_bytes()).hexdigest() == entries[made[name].name]
+
+
+# ── CLI (subprocess) ───────────────────────────────────────────────────
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_cli_refuses_an_unmounted_target(sandbox: Sandbox) -> None:
+    """Real ``os.path.ismount``: a tmp directory is not a mount point."""
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    target = sandbox.root / "not-mounted" / "archive"
+
+    proc = _run_cli(
+        "--source",
+        str(sandbox.source),
+        "--dest",
+        str(target),
+        "--dest-mount",
+        str(sandbox.root / "not-mounted"),
+    )
+
+    assert proc.returncode == archive.EXIT_REFUSED
+    assert "not a mount point" in proc.stdout
+    assert "REFUSED" in proc.stdout
+    assert not target.exists()
+    assert segment.is_file()
+
+
+def test_cli_json_summary_names_the_refusal(sandbox: Sandbox) -> None:
+    make_segment(sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD)
+    proc = _run_cli(
+        "--source",
+        str(sandbox.source),
+        "--dest",
+        str(sandbox.root / "nomount" / "archive"),
+        "--dest-mount",
+        str(sandbox.root / "nomount"),
+        "--json",
+    )
+
+    assert proc.returncode == archive.EXIT_REFUSED
+    summary = json.loads(proc.stdout)
+    assert summary["exit_code"] == archive.EXIT_REFUSED
+    assert summary["steps"]["target-mount"] == archive.FAIL
+    assert "REFUSED" in proc.stderr, "progress lines move to stderr under --json"
+
+
+def test_cli_help_exits_zero() -> None:
+    proc = _run_cli("--help")
+    assert proc.returncode == 0
+    assert "--min-age-days" in proc.stdout
+    assert "--grace-minutes" in proc.stdout
+    assert "--dry-run" in proc.stdout
+
+
+def _writable_mount_point() -> str | None:
+    """A real mount point this user may write to (``/dev/shm`` is a tmpfs)."""
+    candidates = ["/dev/shm", f"/run/user/{os.getuid()}"]
+    for candidate in candidates:
+        if (
+            os.path.isdir(candidate)
+            and os.path.ismount(candidate)
+            and os.access(candidate, os.W_OK)
+        ):
+            return candidate
+    return None
+
+
+_REAL_MOUNT = _writable_mount_point()
+
+
+@pytest.mark.skipif(_REAL_MOUNT is None, reason="no writable mount point to test against")
+def test_cli_real_archive_on_a_real_mount_point() -> None:
+    """The one test that hits the real ``os.path.ismount`` and the real rsync.
+
+    It archives a synthetic segment from a temporary source into a temporary
+    destination created under a real mount point (``/dev/shm``), then removes
+    both.  Nothing of Guardian's own data is involved.
+    """
+    mount = pathlib.Path(_REAL_MOUNT)
+    source = pathlib.Path(tempfile.mkdtemp(prefix="archive-src-"))
+    dest = pathlib.Path(tempfile.mkdtemp(prefix="archive-dst-", dir=str(mount)))
+    try:
+        # Aged against the real clock: this run uses the script's own clock.
+        segment = make_segment(
+            source, "guardian_capture_1700000000_1.jsonl.gz", mtime=time.time() - 8 * DAY
+        )
+        make_sidecar(segment)
+        proc = _run_cli(
+            "--source",
+            str(source),
+            "--dest",
+            str(dest),
+            "--dest-mount",
+            str(mount),
+            "--min-age-days",
+            "0",
+            "--grace-minutes",
+            "0",
+        )
+        assert proc.returncode == archive.EXIT_OK, proc.stdout + proc.stderr
+        assert not segment.exists()
+        assert (dest / segment.name).is_file()
+        assert "result=ok" in (dest / archive.LOG_NAME).read_text(encoding="utf-8")
+    finally:
+        shutil.rmtree(str(source), ignore_errors=True)
+        shutil.rmtree(str(dest), ignore_errors=True)
