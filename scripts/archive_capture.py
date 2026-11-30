@@ -114,6 +114,14 @@ segment is still archived, and neither the deletion nor the hourly timer stalls.
 skipped, not copied again; re-running after a completed run is a no-op that
 appends exactly one ``result=nothing-to-do`` audit line.
 
+**One known, harmless gap.**  Segments are deleted before their media, so a run
+interrupted *between* those two passes leaves a verified archive copy in place and
+a now-unreferenced media file in the source.  That is not corruption and not a
+dangling reference — the archive is complete — it is only unreclaimed space, and a
+rerun leaves it too (nothing references the file any more).  The one-off
+``scripts/backfill_archived_media.py`` reclaims exactly this, because it walks the
+archived segments' references instead of the local ones.
+
 Usage::
 
     ./venv/bin/python scripts/archive_capture.py --dry-run
@@ -840,23 +848,18 @@ def read_segment_media(
                         continue
                     seen.add(name)
                     digest = payload.get("sha256")
+                    normalised = digest.lower() if isinstance(digest, str) else ""
                     recorded_size = payload.get("size_bytes")
                     references.append(
                         MediaReference(
                             rel=f"{MEDIA_SUBDIR}/{name}",
-                            sha256=digest.lower()
-                            if is_hex_digest(
-                                digest.lower() if isinstance(digest, str) else ""
-                            )
-                            else "",
+                            sha256=normalised if is_hex_digest(normalised) else "",
                             size_bytes=recorded_size
                             if isinstance(recorded_size, int)
                             else 0,
                         )
                     )
-                    if not is_hex_digest(
-                        digest.lower() if isinstance(digest, str) else ""
-                    ):
+                    if not is_hex_digest(normalised):
                         problems.append(
                             f"{MEDIA_SUBDIR}/{name}: the reference carries no usable "
                             "sha256, so the copy could not be verified against it"
