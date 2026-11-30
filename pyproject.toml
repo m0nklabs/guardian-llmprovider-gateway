@@ -31,3 +31,7 @@ select = ["E4", "E7", "E9", "F"]
 "scripts/_paths.py" = ["E402", "F401"]
 "scripts/generate_contract_wal.py" = ["E402"]
 "tests/unit/test_server.py" = ["E402"]
+# scripts/ is not a package: this tool imports the archiver's verified-move
+# primitives, so its `archive_capture` import has to follow the sys.path
+# bootstrap that makes the sibling module importable from any directory.
+"scripts/backfill_archived_media.py" = ["E402"]

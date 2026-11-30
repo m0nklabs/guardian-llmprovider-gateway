@@ -1,5 +1,5 @@
 [Unit]
-Description=Guardian capture archive (verified move of cold *.jsonl.gz segments)
+Description=Guardian capture archive (verified move of cold *.jsonl.gz segments and their media)
 Documentation=file://@INSTALL_DIR@/docs/INSTALL.md
 # Template, not an installed unit. Rendering and installing it is an OPERATOR
 # STEP: scripts/install.sh renders the gateway unit and the nginx configs by
@@ -16,8 +16,10 @@ ConditionPathIsMountPoint=/mnt/barracuda2
 # Deliberately NO Requires=/After= on guardian-llmprovider-gateway: this unit
 # only reads data/capture and writes the archive. It must never delay, restart
 # or fail Guardian, and archiving while Guardian is stopped (or mid-restart) is
-# fine — the capture tree is on disk, not in memory. The script also never
-# touches the active WAL or media/, so a run cannot disturb a live capture.
+# fine — the capture tree is on disk, not in memory. The script never touches
+# the active WAL, and it enters media/ only to move a file a cold segment
+# references (after verifying it and only when no local segment needs it), so a
+# run cannot disturb a live capture.
 
 [Service]
 Type=oneshot

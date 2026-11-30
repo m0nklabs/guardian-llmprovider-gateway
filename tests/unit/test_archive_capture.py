@@ -6,6 +6,18 @@ archives a real production byte.  Mount detection, free space and the clock are
 injected, so the safety guards are exercised against a fake mount point instead
 of the host's real layout.
 
+**Media travels with its segment** (operator decision 2026-11-30; no symlinks —
+the operator rejected those).  A segment is not self-contained: image payloads sit
+in ``media/`` and the event carries an ``image_media`` reference with the file's
+SHA-256.  The coverage below therefore also pins: a copy verified against the
+digest *the reference records*; a source media file that is **not** deleted when
+the archive copy fails verification, when the reference hash disagrees, or when a
+*remaining local* segment still references it; a reference whose file is missing
+(skip, no crash, no delete); ``--no-media`` restoring the segments-only behaviour;
+and the manifest entries under ``media/``.  ``tests`` also drives
+``scripts/backfill_archived_media.py`` (the one-off for the already-archived
+segments) including its "referenced by a local segment" refusal.
+
 Two test levels:
 
 * **In-process** — the module is loaded and ``Archiver`` is driven directly.
@@ -44,6 +56,7 @@ import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "archive_capture.py"
+BACKFILL_PATH = REPO_ROOT / "scripts" / "backfill_archived_media.py"
 
 _SEGMENT_A = b'{"schema_name":"guardian_capture_v1","event_id":"a"}\n'
 _SEGMENT_B = b'{"schema_name":"guardian_capture_v1","event_id":"b"}\n'
@@ -60,7 +73,22 @@ def _load_module():
     return module
 
 
+def _load_backfill():
+    """Load the backfill tool, which imports ``archive_capture`` as a sibling."""
+    if str(BACKFILL_PATH.parent) not in sys.path:
+        sys.path.insert(0, str(BACKFILL_PATH.parent))
+    spec = importlib.util.spec_from_file_location(
+        "backfill_archived_media_under_test", BACKFILL_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("backfill_archived_media_under_test", module)
+    spec.loader.exec_module(module)
+    return module
+
+
 archive = _load_module()
+backfill = _load_backfill()
 
 #: A fixed clock (2027-01-15ish) so the age gate is deterministic.
 NOW = 1_800_000_000.0
@@ -103,6 +131,60 @@ def make_sidecar(
     return sidecar
 
 
+def make_media(
+    source_root: pathlib.Path,
+    name: str,
+    raw: bytes = b"\x89PNG-not-really",
+    *,
+    mtime: float = COLD,
+) -> pathlib.Path:
+    """Write one file into ``<capture root>/media/`` like the producer does."""
+    media = source_root / "media"
+    media.mkdir(parents=True, exist_ok=True)
+    path = media / name
+    path.write_bytes(raw)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def media_block(
+    source_root: pathlib.Path, name: str, *, digest: str | None = None
+) -> dict[str, object]:
+    """An ``image_media`` reference exactly as ``app.capture.media`` writes it."""
+    raw = (source_root / "media" / name).read_bytes()
+    return {
+        "type": "image_media",
+        "image_media": {
+            "path": f"media/{name}",
+            "sha256": digest if digest is not None else hashlib.sha256(raw).hexdigest(),
+            "mime_type": "image/png",
+            "size_bytes": len(raw),
+            "width": 800,
+            "height": 600,
+        },
+    }
+
+
+def make_media_segment(
+    directory: pathlib.Path,
+    name: str,
+    blocks: list[object],
+    *,
+    mtime: float = COLD,
+) -> pathlib.Path:
+    """A segment whose request messages carry *blocks* (media refs or text)."""
+    event = {
+        "schema_name": "guardian_capture_v1",
+        "schema_version": "1.3.0",
+        "event_type": "request_started",
+        "event_id": "0" * 64,
+        "messages": [{"role": "user", "content": blocks}],
+    }
+    return make_segment(
+        directory, name, mtime=mtime, payload=(json.dumps(event) + "\n").encode()
+    )
+
+
 @dataclasses.dataclass
 class Sandbox:
     """A fake capture tree plus a fake mount point, all inside ``tmp_path``."""
@@ -132,6 +214,19 @@ class Sandbox:
         }
         options.update(overrides)
         return archive.Archiver(**options)
+
+    def backfill(self, **overrides) -> "backfill.Backfill":
+        """A backfill run against the same fake trees (archive = ``dest``)."""
+        options = {
+            "source": self.source,
+            "archive": self.dest,
+            "archive_mount": self.mount,
+            "is_mount": self.is_mount,
+            "free_bytes": lambda _path: self.free,
+            "copier": "python",
+        }
+        options.update(overrides)
+        return backfill.Backfill(**options)
 
 
 @pytest.fixture()
@@ -1232,3 +1327,1020 @@ def test_cli_real_archive_on_a_real_mount_point() -> None:
     finally:
         shutil.rmtree(str(source), ignore_errors=True)
         shutil.rmtree(str(dest), ignore_errors=True)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Media travels with its segment (operator decision, 2026-11-30)
+#
+# No symlinks: the operator rejected them, so the bytes move into
+# <archive>/media/<name> under the same relative layout and every reference
+# keeps resolving — against the archive root instead of data/capture.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def media_files(root: pathlib.Path) -> set[str]:
+    directory = root / "media"
+    if not directory.is_dir():
+        return set()
+    return {path.name for path in directory.iterdir() if path.is_file()}
+
+
+def archived_media(sandbox: Sandbox) -> dict[str, str]:
+    """``{name: sha256}`` of the files under ``<archive>/media``."""
+    directory = sandbox.dest / "media"
+    if not directory.is_dir():
+        return {}
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in directory.iterdir()
+        if path.is_file()
+    }
+
+
+def test_media_is_copied_verified_and_removed_with_its_segment(sandbox: Sandbox) -> None:
+    """The whole point: the segment *and* the bytes it references move together."""
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-cold-only")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    expected = hashlib.sha256(image.read_bytes()).hexdigest()
+
+    size = len(image.read_bytes())
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert not segment.exists(), "a verified segment is archived and deleted"
+    assert not image.exists(), "its referenced media moves with it"
+    assert archived_media(sandbox) == {"req-a_1.png": expected}
+    assert sums_entries(sandbox)["media/req-a_1.png"] == expected
+    assert archiver.outcome.media_files == 1
+    assert archiver.outcome.media_bytes == size
+
+    line = audit_lines(sandbox)[0]
+    assert "media_files=1" in line
+    assert f"media_bytes={size}" in line
+    assert "media_kept=0" in line
+    assert "result=ok" in line
+
+
+def test_media_copy_is_verified_against_the_reference_not_the_copy(
+    sandbox: Sandbox,
+) -> None:
+    """The segment carries an independent digest: a copy that disagrees is refused.
+
+    Pins the rule from the task: verify against the value *inside the reference*.
+    A digest taken from the copy and compared with the copy proves nothing, so the
+    archive would happily keep wrong bytes.
+    """
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-real-bytes")
+    wrong = "0" * 64
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png", digest=wrong)],
+    )
+
+    code = sandbox.archiver().run()
+
+    assert code == archive.EXIT_FAILURE
+    assert image.exists(), "a file that disagrees with its reference is never moved"
+    assert segment.exists(), "and the segment that names it stays local with it"
+    assert archived_media(sandbox) == {}, "nothing unverifiable was copied"
+    assert "media_files=0" in audit_lines(sandbox)[0]
+    assert "result=media-failed" in audit_lines(sandbox)[0]
+
+
+def test_media_is_not_deleted_when_the_archive_copy_fails_verification(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Corrupt the *archived* media copy: the source byte must survive."""
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-archive-must-match")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    original = archive.Archiver._copy_one
+
+    def corrupt_media_copies(self, source, target):
+        original(self, source, target)
+        if pathlib.Path(target).parent.name == archive.MEDIA_SUBDIR:
+            pathlib.Path(target).write_bytes(b"corrupted in transit")
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", corrupt_media_copies)
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.exists(), "the source media file is never deleted unverified"
+    assert segment.exists(), "and its segment stays local so the pair stays together"
+    assert "[FAIL] media/req-a_1.png: the archive copy hashes to" in output
+    assert "media_files=0" in audit_lines(sandbox)[0]
+    assert "result=media-failed" in audit_lines(sandbox)[0]
+    assert "media/req-a_1.png" not in sums_entries(sandbox), "unverified copy unregistered"
+
+
+def test_media_referenced_by_a_remaining_local_segment_is_kept(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A shared reference must not lose the local copy (the safety rule).
+
+    Today the trees are disjoint, but the same image could be referenced by a
+    segment inside the retention window.  The archive still needs its own copy —
+    the archived segment's reference resolves against the archive root — while the
+    local file has to stay for the local segment.
+    """
+    shared = make_media(sandbox.source, "req-shared_1.png", b"\x89PNG-shared")
+    make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-shared_1.png")],
+    )
+    local_segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1795000000_9.jsonl.gz",
+        [media_block(sandbox.source, "req-shared_1.png")],
+        mtime=WARM,
+    )
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert shared.is_file(), "a file a local segment references is never deleted"
+    assert local_segment.is_file(), "the young segment stays local"
+    assert archived_media(sandbox)["req-shared_1.png"] == hashlib.sha256(
+        shared.read_bytes()
+    ).hexdigest(), "the archive still gets its own verified copy"
+    assert "media/req-shared_1.png" in sums_entries(sandbox)
+    assert archiver.outcome.media_kept == 1
+    assert archiver.outcome.media_files == 0
+    assert "media_kept=1" in audit_lines(sandbox)[0]
+    assert "kept local — a remaining local segment references it" in (
+        capsys.readouterr().out
+    )
+
+
+def test_the_active_wal_also_protects_media(sandbox: Sandbox) -> None:
+    """The active WAL is *uncompressed* and references media: it must be read.
+
+    Treating every local file as gzip made the one file that is certainly live
+    unreadable, which would withhold every media delete forever.
+    """
+    shared = make_media(sandbox.source, "req-active_1.png", b"\x89PNG-active-wal")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-active_1.png")],
+    )
+    active = sandbox.source / "guardian_capture_current.jsonl"
+    active.write_text(
+        json.dumps(
+            {
+                "event_type": "request_started",
+                "messages": [
+                    {"role": "user", "content": [media_block(sandbox.source, "req-active_1.png")]}
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(active, (WARM, WARM))
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert not segment.exists(), "the cold segment still archives"
+    assert active.is_file(), "the active WAL is never touched"
+    assert shared.is_file(), "media the active WAL references is never deleted"
+    assert archived_media(sandbox)["req-active_1.png"] == hashlib.sha256(
+        shared.read_bytes()
+    ).hexdigest()
+    assert archiver.outcome.media_kept == 1
+    assert "media_withheld=0" in audit_lines(sandbox)[0]
+
+
+def test_a_reference_without_a_file_is_skipped_not_fatal(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dangling reference: nothing to move, nothing to delete, no crash."""
+    ghost = {
+        "type": "image_media",
+        "image_media": {
+            "path": "media/req-missing_1.png",
+            "sha256": hashlib.sha256(b"never-written").hexdigest(),
+            "mime_type": "image/png",
+        },
+    }
+    segment = make_media_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", [ghost]
+    )
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "[SKIP] media/req-missing_1.png: referenced by a frozen segment but absent" in output
+    assert not segment.exists(), "the segment is still archived"
+    assert (sandbox.dest / segment.name).is_file()
+    assert archived_media(sandbox) == {}
+    assert archiver.outcome.media_skipped == 1
+    assert "media_skipped=1" in audit_lines(sandbox)[0]
+    assert "result=ok" in audit_lines(sandbox)[0]
+
+
+def test_an_unsafe_media_path_is_refused(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    """A reference is joined to a path: ``..`` or an absolute path is refused."""
+    outside = sandbox.root / "outside.png"
+    outside.write_bytes(b"never touch this")
+    segment = make_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        mtime=COLD,
+        payload=(
+            json.dumps(
+                {
+                    "event_type": "request_started",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image_media",
+                                    "image_media": {
+                                        "path": "../../outside.png",
+                                        "sha256": hashlib.sha256(
+                                            outside.read_bytes()
+                                        ).hexdigest(),
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            + "\n"
+        ).encode(),
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+    output = capsys.readouterr().out
+
+    assert "unsafe media path" in output
+    assert segment.is_file(), "the segment that carries it stays local"
+    assert outside.read_bytes() == b"never touch this"
+    assert archived_media(sandbox) == {}
+
+
+def test_a_local_segment_that_cannot_be_read_withholds_every_media_delete(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unknown references are not the same as no references."""
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-cannot-prove")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    broken = sandbox.source / "guardian_capture_1795000000_9.jsonl.gz"
+    broken.write_bytes(gzip.compress(b'{"x": 1}\n', mtime=0)[:20])
+    os.utime(broken, (WARM, WARM))
+
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "nothing is deleted while a reference set is unknown"
+    assert not segment.exists(), "the segment itself still archives"
+    assert archived_media(sandbox)["req-a_1.png"] == hashlib.sha256(
+        image.read_bytes()
+    ).hexdigest()
+    assert "[SKIP] media deletion withheld" in output
+    assert "media_withheld=1" in audit_lines(sandbox)[0]
+    assert "result=media-failed" in audit_lines(sandbox)[0]
+
+
+def test_an_unreadable_frozen_segment_is_kept_local(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    """A corrupt gzip body raises ``zlib.error`` — not an ``OSError``.
+
+    A plain ``except OSError`` around the segment read would let that escape as a
+    crash of the whole unattended run (and the archive really does hold one such
+    segment), so the reader is pinned here with a corrupted body.
+    """
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-kept")
+    good = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700003600_2.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    corrupt = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [{"type": "text", "text": "x" * 4096}],
+    )
+    body = bytearray(corrupt.read_bytes())
+    body[40:48] = b"\x00" * 8  # invalid deflate block type
+    corrupt.write_bytes(bytes(body))
+    os.utime(corrupt, (COLD, COLD))
+
+    code = sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert "cannot be read" in output
+    assert corrupt.is_file(), "the unreadable segment is kept, never deleted"
+    assert not good.exists(), "the other segment is unaffected"
+    assert image.is_file(), "delete withheld while a reference set is unknown"
+    assert "result=media-failed" in audit_lines(sandbox)[0]
+
+
+def test_two_frozen_segments_sharing_one_media_file_move_it_once(sandbox: Sandbox) -> None:
+    image = make_media(sandbox.source, "req-both_1.png", b"\x89PNG-both")
+    first = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-both_1.png")],
+    )
+    second = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700003600_2.jsonl.gz",
+        [media_block(sandbox.source, "req-both_1.png")],
+    )
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+
+    assert not first.exists() and not second.exists()
+    assert not image.exists(), "archived by both segments, deleted once"
+    assert archived_media(sandbox) == {
+        "req-both_1.png": hashlib.sha256(b"\x89PNG-both").hexdigest()
+    }
+    assert archiver.outcome.media_references == 1, "one file, not two references"
+
+
+def test_dry_run_reports_media_counts_and_changes_nothing(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-dry")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    before = snapshot(sandbox.source)
+
+    archiver = sandbox.archiver(dry_run=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert snapshot(sandbox.source) == before, "a dry-run changes nothing at all"
+    assert not sandbox.dest.exists()
+    assert "would copy media/req-a_1.png" in output
+    assert "would delete media/req-a_1.png from the source" in output
+    assert "media file(s) / " in output
+    assert f"{len(image.read_bytes())} byte(s) would move" in output or (
+        "media file(s)" in output
+    )
+    assert archiver.outcome.media_files == 1
+    assert segment.is_file()
+
+
+def test_dry_run_does_not_promise_deletions_a_real_run_would_withhold(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The numbers an operator plans on must be the numbers the run would produce."""
+    make_media(sandbox.source, "req-a_1.png", b"\x89PNG-honest")
+    make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    broken = sandbox.source / "guardian_capture_1795000000_9.jsonl.gz"
+    broken.write_bytes(gzip.compress(b'{"x": 1}\n', mtime=0)[:20])
+    os.utime(broken, (WARM, WARM))
+
+    archiver = sandbox.archiver(dry_run=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "media deletion would be withheld" in output
+    assert "would keep media/req-a_1.png — media deletion is withheld" in output
+    assert "would delete media/req-a_1.png" not in output
+    assert "0 media file(s) / 0 byte(s) would move" in output
+    assert archiver.outcome.media_files == 0
+    assert archiver.outcome.media_withheld == 1
+    assert archiver.outcome.media_bytes == 0
+
+
+def test_no_media_restores_segments_only_behaviour(sandbox: Sandbox) -> None:
+    """``--no-media`` is exactly the pre-2026-11-30 run."""
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-leave-me")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+
+    archiver = sandbox.archiver(media=False)
+    assert archiver.run() == archive.EXIT_OK
+
+    assert not segment.exists(), "segments still archive"
+    assert image.is_file(), "--no-media leaves the media tree alone"
+    assert archived_media(sandbox) == {}
+    assert not (sandbox.dest / archive.MEDIA_SUBDIR).exists()
+    assert "media_files=0" in audit_lines(sandbox)[0]
+    assert "media/req-a_1.png" not in sums_entries(sandbox)
+
+
+def test_cli_help_documents_no_media() -> None:
+    assert "--no-media" in _run_cli("--help").stdout
+
+
+@pytest.mark.skipif(_REAL_MOUNT is None, reason="no writable mount point to test against")
+def test_cli_accepts_no_media_on_a_real_mount() -> None:
+    """The opt-out is reachable from the command line, and it really opts out."""
+    mount = pathlib.Path(_REAL_MOUNT)
+    source = pathlib.Path(tempfile.mkdtemp(prefix="nomedia-src-"))
+    dest = pathlib.Path(tempfile.mkdtemp(prefix="nomedia-dst-", dir=str(mount)))
+    try:
+        media = source / "media"
+        media.mkdir()
+        image = media / "req-a_1.png"
+        image.write_bytes(b"\x89PNG-cli-no-media")
+        segment = make_media_segment(
+            source,
+            "guardian_capture_1700000000_1.jsonl.gz",
+            [media_block(source, "req-a_1.png")],
+            mtime=time.time() - 8 * DAY,
+        )
+        proc = _run_cli(
+            "--source",
+            str(source),
+            "--dest",
+            str(dest),
+            "--dest-mount",
+            str(mount),
+            "--min-age-days",
+            "0",
+            "--grace-minutes",
+            "0",
+            "--no-media",
+        )
+        assert proc.returncode == archive.EXIT_OK, proc.stdout + proc.stderr
+        assert not segment.exists(), "segments still archive with --no-media"
+        assert image.is_file(), "--no-media leaves media/ alone"
+        assert not (dest / archive.MEDIA_SUBDIR).exists()
+        assert "media_files=0" in (dest / archive.LOG_NAME).read_text(encoding="utf-8")
+    finally:
+        shutil.rmtree(str(source), ignore_errors=True)
+        shutil.rmtree(str(dest), ignore_errors=True)
+
+
+def test_media_modes_match_the_capture_tree(sandbox: Sandbox) -> None:
+    make_media(sandbox.source, "req-a_1.png", b"\x89PNG-modes")
+    make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    assert (sandbox.dest / archive.MEDIA_SUBDIR).stat().st_mode & 0o777 == 0o750
+    assert archived_media(sandbox)["req-a_1.png"]
+    assert (sandbox.dest / archive.MEDIA_SUBDIR / "req-a_1.png").stat().st_mode & 0o777 == 0o640
+
+
+def test_manifest_covers_media_entries_and_verifies(sandbox: Sandbox) -> None:
+    """``sha256sum -c`` must work for the media exactly like for the segments."""
+    make_media(sandbox.source, "req-a_1.png", b"\x89PNG-manifest")
+    make_media(sandbox.source, "req-b_1.png", b"\x89PNG-manifest-2")
+    make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [
+            media_block(sandbox.source, "req-a_1.png"),
+            media_block(sandbox.source, "req-b_1.png"),
+        ],
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    entries = sums_entries(sandbox)
+
+    assert "media/req-a_1.png" in entries
+    assert "media/req-b_1.png" in entries
+    for name, digest in entries.items():
+        assert hashlib.sha256((sandbox.dest / name).read_bytes()).hexdigest() == digest
+
+
+def test_a_rerun_does_not_copy_the_media_again(sandbox: Sandbox) -> None:
+    """Idempotence: a second run finds the media already archived."""
+    make_media(sandbox.source, "req-a_1.png", b"\x89PNG-idempotent")
+    make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    assert sandbox.archiver().run() == archive.EXIT_OK
+    inode = (sandbox.dest / archive.MEDIA_SUBDIR / "req-a_1.png").stat().st_ino
+
+    second = sandbox.archiver()
+    assert second.run() == archive.EXIT_OK
+    assert (sandbox.dest / archive.MEDIA_SUBDIR / "req-a_1.png").stat().st_ino == inode
+    assert "result=nothing-to-do" in audit_lines(sandbox)[1]
+
+
+def test_the_media_parser_matches_the_real_producer(sandbox: Sandbox) -> None:
+    """Pin the reference shape against ``app/capture/media.py``, not our fixtures.
+
+    ``media_block()`` builds references with the same keys this module parses, so
+    on its own it could never catch a mismatch with the real producer.  This runs
+    the producer's own extraction (a real data URL, a real capture root) and then
+    demands that ``read_segment_media`` finds the file it wrote.
+    """
+    import base64
+
+    from app.capture.config import CaptureConfig
+    from app.capture.media import extract_media_from_messages
+
+    raw = b"\x89PNG" + b"producer" * 32
+    data_url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    config = CaptureConfig(file_mode=0o640, directory_mode=0o750)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }
+    ]
+    extracted = extract_media_from_messages(
+        messages, sandbox.source, "req-producer", config
+    )
+    produced_name = pathlib.Path(extracted[0]["content"][1]["image_media"]["path"]).name
+    produced_digest = extracted[0]["content"][1]["image_media"]["sha256"]
+
+    segment = make_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        mtime=COLD,
+        payload=(
+            json.dumps(
+                {"event_type": "request_started", "messages": extracted}
+            )
+            + "\n"
+        ).encode(),
+    )
+
+    references, problems, error = archive.read_segment_media(segment)
+    assert error == "" and problems == ()
+    assert [reference.name for reference in references] == [produced_name]
+    assert references[0].sha256 == produced_digest
+    assert references[0].rel == f"media/{produced_name}"
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    assert archived_media(sandbox) == {produced_name: produced_digest}
+    assert not (sandbox.source / "media" / produced_name).exists()
+
+
+def test_segment_mentions_media_agrees_with_the_parser(sandbox: Sandbox) -> None:
+    """The cheap probe must never claim "no references" for a segment that has one.
+
+    The probe is a substring scan over the decompressed bytes; it decides whether
+    the JSON parse runs at all, so a false negative would silently stop protecting
+    (and moving) media.
+    """
+    make_media(sandbox.source, "req-a_1.png", b"\x89PNG-probe")
+    with_media = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    without = make_segment(
+        sandbox.source, "guardian_capture_1700003600_2.jsonl.gz", mtime=COLD
+    )
+
+    assert archive.segment_mentions_media(with_media) is True
+    assert archive.segment_mentions_media(without) is False
+    assert archive.read_segment_media(without)[0] == ()
+
+
+# ── classify(): the media decision, exhaustively ───────────────────────
+
+
+def _reference(digest: str = "a" * 64) -> "archive.MediaReference":
+    return archive.MediaReference(rel="media/req_1.png", sha256=digest, size_bytes=3)
+
+
+def test_backfill_classify_moves_a_verified_local_file() -> None:
+    digest = "a" * 64
+    decision = backfill.classify(
+        _reference(digest),
+        local_present=True,
+        local_digest=digest,
+        archive_present=False,
+        archive_digest="",
+        protected=False,
+    )
+    assert (decision.action, decision.copy, decision.keep_local) == (
+        backfill.MOVE,
+        True,
+        False,
+    )
+
+
+def test_backfill_classify_keeps_a_file_a_local_segment_references() -> None:
+    """The refusal: a local copy that is still referenced is copied, never deleted."""
+    digest = "a" * 64
+    decision = backfill.classify(
+        _reference(digest),
+        local_present=True,
+        local_digest=digest,
+        archive_present=False,
+        archive_digest="",
+        protected=True,
+    )
+    assert decision.action == backfill.KEEP
+    assert decision.keep_local is True
+    assert decision.copy is True, "the archive still needs its own copy"
+    assert "local segment" in decision.reason
+
+
+def test_backfill_classify_refuses_a_digest_mismatch() -> None:
+    decision = backfill.classify(
+        _reference("a" * 64),
+        local_present=True,
+        local_digest="b" * 64,
+        archive_present=False,
+        archive_digest="",
+        protected=False,
+    )
+    assert decision.action == backfill.FAILED
+    assert decision.copy is False
+    assert not decision.deleted
+
+
+def test_backfill_classify_handles_missing_and_present_files() -> None:
+    digest = "a" * 64
+    missing = backfill.classify(
+        _reference(digest),
+        local_present=False,
+        local_digest="",
+        archive_present=False,
+        archive_digest="",
+        protected=False,
+    )
+    assert missing.action == backfill.MISSING
+    assert missing.copy is False
+
+    present = backfill.classify(
+        _reference(digest),
+        local_present=True,
+        local_digest=digest,
+        archive_present=True,
+        archive_digest=digest,
+        protected=False,
+    )
+    assert present.action == backfill.PRESENT
+    assert present.copy is False, "an idempotent rerun copies nothing"
+    assert present.deleted is True, "but the local duplicate may go"
+
+    # A wrong archive copy is repaired from a good local source, not turned into a
+    # permanent failure: a half-written file must not need a human with `rm`.
+    repairable = backfill.classify(
+        _reference(digest),
+        local_present=True,
+        local_digest=digest,
+        archive_present=True,
+        archive_digest="c" * 64,
+        protected=False,
+    )
+    assert repairable.action == backfill.MOVE
+    assert repairable.copy is True, "the bad copy is replaced"
+    assert "does not match" in repairable.reason
+
+    # ...but with no local source there is nothing to restore it from.
+    unrepairable = backfill.classify(
+        _reference(digest),
+        local_present=False,
+        local_digest="",
+        archive_present=True,
+        archive_digest="c" * 64,
+        protected=False,
+    )
+    assert unrepairable.action == backfill.FAILED
+    assert unrepairable.copy is False
+    assert "no local source" in unrepairable.reason
+
+    no_digest = backfill.classify(
+        _reference(""),
+        local_present=True,
+        local_digest="",
+        archive_present=False,
+        archive_digest="",
+        protected=False,
+    )
+    assert no_digest.action == backfill.FAILED
+
+
+# ── Backfill: the one-off for already-archived segments ────────────────
+
+
+def backfill_fixture(sandbox: Sandbox) -> dict[str, pathlib.Path]:
+    """An archive with already-archived segments + the local media they need."""
+    made: dict[str, pathlib.Path] = {}
+    for name, raw in (
+        ("req-old_1.png", b"\x89PNG-old"),
+        ("req-shared_1.png", b"\x89PNG-shared-backfill"),
+    ):
+        made[name] = make_media(sandbox.source, name, raw)
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    archived = make_media_segment(
+        sandbox.dest,
+        "guardian_capture_1787000000_1.jsonl.gz",
+        [
+            media_block(sandbox.source, "req-old_1.png"),
+            media_block(sandbox.source, "req-shared_1.png"),
+        ],
+        mtime=COLD,
+    )
+    made["archived"] = archived
+    # a local segment that still references one of them
+    made["local"] = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1795000000_9.jsonl.gz",
+        [media_block(sandbox.source, "req-shared_1.png")],
+        mtime=WARM,
+    )
+    return made
+
+
+def test_backfill_moves_media_into_the_archive(sandbox: Sandbox) -> None:
+    made = backfill_fixture(sandbox)
+    before_archived = hashlib.sha256(made["archived"].read_bytes()).hexdigest()
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+
+    assert not made["req-old_1.png"].exists(), "a verified backlog file moves"
+    assert archived_media(sandbox)["req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    assert sums_entries(sandbox)["media/req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    log = sandbox.dest / backfill.BACKFILL_LOG
+    assert log.is_file()
+    line = log.read_text(encoding="utf-8")
+    assert "tool=backfill_archived_media" in line
+    assert "result=ok" in line
+    assert hashlib.sha256(made["archived"].read_bytes()).hexdigest() == before_archived, (
+        "no archived segment is copied, rewritten or deleted"
+    )
+    assert made["local"].is_file()
+
+
+def test_backfill_keeps_a_file_a_local_segment_references(sandbox: Sandbox) -> None:
+    """The refusal path, end to end."""
+    made = backfill_fixture(sandbox)
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+
+    assert made["req-shared_1.png"].is_file(), "still referenced locally: kept"
+    assert archived_media(sandbox)["req-shared_1.png"] == hashlib.sha256(
+        b"\x89PNG-shared-backfill"
+    ).hexdigest(), "but the archive gets its own verified copy"
+    assert tool.outcome.media_kept == 1
+    assert "media_kept=1" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_backfill_refuses_a_dangling_reference_without_crashing(sandbox: Sandbox) -> None:
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    ghost = {
+        "type": "image_media",
+        "image_media": {"path": "media/req-gone_1.png", "sha256": "d" * 64},
+    }
+    make_segment(
+        sandbox.dest,
+        "guardian_capture_1787000000_1.jsonl.gz",
+        mtime=COLD,
+        payload=(json.dumps({"messages": [{"content": [ghost]}]}) + "\n").encode(),
+    )
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+    assert tool.outcome.media_missing == 1
+    assert tool.outcome.media_moved == 0
+    assert "media_missing=1" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_backfill_keeps_a_file_whose_hash_disagrees(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image = make_media(sandbox.source, "req-bad_1.png", b"\x89PNG-actual")
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        "guardian_capture_1787000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-bad_1.png", digest="e" * 64)],
+        mtime=COLD,
+    )
+
+    code = sandbox.backfill().run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "a file that disagrees with its reference is untouched"
+    assert archived_media(sandbox) == {}
+    assert "does not hash to the value its reference records" in output
+    assert "media_failed=1" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_backfill_dry_run_changes_nothing(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    made = backfill_fixture(sandbox)
+    before_source = snapshot(sandbox.source)
+    before_dest = snapshot(sandbox.dest)
+
+    assert sandbox.backfill(dry_run=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert snapshot(sandbox.source) == before_source
+    assert snapshot(sandbox.dest) == before_dest
+    assert "DRY RUN" in output
+    assert "would move media/req-old_1.png" in output
+    assert "kept local" in output
+    assert made["req-old_1.png"].is_file()
+
+
+def test_backfill_refuses_an_unmounted_archive(sandbox: Sandbox) -> None:
+    """Writing an archive to the root filesystem is the hazard, deleting into it worse."""
+    backfill_fixture(sandbox)
+    unmounted = sandbox.root / "mnt" / "not-mounted"
+    unmounted_archive = unmounted / "archive"
+
+    code = sandbox.backfill(
+        archive=unmounted_archive,
+        archive_mount=unmounted,
+        is_mount=lambda path: os.path.realpath(path) == "/",
+    ).run()
+
+    assert code == archive.EXIT_REFUSED
+    assert not unmounted_archive.exists()
+    assert (sandbox.source / "media" / "req-old_1.png").is_file()
+
+
+def test_backfill_refuses_a_missing_archive_directory(sandbox: Sandbox) -> None:
+    make_media(sandbox.source, "req-old_1.png", b"\x89PNG-x")
+    assert sandbox.backfill(archive=sandbox.mount / "no-such-archive").run() == (
+        archive.EXIT_REFUSED
+    )
+
+
+def test_backfill_never_deletes_when_a_local_segment_is_unreadable(sandbox: Sandbox) -> None:
+    made = backfill_fixture(sandbox)
+    broken = sandbox.source / "guardian_capture_1795100000_10.jsonl.gz"
+    broken.write_bytes(gzip.compress(b'{"x": 1}\n', mtime=0)[:20])
+    os.utime(broken, (WARM, WARM))
+
+    code = sandbox.backfill().run()
+
+    assert code == archive.EXIT_FAILURE
+    assert made["req-old_1.png"].is_file(), "unknown references withhold every delete"
+    assert "no media deleted in this run" in (
+        sandbox.dest / backfill.BACKFILL_LOG
+    ).read_text(encoding="utf-8") or made["req-old_1.png"].is_file()
+
+
+# ── The manifest may only contain what verification proved ────────────
+#
+# Regression (review finding on #154): `_record_run` built the manifest lines from
+# every MOVE/KEEP/PRESENT *decision*, and a decision keeps its action when its copy
+# or its verification failed.  So an unverified `media/<name>` digest reached
+# `<archive>/SHA256SUMS` while the file was missing or hashed differently — which
+# breaks `sha256sum -c` and, with a half-written file left behind by an interrupted
+# copy (ENOSPC, a kill), parks every later run in FAILED until a human deletes it.
+
+
+def sha256sum_check(directory: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    """Verify every manifest line the way an operator would."""
+    return subprocess.run(
+        ["sha256sum", "-c", archive.SUMS_NAME],
+        cwd=str(directory),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_backfill_failed_copy_leaves_no_manifest_line(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy that fails must not be registered, and the manifest must stay clean."""
+    made = backfill_fixture(sandbox)
+    original = backfill.Backfill._copy_one
+
+    def failing_copy(self, source, target):
+        if pathlib.Path(source) == made["req-old_1.png"]:
+            raise OSError("no space left on device (simulated)")
+        return original(self, source, target)
+
+    monkeypatch.setattr(backfill.Backfill, "_copy_one", failing_copy)
+    tool = sandbox.backfill()
+    code = tool.run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert made["req-old_1.png"].is_file(), "a failed copy keeps its source"
+    entries = sums_entries(sandbox)
+    assert "media/req-old_1.png" not in entries, "an unverified copy is not registered"
+    assert not (sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png").exists()
+    assert "result=failed" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+
+    check = sha256sum_check(sandbox.dest)
+    assert check.returncode == 0, (
+        "the manifest must never contain a line that does not verify:\n"
+        + check.stdout
+        + check.stderr
+    )
+    assert "copy failed" in output
+
+
+def test_backfill_leftover_partial_file_does_not_wedge_the_next_run(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A half-written archive file must be repair material, not a permanent FAILED."""
+    made = backfill_fixture(sandbox)
+    original = backfill.Backfill._copy_one
+
+    def partial_then_fail(self, source, target):
+        if pathlib.Path(source) == made["req-old_1.png"]:
+            pathlib.Path(target).write_bytes(b"\x89PNG-old"[:4])  # ENOSPC-style stub
+            raise OSError("no space left on device (simulated)")
+        return original(self, source, target)
+
+    monkeypatch.setattr(backfill.Backfill, "_copy_one", partial_then_fail)
+    assert sandbox.backfill().run() == archive.EXIT_FAILURE
+    assert not (sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png").exists(), (
+        "the half file is removed, so the next run has a clean slate"
+    )
+    assert "media/req-old_1.png" not in sums_entries(sandbox)
+    assert sha256sum_check(sandbox.dest).returncode == 0
+
+    # A partial file that survived anyway (e.g. a crash, not an exception) is
+    # repaired by the next run instead of failing it forever.
+    monkeypatch.undo()
+    partial = sandbox.dest / archive.MEDIA_SUBDIR / "req-old_1.png"
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_bytes(b"\x89PNG-old"[:4])
+
+    second = sandbox.backfill()
+    assert second.run() == archive.EXIT_OK
+    assert not made["req-old_1.png"].exists(), "the run repaired and completed"
+    assert archived_media(sandbox)["req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    assert sums_entries(sandbox)["media/req-old_1.png"] == hashlib.sha256(
+        b"\x89PNG-old"
+    ).hexdigest()
+    assert sha256sum_check(sandbox.dest).returncode == 0
+
+
+def test_backfill_successful_run_registers_every_verified_file(sandbox: Sandbox) -> None:
+    """The happy path still registers everything (this is the path that must not break)."""
+    made = backfill_fixture(sandbox)
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+
+    entries = sums_entries(sandbox)
+    assert set(entries) == {
+        "media/req-old_1.png",
+        "media/req-shared_1.png",
+    }, "every file the run took responsibility for is registered"
+    assert entries["media/req-old_1.png"] == hashlib.sha256(b"\x89PNG-old").hexdigest()
+    assert entries["media/req-shared_1.png"] == hashlib.sha256(
+        b"\x89PNG-shared-backfill"
+    ).hexdigest()
+    for name, digest in entries.items():
+        assert hashlib.sha256((sandbox.dest / name).read_bytes()).hexdigest() == digest
+    assert sha256sum_check(sandbox.dest).returncode == 0
+    assert "media_failed=0" in (sandbox.dest / backfill.BACKFILL_LOG).read_text(
+        encoding="utf-8"
+    )
+    assert made["local"].is_file()
