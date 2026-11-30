@@ -171,8 +171,9 @@ What a run guarantees, in order:
   dedicated mount point. With `/mnt/barracuda2` unmounted the archive path is an
   ordinary directory on `/` — the disk the archive exists to relieve — so the
   run refuses (exit `2`) and writes nothing at all.
-* **Free space** on the target (`bytes to transfer + 1 GiB`) and an existing,
-  readable source directory, or the run refuses.
+* **Free space** on the target (`bytes this run still has to write + 1 GiB`, not
+  the whole backlog: a rerun after an interrupted copy only needs room for what is
+  actually missing) and an existing, readable source directory, or the run refuses.
 * **A frozen candidate list**: regular `*.jsonl.gz` files *directly in*
   `data/capture`, past the age gate, gzip-magic-checked, never a name containing
   `current`. `media/` is never entered, and the active WAL is never touched.
@@ -182,6 +183,11 @@ What a run guarantees, in order:
   directory. A segment's `.sha256` sidecar travels with it.
 * **One audit line per run** in `<dest>/ARCHIVE.log` and a reconciled, sorted
   `<dest>/SHA256SUMS`.
+* A `.sha256` sidecar that disagrees with the segment it names (a stale writer
+  registration, e.g. `guardian_capture_1788307867_137`) is reported with a
+  `[SKIP]` line, is never copied into the archive and never deleted, and does not
+  stop the run: the segment is still deleted only after its own copy verifies on
+  both sides, and the audit line records `stale_sidecar=<n>`.
 
 Exit codes: `0` archived or nothing to do, `1` copy/verify/delete failure
 (sources kept), `2` refused for safety. One `[PASS]`/`[FAIL]`/`[SKIP]` line per

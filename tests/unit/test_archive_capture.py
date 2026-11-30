@@ -614,6 +614,80 @@ def test_already_archived_file_is_skipped_and_still_cleaned_up(sandbox: Sandbox)
     assert not made["a"].exists(), "the verified source file is finally deleted"
 
 
+def _interrupted_run_fixture(sandbox: Sandbox, count: int = 3) -> dict[str, pathlib.Path]:
+    """N cold segments in the source, N-1 of them *already copied* to the archive.
+
+    This is the state left by a run that was killed after the copy step and before
+    the delete step: ``systemctl stop``, a reboot, an OOM kill, or the unit's own
+    ``TimeoutStartSec`` during the first multi-hour backlog run.
+    """
+    made: dict[str, pathlib.Path] = {}
+    sandbox.dest.mkdir(parents=True)
+    for index in range(count):
+        name = f"guardian_capture_17000000{index}0_{index}.jsonl.gz"
+        segment = make_segment(sandbox.source, name, mtime=COLD)
+        sidecar = make_sidecar(segment)
+        made[name] = segment
+        if index < count - 1:  # ...and this one already sits in the archive
+            shutil.copy2(segment, sandbox.dest / segment.name)
+            shutil.copy2(sidecar, sandbox.dest / sidecar.name)
+    return made
+
+
+def test_rerun_after_an_interrupted_run_is_not_wedged(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The rerun must size the free-space guard from what it still has to write.
+
+    Regression: the guard used to demand the whole frozen list + 1 GiB, so the
+    archive would refuse with exit 2 every hour forever while needing to write one
+    file — the timer wedging permanently is worse than the disk filling up.
+    """
+    made = _interrupted_run_fixture(sandbox, count=3)
+    remaining = [segment for name, segment in made.items() if not (sandbox.dest / name).exists()]
+    assert len(remaining) == 1
+    pending = remaining[0].stat().st_size + remaining[0].with_suffix(".sha256").stat().st_size
+    total = sum(
+        segment.stat().st_size + segment.with_suffix(".sha256").stat().st_size
+        for segment in made.values()
+    )
+    margin = 4096
+    sandbox.free = pending + margin  # enough for what is really left, not for all three
+    assert sandbox.free < total + margin, "the old guard would have refused here"
+
+    archiver = sandbox.archiver(margin_bytes=margin)
+    assert archiver.run() == archive.EXIT_OK, "the rerun must continue, not refuse"
+    output = capsys.readouterr().out
+
+    assert archiver.outcome.files_skipped == 2
+    assert archiver.outcome.files_moved == 3, "the two already-copied segments are cleaned up too"
+    assert "2 already archived" in output
+    for name, segment in made.items():
+        assert not segment.exists(), "every segment is deleted once verified"
+        assert (sandbox.dest / name).is_file()
+    assert "result=ok" in audit_lines(sandbox)[0]
+
+
+def test_refuses_when_space_for_the_real_remaining_set_is_short(sandbox: Sandbox) -> None:
+    """The reduced requirement is still a requirement: one byte short refuses."""
+    made = _interrupted_run_fixture(sandbox, count=3)
+    remaining = [segment for name, segment in made.items() if not (sandbox.dest / name).exists()]
+    margin = 4096
+    sandbox.free = (
+        remaining[0].stat().st_size
+        + remaining[0].with_suffix(".sha256").stat().st_size
+        + margin
+        - 1
+    )
+
+    before = snapshot(sandbox.source)
+    code = sandbox.archiver(margin_bytes=margin).run()
+
+    assert code == archive.EXIT_REFUSED
+    assert snapshot(sandbox.source) == before, "a refusal touches nothing"
+    assert not (sandbox.dest / archive.LOG_NAME).exists()
+
+
 def test_a_destination_file_with_a_different_hash_is_replaced(sandbox: Sandbox) -> None:
     made = populate(sandbox)
     sandbox.dest.mkdir(parents=True)
@@ -689,15 +763,45 @@ def test_copy_failure_keeps_the_source_and_exits_1(
     assert "result=copy-failed" in audit_lines(sandbox)[0]
 
 
-def test_sidecar_that_disagrees_with_the_segment_keeps_it(sandbox: Sandbox) -> None:
+def test_stale_sidecar_is_reported_and_left_in_place(sandbox: Sandbox, capsys: pytest.CaptureFixture[str]) -> None:
+    """A real pre-existing defect: one archive pair (``..._1788307867_137``) has a
+    sidecar whose digest is 4 s older than the segment, while the segment itself is
+    perfectly good data.  That must not block an unattended run, must not travel
+    into the archive, and must never be counted as verified."""
+    segment = make_segment(
+        sandbox.source, "guardian_capture_1788307867_137.jsonl.gz", mtime=COLD
+    )
+    stale = make_sidecar(segment, correct=False)
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "[SKIP] guardian_capture_1788307867_137.jsonl.gz: the .sha256 sidecar records" in output
+    assert "sidecar neither archived nor deleted" in output
+    assert archiver.outcome.stale_sidecars == 1
+    assert not segment.exists(), "the segment is archived once it verifies on both sides"
+    assert (sandbox.dest / segment.name).is_file()
+    assert stale.is_file(), "the stale sidecar stays as evidence"
+    assert not (sandbox.dest / stale.name).exists(), "a wrong registration never travels"
+    assert set(sums_entries(sandbox)) == {segment.name}, "only verified files are registered"
+    assert "stale_sidecar=1" in audit_lines(sandbox)[0]
+    assert "result=ok" in audit_lines(sandbox)[0]
+
+
+def test_a_good_sidecar_is_still_verified_and_moved(sandbox: Sandbox) -> None:
+    """The stale-sidecar path must not weaken the normal one."""
     segment = make_segment(
         sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
     )
-    make_sidecar(segment, correct=False)
+    sidecar = make_sidecar(segment)
 
-    assert sandbox.archiver().run() == archive.EXIT_FAILURE
-    assert segment.is_file()
-    assert "result=verify-failed" in audit_lines(sandbox)[0]
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    assert archiver.outcome.stale_sidecars == 0
+    assert not segment.exists() and not sidecar.exists()
+    assert (sandbox.dest / sidecar.name).is_file()
+    assert "stale_sidecar=0" in audit_lines(sandbox)[0]
 
 
 def test_verify_does_not_delete_anything_when_one_of_two_fails(

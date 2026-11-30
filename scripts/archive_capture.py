@@ -46,8 +46,15 @@ cannot be proven:
    subset of what was verified — not a re-scan a concurrent rotation could have
    changed.  ``media/`` is never entered: media files are referenced from the WAL
    events, so moving them breaks replay of the very records being archived.
-5. **Space.**  ``bytes to transfer + 1 GiB`` must be free on the target mount;
-   without the margin the copy itself can fill the archive disk.
+5. **Plan, then space.**  The destination is compared against the source *first*
+   (hash, not name), and the free-space requirement is computed from the bytes
+   this run will really write — ``bytes still missing + 1 GiB`` must be free on
+   the target mount.  Sizing it from the whole frozen list instead is a trap: a
+   run interrupted after copying and before deleting (``systemctl stop``, a
+   reboot, an OOM kill, or the unit's own ``TimeoutStartSec`` during the first
+   backlog run) leaves every segment already archived, and a rerun demanding
+   their full size again would refuse with exit 2 every hour while needing to
+   write nothing — an unattended timer wedged forever.
 6. **Copy** with ``rsync -a --checksum --chmod=F640,D750`` (or a ``shutil``
    copy when rsync is unavailable): owners, modes and times preserved, so the
    archive is a faithful mirror of the capture tree.
@@ -66,6 +73,18 @@ startup sweep owns those), and anything outside the source directory.  A
 segment's ``.sha256`` sidecar travels with it (copied, verified, removed
 together) because nothing else would ever prune it: retention is disabled, and
 an orphaned sidecar is exactly what the manual run of 2026-11-30 left behind.
+
+**A stale sidecar does not block the run.**  The writer names it with the same
+``with_suffix(".sha256")`` call this script uses (``wal_writer._write_sidecar``),
+so ``guardian_capture_<ts>_<n>.jsonl.gz`` pairs with
+``guardian_capture_<ts>_<n>.jsonl.sha256``.  Occasionally the registration does
+not describe the bytes it names — the 2026-11-30 restore found exactly one such
+pair among 1631 (``guardian_capture_1788307867_137``: sidecar 4 s older than the
+segment, 386 readable records, ``gzip -t`` clean).  The **segment** is what
+authorises a delete, and it is verified byte-for-byte on both sides; the sidecar
+is a claim *about* the segment.  So a disagreement is reported loudly, the stale
+sidecar is neither archived nor deleted (it is the evidence of the defect), the
+segment is still archived, and neither the deletion nor the hourly timer stalls.
 
 **Idempotent.**  A file already in the destination with a matching hash is
 skipped, not copied again; re-running after a completed run is a no-op that
@@ -336,6 +355,40 @@ class CandidateScan:
         return sum(candidate.total_bytes for candidate in self.candidates)
 
 
+@dataclasses.dataclass(frozen=True)
+class Transfer:
+    """One frozen candidate and what still has to be *written* for it.
+
+    The plan exists because the free-space guard must size itself from the bytes
+    that this run will really write, not from the whole frozen list.  A run that
+    is interrupted after copying and before deleting (``systemctl stop``, reboot,
+    OOM, or the unit's own ``TimeoutStartSec`` during the first backlog run)
+    leaves every segment already in the archive; a rerun that demanded their full
+    size again would refuse with exit 2 forever while needing to write nothing —
+    the archive would silently stop working, which for an unattended timer is
+    worse than the disk filling up.
+    """
+
+    candidate: Candidate
+    source_digest: str
+    copy_segment: bool = True
+    copy_sidecar: bool = False
+    #: The source sidecar records a digest that is not this segment's: the
+    #: writer's integrity registration is stale (a real, pre-existing defect in
+    #: the capture tree, e.g. ``guardian_capture_1788307867_137``).  The bytes
+    #: are what count, so the segment is still archived — but the sidecar is
+    #: neither copied nor deleted, and the run says so out loud.
+    sidecar_stale: bool = False
+
+    @property
+    def bytes_needed(self) -> int:
+        """Bytes this run still has to write to the target for this candidate."""
+        needed = self.candidate.size if self.copy_segment else 0
+        if self.copy_sidecar:
+            needed += self.candidate.sidecar_size
+        return needed
+
+
 def is_segment_name(name: str) -> bool:
     """True when *name* is a completed, archivable segment name."""
     if name in ACTIVE_NAMES:
@@ -534,6 +587,7 @@ class RunOutcome:
     files_skipped: int = 0
     bytes_moved: int = 0
     bytes_freed: int = 0
+    stale_sidecars: int = 0
     failures: tuple[str, ...] = ()
 
     @property
@@ -591,6 +645,8 @@ class Archiver:
         self.results: list[tuple[str, str]] = []
         self._mount_root: pathlib.Path | None = None
         self._frozen: tuple[Candidate, ...] = ()
+        #: What this run must still write, computed before the space guard.
+        self._transfers: tuple[Transfer, ...] = ()
         #: name -> SHA-256 measured on the SOURCE side during the copy step.
         self._source_hashes: dict[str, str] = {}
         #: name -> SHA-256 measured on the DESTINATION side during verification.
@@ -733,23 +789,34 @@ class Archiver:
         )
         self._record("candidates", PASS)
 
-        # 5. free space on the target
-        self._step("5/9 target free space")
-        needed = scan.total_bytes + self.margin_bytes
+        # 5. plan what this run must still write, then check the free space
+        self._step("5/9 plan transfers + target free space")
+        plan_failures = self._plan_transfers()
+        if plan_failures:
+            for name in plan_failures:
+                self._line(FAIL, f"{name}: cannot be planned (unreadable) — nothing deleted")
+            self._record("plan", FAIL)
+            self.outcome.result = RESULT_COPY_FAILED
+            self.outcome.failures = tuple(plan_failures)
+            self._line(SKIP, "deletion withheld: nothing is ever deleted unverified")
+            self._record("delete", SKIP)
+            return self._finish(self._record_run())
+        pending = sum(transfer.bytes_needed for transfer in self._transfers)
+        already = sum(
+            1 for transfer in self._transfers if not transfer.copy_segment
+        )
+        needed = pending + self.margin_bytes
         free = self._free_bytes(self._mount_root if self._mount_root else self.dest)
-        if scan.candidates and free < needed:
-            self._line(
-                FAIL,
-                f"{free} byte(s) free on the target, {needed} needed "
-                f"({scan.total_bytes} to transfer + {self.margin_bytes} margin)",
-            )
+        scope = (
+            f"{pending} byte(s) to copy for "
+            f"{len(self._transfers) - already} of {len(self._transfers)} segment(s) "
+            f"({already} already archived) + {self.margin_bytes} margin"
+        )
+        if self._transfers and free < needed:
+            self._line(FAIL, f"{free} byte(s) free on the target, {needed} needed ({scope})")
             self._record("free-space", FAIL)
             return self._refuse("insufficient free space on the target")
-        self._line(
-            PASS,
-            f"{free} byte(s) free, {needed} needed "
-            f"({scan.total_bytes} to transfer + {self.margin_bytes} margin)",
-        )
+        self._line(PASS, f"{free} byte(s) free, {needed} needed ({scope})")
         self._record("free-space", PASS)
 
         if not scan.candidates:
@@ -902,11 +969,73 @@ class Archiver:
                 + (f": {detail[-1]}" if detail else "")
             )
 
+    def _plan_transfers(self) -> list[str]:
+        """Decide, per frozen candidate, what still has to be written.
+
+        The destination comparison happens *here*, before the space guard, for two
+        reasons: the guard must size itself from the bytes this run will really
+        write (see :class:`Transfer`), and the copy step should not hash the same
+        files twice.  Returns the names that could not be planned.
+        """
+        failures: list[str] = []
+        transfers: list[Transfer] = []
+        for candidate in self._frozen:
+            try:
+                digest = sha256_file(candidate.path)
+            except OSError as exc:
+                self._detail(f"{candidate.name}: cannot read source ({exc})")
+                failures.append(candidate.name)
+                continue
+            self._source_hashes[candidate.name] = digest
+
+            target = self._dest_path(candidate.name)
+            copy_segment = True
+            if is_regular_file(target):
+                try:
+                    copy_segment = sha256_file(target) != digest
+                except OSError:
+                    copy_segment = True  # an unreadable dest copy is overwritten
+
+            copy_sidecar = False
+            sidecar_stale = False
+            if candidate.sidecar is not None:
+                recorded = read_sidecar_digest(candidate.sidecar)
+                if recorded and recorded != digest:
+                    # The writer's registration does not describe these bytes.  The
+                    # segment itself is still verified on both sides before it is
+                    # deleted, but a wrong sidecar must not travel into the archive
+                    # and must not be deleted: it is the evidence of the defect.
+                    sidecar_stale = True
+                else:
+                    sidecar_target = self._dest_path(candidate.sidecar.name)
+                    copy_sidecar = True
+                    if is_regular_file(sidecar_target):
+                        try:
+                            copy_sidecar = (
+                                sha256_file(sidecar_target)
+                                != sha256_file(candidate.sidecar)
+                            )
+                        except OSError:
+                            copy_sidecar = True
+
+            transfers.append(
+                Transfer(
+                    candidate=candidate,
+                    source_digest=digest,
+                    copy_segment=copy_segment,
+                    copy_sidecar=copy_sidecar,
+                    sidecar_stale=sidecar_stale,
+                )
+            )
+        self._transfers = tuple(transfers)
+        return failures
+
     def _copy_all(self) -> list[str]:
-        """Copy every frozen candidate; return the names that failed."""
+        """Copy whatever the plan says is still missing; return failures."""
         failures: list[str] = []
         if self.dry_run:
-            for candidate in self._frozen:
+            for transfer in self._transfers:
+                candidate = transfer.candidate
                 self._detail(
                     f"would copy {candidate.name} ({candidate.total_bytes} bytes, "
                     f"{candidate.age_days:.2f} day(s) old)"
@@ -919,71 +1048,72 @@ class Archiver:
         except OSError:
             pass
 
-        for candidate in self._frozen:
-            try:
-                digest = sha256_file(candidate.path)
-            except OSError as exc:
-                self._detail(f"{candidate.name}: cannot read source ({exc})")
-                failures.append(candidate.name)
-                continue
-            self._source_hashes[candidate.name] = digest
+        for transfer in self._transfers:
+            candidate = transfer.candidate
+            if transfer.sidecar_stale:
+                self._line(
+                    SKIP,
+                    f"{candidate.name}: the .sha256 sidecar records "
+                    f"{read_sidecar_digest(candidate.sidecar or candidate.path)[:16]}… "
+                    f"but the segment hashes to {transfer.source_digest[:16]}… — sidecar "
+                    "neither archived nor deleted (the segment itself is verified "
+                    "on both sides before it is removed)",
+                )
+                self.outcome.stale_sidecars += 1
 
-            target = self._dest_path(candidate.name)
-            if is_regular_file(target):
+            if not transfer.copy_segment:
+                self._detail(
+                    f"{candidate.name}: already archived with a matching hash — "
+                    "not copied again"
+                )
+                self.outcome.files_skipped += 1
+            else:
                 try:
-                    if sha256_file(target) == digest:
-                        self._detail(
-                            f"{candidate.name}: already archived with a matching "
-                            "hash — not copied again"
-                        )
-                        self.outcome.files_skipped += 1
-                        self._copy_sidecar(candidate, failures)
-                        continue
-                except OSError:
-                    pass  # an unreadable dest copy is overwritten
+                    self._copy_one(candidate.path, self._dest_path(candidate.name))
+                except (OSError, RuntimeError) as exc:
+                    self._detail(f"{candidate.name}: {exc}")
+                    failures.append(candidate.name)
+                    continue
+                self._detail(f"copied {candidate.name} ({candidate.size} bytes)")
 
-            try:
-                self._copy_one(candidate.path, target)
-            except (OSError, RuntimeError) as exc:
-                self._detail(f"{candidate.name}: {exc}")
-                failures.append(candidate.name)
-                continue
-            self._detail(f"copied {candidate.name} ({candidate.size} bytes)")
-            self._copy_sidecar(candidate, failures)
+            if transfer.copy_sidecar and candidate.sidecar is not None:
+                try:
+                    self._copy_one(
+                        candidate.sidecar,
+                        self._dest_path(candidate.sidecar.name),
+                    )
+                except (OSError, RuntimeError) as exc:
+                    self._detail(f"{candidate.sidecar.name}: {exc}")
+                    failures.append(candidate.sidecar.name)
         return failures
-
-    def _copy_sidecar(self, candidate: Candidate, failures: list[str]) -> None:
-        """Copy the segment's ``.sha256`` sidecar, when it has one."""
-        if candidate.sidecar is None:
-            return
-        target = self._dest_path(candidate.sidecar.name)
-        if is_regular_file(target):
-            try:
-                if sha256_file(target) == sha256_file(candidate.sidecar):
-                    return
-            except OSError:
-                pass
-        try:
-            self._copy_one(candidate.sidecar, target)
-        except (OSError, RuntimeError) as exc:
-            self._detail(f"{candidate.sidecar.name}: {exc}")
-            failures.append(candidate.sidecar.name)
 
     # ── step 7: verify ─────────────────────────────────────────────────
 
     def _verify_all(self) -> tuple[list[str], list[str]]:
-        """Verify every frozen candidate; return ``(hash_mismatches, sidecar)``."""
+        """Verify every frozen candidate; return ``(hash_mismatches, sidecar)``.
+
+        The **segment** is what gets verified: its SHA-256 is recomputed on the
+        destination and must equal the source digest measured during planning.
+        That equality — not the writer's sidecar — is what authorises deleting the
+        source copy.  The sidecar is checked too when it was copied, but a sidecar
+        that disagrees with the bytes it describes is a pre-existing defect in the
+        capture tree, reported in the copy step and left in place; it must not
+        wedge an unattended run, and it is never copied into the archive.
+        """
         mismatches: list[str] = []
         sidecar_mismatches: list[str] = []
         if self.dry_run:
-            for candidate in self._frozen:
-                self._detail(f"would verify {candidate.name} on both sides")
+            for transfer in self._transfers:
+                self._detail(
+                    f"would verify {transfer.candidate.name} on both sides"
+                )
             return mismatches, sidecar_mismatches
 
-        for candidate in self._frozen:
+        for transfer in self._transfers:
+            candidate = transfer.candidate
             expected = self._source_hashes.get(candidate.name)
             if expected is None:
-                continue  # the copy step already reported this file
+                continue  # planning already reported this file
             target = self._dest_path(candidate.name)
             try:
                 actual = sha256_file(target)
@@ -996,13 +1126,7 @@ class Archiver:
                 continue
             self._dest_hashes[candidate.name] = actual
 
-            if candidate.sidecar is None:
-                continue
-            recorded = read_sidecar_digest(candidate.sidecar)
-            if recorded and recorded != expected:
-                # The segment's own integrity record disagrees with the bytes on
-                # disk: the file is not what the writer published.
-                sidecar_mismatches.append(candidate.name)
+            if not transfer.copy_sidecar or candidate.sidecar is None:
                 continue
             sidecar_target = self._dest_path(candidate.sidecar.name)
             try:
@@ -1024,14 +1148,17 @@ class Archiver:
         """Delete verified files from the frozen list.
 
         Returns ``(failures, bytes_freed, segments_deleted)``.  The segment is the
-        deletion unit: its sidecar goes only after the segment itself is gone, so
-        a failed unlink can never strip a live segment of its integrity record.
+        deletion unit: its sidecar goes only after the segment itself is gone, so a
+        failed unlink can never strip a live segment of its integrity record.  A
+        *stale* sidecar is never deleted — it is the only evidence of the defect
+        that made it stale.
         """
         failures: list[str] = []
         freed = 0
         deleted = 0
         source_real = pathlib.Path(os.path.realpath(self.source))
-        for candidate in self._frozen:
+        for transfer in self._transfers:
+            candidate = transfer.candidate
             if candidate.name not in self._dest_hashes:
                 failures.append(candidate.name)
                 continue
@@ -1050,7 +1177,7 @@ class Archiver:
             freed += candidate.size
             deleted += 1
 
-            if candidate.sidecar is None:
+            if candidate.sidecar is None or transfer.sidecar_stale:
                 continue
             if not self._deletable(candidate.sidecar, source_real):
                 self._detail(f"{candidate.sidecar.name}: no longer a regular file — kept")
@@ -1096,7 +1223,9 @@ class Archiver:
         line = (
             f"{utc_stamp()} files={self.outcome.files_moved} "
             f"bytes={self.outcome.bytes_moved} freed={self.outcome.bytes_freed} "
-            f"skipped={self.outcome.files_skipped} result={self.outcome.result}"
+            f"skipped={self.outcome.files_skipped} "
+            f"stale_sidecar={self.outcome.stale_sidecars} "
+            f"result={self.outcome.result}"
         )
         try:
             self._append_audit(line)
@@ -1182,6 +1311,12 @@ class Archiver:
                 f"✅ archive run complete ({self.outcome.result}): "
                 f"{self.outcome.files_moved} segment(s), "
                 f"{self.outcome.bytes_freed} byte(s) freed"
+                + (
+                    f" — {self.outcome.stale_sidecars} stale .sha256 sidecar(s) "
+                    "left in the source (see the [SKIP] line)"
+                    if self.outcome.stale_sidecars
+                    else ""
+                )
             )
         elif exit_code == EXIT_FAILURE:
             self._emit(
@@ -1210,6 +1345,7 @@ class Archiver:
             "files_frozen": self.outcome.files_frozen,
             "files_moved": self.outcome.files_moved,
             "files_skipped": self.outcome.files_skipped,
+            "stale_sidecars": self.outcome.stale_sidecars,
             "bytes_moved": self.outcome.bytes_moved,
             "bytes_freed": self.outcome.bytes_freed,
             "failures": list(self.outcome.failures),

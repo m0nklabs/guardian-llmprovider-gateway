@@ -173,6 +173,12 @@ Two things to remember when it misbehaves:
   failed unlink deletes nothing; `<dest>/ARCHIVE.log` carries the last run with
   `result=copy-failed|verify-failed|delete-failed` and `<dest>/SHA256SUMS` is
   the manifest to verify against.
+* **A stale `.sha256` sidecar is not an error.** If the sidecar's digest does not
+  match the segment it names, the run prints a `[SKIP]` line naming both hashes,
+  archives the segment anyway (its copy is verified on both sides), leaves the
+  stale sidecar in `data/capture` as evidence and records `stale_sidecar=<n>` in
+  `ARCHIVE.log`. It never travels into the archive, so `sha256sum -c` over the
+  archive stays meaningful.
 
 Check what a run would do before it does it — the dry-run prints every eligible
 segment with its age in days and writes nothing at all:
