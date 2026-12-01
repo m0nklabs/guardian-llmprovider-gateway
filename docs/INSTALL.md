@@ -272,29 +272,39 @@ Both files are **templates**: `@INSTALL_DIR@` and `@RUN_USER@` are placeholders,
 and an installed template cannot start. systemd would read `User=@RUN_USER@` and
 `ExecStart=@INSTALL_DIR@/venv/bin/python …`, so the unit fails and the enabled
 hourly timer fails with it — quietly, because nobody watches a timer that
-"ran". So **render first, verify the render, install the rendered file**:
+"ran". So **render first, verify the render, install the rendered file**, into a
+private staging directory (`mktemp -d`: predictable `/tmp` names on a shared host
+can be pre-created or swapped before `sudo install` reads them):
 
 ```bash
 cd /path/to/guardian              # the checkout that holds this unit's venv/
 INSTALL_DIR="$PWD"                # absolute path — systemd resolves no "."
 RUN_USER="$(id -un)"              # the user the hourly run must run as
+WORK="$(mktemp -d)" || exit 1     # private staging dir, unpredictable name
+SVC="$WORK/guardian-capture-archive.service"
+TMR="$WORK/guardian-capture-archive.timer"
 
 render() {  # render SRC DST
     sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" \
         -e "s|@RUN_USER@|$RUN_USER|g" "$1" > "$2"
 }
-render deploy/systemd/guardian-capture-archive.service /tmp/guardian-capture-archive.service
-render deploy/systemd/guardian-capture-archive.timer   /tmp/guardian-capture-archive.timer
 
-# Never install a template: a surviving @PLACEHOLDER@ means the unit cannot start.
-if grep -n '@[A-Z_]*@' /tmp/guardian-capture-archive.service /tmp/guardian-capture-archive.timer; then
-    echo "unrendered placeholder above — NOT installing; fix the render first" >&2
+if render deploy/systemd/guardian-capture-archive.service "$SVC" &&
+   render deploy/systemd/guardian-capture-archive.timer   "$TMR"; then
+    rc=0
+    grep -n '@[A-Z_]*@' "$SVC" "$TMR" || rc=$?    # grep 1 = nothing survived
+    case $rc in
+        1)  # the render is real: install the rendered files, not the templates
+            sudo install -m 644 "$SVC" "$TMR" /etc/systemd/system/
+            sudo systemctl daemon-reload
+            sudo systemctl enable --now guardian-capture-archive.timer
+            systemctl list-timers guardian-capture-archive.timer   # next elapse
+            rm -rf -- "${WORK:?}" ;;
+        0)  echo "placeholder above survived the render — NOT installing" >&2 ;;
+        *)  echo "could not verify the render (grep rc=$rc) — NOT installing" >&2 ;;
+    esac
 else
-    sudo install -m 644 /tmp/guardian-capture-archive.service \
-                        /tmp/guardian-capture-archive.timer /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now guardian-capture-archive.timer
-    systemctl list-timers guardian-capture-archive.timer      # next elapse
+    echo "rendering failed — NOT installing" >&2
 fi
 ```
 
