@@ -9,6 +9,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware import Middleware
 
 # ── Cloud inference helpers (Phase 5 extraction) ────────────────────
 import app.cloud_inference as _cloud_inf
@@ -90,6 +91,7 @@ from app.paths import LLAMA_SLOTS_DIR
 
 # ── Proxy lifespan (Phase 5 extraction) ──────────────────────────────
 from app.proxy import admission as _admission
+from app.proxy import drain as _drain
 from app.proxy import lifespan as _lifespan
 
 # ── Proxy process management (Phase 5 extraction) ───────────────────
@@ -799,6 +801,15 @@ app.add_middleware(
 # bound). The dashboard surface gets the same middleware in app/main.py.
 _admission.install_body_limit(app)
 
+# Graceful shutdown (app/proxy/drain.py): once a drain begins, this gate answers
+# every new request with the typed `503 shutting_down` + `Retry-After` before the
+# router sees it, and it is where an admitted request registers itself so one
+# that outlives the drain window can be terminated. Inserted between CORS and
+# the body bound: a refused request must not be read off the socket first (the
+# bound below would answer 413 for a body the drain never looked at), and a
+# browser still gets readable headers on the 503.
+app.user_middleware.insert(1, Middleware(_drain.DrainGateMiddleware))
+
 model_manager = ModelManager()
 
 # Initialize gateway context_metadata with singleton dependencies
@@ -1083,6 +1094,13 @@ inference_queue = InferenceQueue(
     max_queue_depth=_admission_limits.queue_max_depth,
 )
 
+# Graceful shutdown: the coordinator owns the drain policy (app/proxy/drain.py)
+# and needs the queue so a request that is still waiting when the drain begins
+# can be shed with 503 + Retry-After instead of being woken up for a slot on a
+# process that is going away.
+shutdown_coordinator = _drain.get_coordinator()
+shutdown_coordinator.attach_queue(inference_queue)
+
 # Build the remote caretaker control-API client (F5 GATEWAY_MANAGER_SPLIT).
 # management_url comes from the local provider config; CARETAKER_KEY comes from
 # the gateway env (loaded early by app/main.py's load_dotenv).  Built eagerly so
@@ -1130,6 +1148,7 @@ _lifespan.init(
     model_manager=model_manager,
     capture_controller=capture_controller,
     inference_queue=inference_queue,
+    shutdown_coordinator=shutdown_coordinator,
     caretaker_client=caretaker_client,
     cloud_catalog=cloud_catalog,
     reference_catalog=reference_catalog,

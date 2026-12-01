@@ -21,6 +21,7 @@ load_dotenv(_ENV_FILE)
 
 from app.gateway import admin_api as _admin_api
 from app.proxy import admission as _admission
+from app.proxy import drain as _drain
 from app.proxy.auth import (
     _token_fingerprint,
     generate_api_key,
@@ -57,6 +58,11 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger("Guardian")
+
+#: How often the shutdown watcher asks uvicorn whether a stop was requested.
+#: See ``GuardianService._watch_for_shutdown`` for why this is a poll and not a
+#: signal handler; 50 ms keeps the shed of queued work effectively immediate.
+SHUTDOWN_POLL_INTERVAL_S = 0.05
 
 # G1-02: no provider credential may reach the log at any level. The filter
 # scrubs registered secrets (config/env-derived) and Bearer/api-key shapes from
@@ -416,7 +422,22 @@ class GuardianService:
             )
             logger.info("Guardian API TLS enabled on %s:%s", proxy_host, proxy_port)
 
-        self.proxy_config = uvicorn.Config(proxy_app, **proxy_config_options)
+        # Graceful shutdown (layer 1): the coordinator bounds how long an
+        # already-admitted request may finish.  uvicorn's own
+        # `timeout_graceful_shutdown` is only the backstop — the coordinator
+        # terminates and logs each request it knows about first, so this timeout
+        # exists for a connection nothing tracks.
+        self.shutdown_coordinator = _drain.get_coordinator()
+        self.graceful_shutdown_timeout = (
+            self.shutdown_coordinator.drain_timeout_s
+            + _drain.TERMINATION_GRACE_S
+            + 5.0
+        )
+        self.proxy_config = uvicorn.Config(
+            proxy_app,
+            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
+            **proxy_config_options,
+        )
         self.proxy_server = uvicorn.Server(self.proxy_config)
 
         # Dashboard/UI listener: 11437 by default, env-overridable so a test or
@@ -427,6 +448,9 @@ class GuardianService:
 
         self.scheduler_task = None
         self.proxy_task = None
+        self.ui_task = None
+        self.ui_server = None
+        self.shutdown_watch_task = None
 
     async def start(self):
         logger.info("Starting Llama Server Guardian...")
@@ -441,14 +465,53 @@ class GuardianService:
         self.scheduler_task = asyncio.create_task(self.scheduler.run_loop())
         
         # Start UI Server (port from GUARDIAN_UI_PORT, default 11437)
-        ui_config = uvicorn.Config(app, host="127.0.0.1", port=self.ui_port, log_level="info")
-        ui_server = uvicorn.Server(ui_config)
-        
+        ui_config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=self.ui_port,
+            log_level="info",
+            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
+        )
+        self.ui_server = uvicorn.Server(ui_config)
+        self.ui_task = asyncio.create_task(self.ui_server.serve())
+
+        # Turn "a stop was requested" into a bounded drain (see the watcher).
+        self.shutdown_watch_task = asyncio.create_task(self._watch_for_shutdown())
+
         await asyncio.gather(
             self.proxy_task,
             self.scheduler_task,
-            ui_server.serve()
+            self.ui_task,
         )
+
+    async def _watch_for_shutdown(self) -> None:
+        """Start the drain as soon as uvicorn is asked to stop.
+
+        Guardian deliberately does **not** install its own SIGTERM handler.
+        ``uvicorn.Server`` owns the signal: its handler only flips
+        ``Server.should_exit``, and the two servers this process runs hand the
+        signal to each other through ``capture_signals``' restore-and-re-raise.
+        Re-registering SIGTERM here would mean fighting that chain for a gain of
+        milliseconds, and it would change how the process exits — which
+        ``scripts/smoke_boot.py`` and the operator's muscle memory both depend on.
+        Watching the flag instead leaves the signal path untouched and makes the
+        trigger observable (and testable) without signalling the test process.
+        """
+        servers = [server for server in (self.proxy_server, self.ui_server) if server is not None]
+        while not self.shutdown_coordinator.draining:
+            if any(server.should_exit for server in servers):
+                # Both listeners stop together.  uvicorn's re-raise normally
+                # makes sure of that a moment later; saying it here is
+                # deterministic and costs nothing.
+                for server in servers:
+                    server.should_exit = True
+                self.shutdown_coordinator.begin(reason="server should_exit")
+                break
+            await asyncio.sleep(SHUTDOWN_POLL_INTERVAL_S)
+        # The drain window is the bound; nothing here waits past it.  The
+        # process still exits the way it always did (uvicorn finishes, then the
+        # captured signal is re-raised), so this watcher never owns the exit.
+        await self.shutdown_coordinator.wait_closed()
 
     def stop(self):
         logger.info("Stopping Guardian...")

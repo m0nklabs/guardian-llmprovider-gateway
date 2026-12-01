@@ -17,7 +17,8 @@ from starlette.status import HTTP_401_UNAUTHORIZED
 
 from app.log_safety import clean_log_value
 from app.proxy import admission as _admission
-from app.proxy.queue import QueueDepthExceeded, QueueRequestCancelled
+from app.proxy import drain as _drain
+from app.proxy.queue import QueueDepthExceeded, QueueDraining, QueueRequestCancelled
 
 logger = logging.getLogger("Guardian")
 
@@ -60,7 +61,15 @@ def queue_headers(request_id: str, queue_wait_ms: float) -> dict[str, str]:
 
 
 def request_cancel_http_exception(request_id: str, reason: str) -> HTTPException:
-    """Translate internal request cancellation into a client-facing HTTP error."""
+    """Translate internal request cancellation into a client-facing HTTP error.
+
+    A cancellation caused by a graceful shutdown is **not** the client's fault
+    and produced nothing: it answers ``503 shutting_down`` with ``Retry-After``
+    (the retry hint the drain window advertises), not the ``499
+    request_cancelled`` used for a disconnect or a queue-timeout cancellation.
+    """
+    if reason in _drain.DRAIN_REASONS:
+        return _admission.draining_error(reason=reason, request_id=request_id)
     return HTTPException(
         status_code=499,
         detail={
@@ -180,11 +189,20 @@ async def begin_queued_request(request: Request, client_id: str, model: str) -> 
             model,
             owner_id=queue_owner_id,
         )
+    except QueueDraining as exc:
+        # Graceful shutdown: the queue is being emptied. Nothing was registered
+        # and nothing reached a backend, so the client is told to retry.
+        _update_live_request_usage(request, phase="refused")
+        raise _admission.draining_error(reason=exc.reason) from exc
     except QueueDepthExceeded as exc:
         # G1-03: the waiting queue is at its bound. Stable 503 `queue_full` with
         # the configured Retry-After; the request is refused before it is
         # registered, so the queue wait budget never applies to it.
         raise _admission.queue_depth_error(exc) from exc
+    # Bind the queue id to the request the drain gate registered, so a request
+    # terminated at the drain window's edge is named once (with its streaming
+    # flag) instead of twice.
+    _drain.get_coordinator().bind_queue_request_id(request_id)
     _update_live_request_usage(request, queue_request_id=request_id, phase="queued")
     disconnect_task = asyncio.create_task(watch_request_disconnect(request, request_id, normalized_client_id))
     try:

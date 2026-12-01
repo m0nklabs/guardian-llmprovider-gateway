@@ -55,6 +55,7 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 
 from app.proxy import audit as _audit
+from app.proxy import drain as _drain
 from app.proxy.queue import DEFAULT_QUEUE_MAX_DEPTH, QueueDepthExceeded
 
 logger = logging.getLogger("Guardian.Admission")
@@ -522,6 +523,62 @@ def queue_depth_error(exc: QueueDepthExceeded) -> "Exception":
             retry_after_s=retry_after,
         ),
         headers=headers,
+    )
+
+
+# ── Graceful shutdown (app/proxy/drain.py) ─────────────────────────────
+#
+# A request that arrives after a drain began is not an admission refusal: the
+# process is going away and the client should retry.  Same shape as the other
+# typed refusals (stable error name, the limit that caused it, a retry hint), so
+# a client that already understands `503 queue_full` needs no new branch — it
+# reads `Retry-After` either way.
+
+#: The knob the drain window and the retry hint come from.
+LIMIT_DRAIN = "shutdown.drain_timeout_seconds"
+
+
+def draining_detail(
+    *,
+    retry_after_s: int | float,
+    reason: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Body of the stable ``503 shutting_down`` (see ``app.proxy.drain``)."""
+    return _drain.draining_detail(
+        retry_after_s=retry_after_s, reason=reason, request_id=request_id
+    )
+
+
+def draining_error(
+    *,
+    reason: str | None = None,
+    request_id: str | None = None,
+) -> "Exception":
+    """Build the typed ``503 shutting_down`` refusal for the live drain window.
+
+    Used by both refusal paths — the queue (a request shed from the waiting
+    list, or one terminated at the window's edge) and the ASGI gate (a request
+    that arrived once the drain was already running).  The retry hint comes from
+    the process-wide coordinator so every path advertises the same number.
+    """
+    from fastapi import HTTPException
+
+    coordinator = _drain.get_coordinator()
+    retry_after = coordinator.retry_after_s
+    _bump_rejection(LIMIT_DRAIN)
+    logger.warning(
+        "🚧 request refused during shutdown drain (reason=%s); the process is "
+        "restarting — retry after %ss",
+        reason or "drain in progress",
+        int(retry_after),
+    )
+    return HTTPException(
+        status_code=503,
+        detail=draining_detail(
+            retry_after_s=retry_after, reason=reason, request_id=request_id
+        ),
+        headers={"Retry-After": str(int(retry_after))},
     )
 
 
