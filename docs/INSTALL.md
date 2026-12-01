@@ -223,8 +223,9 @@ What a run guarantees, in order:
   run refuses (exit `2`) and writes nothing at all.
 * **Free space** on the target (`bytes this run still has to write — segments,
   sidecars and media — + 1 GiB`, not the whole backlog: a rerun after an
-  interrupted copy only needs room for what is actually missing) and an existing,
-  readable source directory, or the run refuses.
+  interrupted copy only needs room for what is actually missing, and a run with
+  **nothing** to write needs no margin at all, so an empty plan is never refused
+  for space) and an existing, readable source directory, or the run refuses.
 * **A frozen candidate list**: regular `*.jsonl.gz` files *directly in*
   `data/capture`, past the age gate, gzip-magic-checked, never a name containing
   `current`. `media/` is entered only for a file a frozen segment references, and
@@ -267,23 +268,90 @@ Installing the timer is an **operator step**. Nothing does it for you:
 `scripts/install.sh` renders the gateway unit and the nginx configs by name and
 never touches these files.
 
+Both files are **templates**: `@INSTALL_DIR@` and `@RUN_USER@` are placeholders,
+and an installed template cannot start. systemd would read `User=@RUN_USER@` and
+`ExecStart=@INSTALL_DIR@/venv/bin/python …`, so the unit fails and the enabled
+hourly timer fails with it — quietly, because nobody watches a timer that
+"ran". So **render first, verify the render, install the rendered file**, into a
+private staging directory (`mktemp -d`: predictable `/tmp` names on a shared host
+can be pre-created or swapped before `sudo install` reads them):
+
 ```bash
-sudo install -m 644 deploy/systemd/guardian-capture-archive.service \
-                    deploy/systemd/guardian-capture-archive.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now guardian-capture-archive.timer
-systemctl list-timers guardian-capture-archive.timer      # next elapse
+cd /path/to/guardian              # the checkout that holds this unit's venv/
+INSTALL_DIR="$PWD"                # absolute path to that checkout
+RUN_USER="$(id -un)"              # the user the hourly run must run as
+
+# The units in deploy/systemd/ are UNQUOTED templates, so an exotic value is not
+# escaped here — it is unsupported. Validating beats a patch per character (& | %
+# \ space " $ …): refuse, with the reason, before anything is created.
+refuse_unsafe() {  # refuse_unsafe NAME VALUE
+    case $2 in
+        *[!A-Za-z0-9/._+-]*)
+            printf '%s has an unsupported character: %s\n' "$1" "$2" >&2
+            printf '%s\n' '  allowed: letters, digits and / . _ + - only.' >&2
+            printf '%s\n' '  deploy/systemd/* are unquoted, so a quote, space, %, \,' >&2
+            printf '%s\n' '  &, | or $ cannot be carried into ExecStart/User.' >&2
+            return 1 ;;
+    esac
+}
+refuse_unsafe INSTALL_DIR "$INSTALL_DIR" && refuse_unsafe RUN_USER "$RUN_USER" || exit 1
+
+PY="$INSTALL_DIR/venv/bin/python"; [ -x "$PY" ] || PY=python3
+WORK="$(mktemp -d)" || exit 1     # private staging dir, unpredictable name
+SVC="$WORK/guardian-capture-archive.service"
+TMR="$WORK/guardian-capture-archive.timer"
+
+render() {  # render SRC DST — literal substitution; the guard above vetted both values
+    SRC="$1" DST="$2" INSTALL_DIR="$INSTALL_DIR" RUN_USER="$RUN_USER" "$PY" - <<'PY'
+import os, pathlib, sys
+src, dst = os.environ["SRC"], os.environ["DST"]
+try:
+    text = pathlib.Path(src).read_text()
+except OSError as exc:                      # a missing template must not traceback
+    sys.exit(f"cannot read {src}: {exc}")
+text = text.replace("@INSTALL_DIR@", os.environ["INSTALL_DIR"])
+text = text.replace("@RUN_USER@", os.environ["RUN_USER"])
+pathlib.Path(dst).write_text(text)
+PY
+}
+
+if render deploy/systemd/guardian-capture-archive.service "$SVC" &&
+   render deploy/systemd/guardian-capture-archive.timer   "$TMR"; then
+    rc=0
+    grep -n '@[A-Z_]*@' "$SVC" "$TMR" || rc=$?    # grep 1 = nothing survived
+    case $rc in
+        1)  # the render is real: install the rendered files, not the templates
+            sudo install -m 644 "$SVC" "$TMR" /etc/systemd/system/
+            sudo systemctl daemon-reload
+            sudo systemctl enable --now guardian-capture-archive.timer
+            systemctl list-timers guardian-capture-archive.timer   # next elapse
+            rm -rf -- "${WORK:?}" ;;
+        0)  echo "placeholder above survived the render — NOT installing" >&2 ;;
+        *)  echo "could not verify the render (grep rc=$rc) — NOT installing" >&2 ;;
+    esac
+else
+    echo "rendering failed — NOT installing" >&2
+fi
 ```
 
-The templates carry the same `@INSTALL_DIR@`/`@RUN_USER@` placeholders as the
-other deploy files, so either substitute them by hand or render them with the
-`sed` from `scripts/install.sh` before installing. `ConditionPathIsMountPoint=`
-makes systemd skip the unit while `/mnt/barracuda2` is not mounted; the script
-refuses on its own even if it is started by hand.
+`ConditionPathIsMountPoint=` makes systemd skip the unit while `/mnt/barracuda2`
+is not mounted; the script refuses on its own even if it is started by hand.
+
+**Known limitation.** The guard above is a refusal, not a fix: an install path
+that needs a quote, a space, `%`, `\`, `&`, `|` or `$` is rejected rather than
+supported. The real fix is quoting in the unit templates themselves —
+`ExecStart="…/venv/bin/python" "…/scripts/archive_capture.py"`, with systemd's
+own `\"` and `\\` escaping inside the quoted words — which is a change to
+`deploy/systemd/*` (and to anything that renders them), not something this block
+should paper over character by character. Until then, install Guardian under a
+plain path.
 
 The **first run happens after you enable it**, not before: nothing is scheduled
 until then, and because `Persistent=true` and the timer has no previous trigger,
 enabling fires one run almost immediately. That run moves everything past the
 7-day gate, so dry-run it first if the backlog is large. Watch it with
 `journalctl -u guardian-capture-archive.service -n 40` and the audit line in
-`/mnt/barracuda2/guardian-capture-archive/ARCHIVE.log`.
+`/mnt/barracuda2/guardian-capture-archive/ARCHIVE.log`: a healthy run carries a
+`[PASS]` line for every step and ends with exactly one `result=ok` line
+(`result=nothing-to-do` when nothing was past the gate) — a `[FAIL]` line or
+`result=copy-failed|verify-failed|delete-failed|media-failed` needs attention.
