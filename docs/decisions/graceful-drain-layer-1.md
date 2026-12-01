@@ -196,6 +196,7 @@ only, no socket opened):
 | the request path cannot forge a log line | `test_drain_refusal_log_escapes_line_breaks_in_the_path`, `test_termination_log_escapes_line_breaks_in_the_path` |
 | an overflowing config value falls back instead of blocking startup | `test_huge_integer_shutdown_values_fall_back_instead_of_blocking_startup` |
 | a cancelled request's own cleanup finishes before the drain may close | `test_outer_cancellation_waits_for_the_request_cleanup_before_untracking`, `test_force_cancel_still_waits_for_the_cleanup_to_finish` |
+| the last phase costs one deadline, not one per straggler | `test_force_cancel_uses_one_grace_for_all_stragglers` |
 
 `scripts/smoke_boot.py` still passes (its `BACKEND_CONTACT_MARKERS` do not match
 any new log line; the graceful-shutdown marker is still written), and its
@@ -221,7 +222,7 @@ pull request for the recorded output.
   (`Cancel N running task(s), timeout graceful shutdown exceeded`) names a count
   rather than a request.
 
-## 7. Review remediation (rounds 2 and 3)
+## 7. Review remediation (rounds 2, 3 and 4)
 
 All four were reproduced before fixing, and each fix has a regression test plus a
 mutation check (fix removed → red → restored byte-identical → green).
@@ -267,4 +268,20 @@ mutation check (fix removed → red → restored byte-identical → green).
    (36 s with the shipped values, still far below the 90 s `TimeoutStopSec`).
    Mutation (await removed): the outer-cancellation test red; mutation (bounded
    wait removed from the force-cancel): the force-cancel cleanup test red.
+
+6. **Serial grace (`app/proxy/drain.py`, round 4).** The last-resort phase
+   cancelled and awaited stragglers **one at a time, each with a fresh grace
+   period**, so the phase took `N × 2 s` instead of one grace — a bounded stop
+   that grows with the number of stragglers is not bounded, and the lifespan
+   waiting on the coordinator could push the capture shutdown past the stop
+   budget (slow stop → SIGKILL → no log line: the failure this drain removes).
+   The batch is now cancelled first and awaited **once with a single deadline**.
+   Measured with four stragglers (0.5 s cleanup each): **1.02 s** with the fix
+   versus **2.53 s** serial. The uvicorn backstop was re-derived rather than
+   copied: the coordinator's worst case is the window plus exactly three
+   N-independent wait phases, so `drain_timeout_seconds + 3 × grace + 5 s`
+   (36 s shipped) is correct — it was the *per-task* wait that could exceed it,
+   and that is what this fix removes. The capture writer's own stop (≤10 s) runs
+   after that wait inside the lifespan shutdown, keeping the whole stop around
+   46 s worst case, well under the 90 s `TimeoutStopSec`.
 

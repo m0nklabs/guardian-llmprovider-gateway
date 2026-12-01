@@ -901,6 +901,54 @@ async def test_force_cancel_still_waits_for_the_cleanup_to_finish(coordinator):
     assert coordinator.snapshot()["force_cancelled"] == 1
 
 
+async def test_force_cancel_uses_one_grace_for_all_stragglers(coordinator):
+    """N stragglers cost one grace, not N x grace.
+
+    Each task ignores the terminate signal and then spends its own async cleanup
+    after the cancellation. Waiting per task would make the last phase take
+    ``N x grace``; one cancel round plus one deadline keeps the stop bounded, and
+    a bounded stop is the whole point of this feature.
+    """
+    cleanup_finished: list[int] = []
+    stragglers = 4
+    cleanup_s = 0.5
+    grace_s = 0.5
+
+    def make_stuck(index: int):
+        async def stuck():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(cleanup_s)  # async cleanup after the cancel
+                cleanup_finished.append(index)
+
+        return stuck
+
+    for index in range(stragglers):
+        coordinator.track(
+            path=f"/v1/chat/completions#{index}",
+            task=asyncio.create_task(make_stuck(index)()),
+        )
+
+    coordinator.drain_timeout_s = 0.02
+    coordinator.terminate_grace_s = grace_s
+
+    started = time.monotonic()
+    coordinator.begin("test")
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=20.0)
+    elapsed = time.monotonic() - started
+
+    # Every cleanup still got to finish (the batch wait is real) …
+    assert sorted(cleanup_finished) == list(range(stragglers))
+    assert coordinator.snapshot()["force_cancelled"] == stragglers
+    # … within roughly one grace, not stragglers x grace.
+    serial_floor = stragglers * cleanup_s
+    assert elapsed < serial_floor, (
+        f"the last phase took {elapsed:.2f}s for {stragglers} stragglers: serial "
+        f"grace periods ({serial_floor:.2f}s) instead of one deadline"
+    )
+
+
 # ── A malformed (overflowing) config value cannot block startup ────────
 
 

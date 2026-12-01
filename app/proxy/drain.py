@@ -515,27 +515,38 @@ class ShutdownCoordinator:
             await self._wait_for_requests(self.terminate_grace_s)
 
         # 4. Last resort: something ignored the terminate signal entirely.
+        #    Cancel the whole batch FIRST, then wait once with a single deadline.
+        #    Waiting per task would give every straggler its own grace period, so
+        #    a bounded stop would become N x grace — which is exactly the slow-stop
+        #    -then-SIGKILL failure this drain exists to remove.  The wait still
+        #    runs, because a cancelled task that unwinds properly finishes its
+        #    ``finally`` blocks and the drain must not report "nothing left"
+        #    before that; only a task that survives even this is abandoned.
+        stragglers = [
+            tracked
+            for tracked in self._requests.values()
+            if tracked.task is not None and not tracked.task.done()
+        ]
+        for tracked in stragglers:
+            self._force_cancelled_count += 1
+            logger.warning(
+                "⏹️ force-cancelling request %s (path=%s) — it did not unwind "
+                "within %.1fs of the drain window",
+                (tracked.queue_request_id or "?")[:8],
+                tracked.path,
+                self.terminate_grace_s,
+            )
+            tracked.task.cancel()
+        if stragglers:
+            await asyncio.wait(
+                {tracked.task for tracked in stragglers},
+                timeout=self.terminate_grace_s,
+            )
+        # The task's own ``finally`` calls untrack(); drop the rest here too so a
+        # task that was already gone cannot keep the drain open.
         for tracked in list(self._requests.values()):
-            task = tracked.task
-            if task is not None and not task.done():
-                self._force_cancelled_count += 1
-                logger.warning(
-                    "⏹️ force-cancelling request %s (path=%s) — it did not unwind "
-                    "within %.1fs of the drain window",
-                    (tracked.queue_request_id or "?")[:8],
-                    tracked.path,
-                    self.terminate_grace_s,
-                )
-                task.cancel()
-                # Even here the request's own cleanup gets its grace period: a
-                # cancelled task that unwinds properly finishes its ``finally``
-                # blocks, and the drain must not report "nothing left" before
-                # that.  Only a task that survives even this is abandoned.
-                await asyncio.wait({task}, timeout=self.terminate_grace_s)
-            # The task's own ``finally`` calls untrack(); drop it here too so a
-            # task that was already gone cannot keep the drain open.
             self._requests.pop(tracked.token, None)
-        if self._force_cancelled_count:
+        if stragglers:
             await asyncio.sleep(0)
 
     def _cancel_active_queue_requests(self) -> list[dict[str, Any]]:

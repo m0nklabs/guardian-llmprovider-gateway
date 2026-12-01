@@ -428,9 +428,15 @@ class GuardianService:
         # terminates and logs each request it knows about first, so this timeout
         # exists for a connection nothing tracks.
         self.shutdown_coordinator = _drain.get_coordinator()
-        # The coordinator's worst case: the window, then up to three bounded
-        # wait phases (queue cancel unwinding, the gate's termination, and the
-        # last-resort force-cancel) — each `TERMINATION_GRACE_S` long.
+        # Backstop only (the coordinator terminates and logs each request first).
+        # Budget: the drain window plus exactly three `TERMINATION_GRACE_S` wait
+        # phases — queue-cancel unwinding, the gate's termination, and the
+        # last-resort force-cancel — each ONE deadline for the whole batch, so the
+        # total does not grow with the number of stragglers.  +5 s covers the poll
+        # granularity (uvicorn's loop 0.1 s, ours 0.05 s) and scheduling slack.
+        # 25 + 3x2 + 5 = 36 s; the capture writer's own stop (<=10 s) happens in
+        # the lifespan shutdown after this wait, so the whole stop stays inside
+        # systemd's 90 s TimeoutStopSec.
         self.graceful_shutdown_timeout = (
             self.shutdown_coordinator.drain_timeout_s
             + 3 * _drain.TERMINATION_GRACE_S
