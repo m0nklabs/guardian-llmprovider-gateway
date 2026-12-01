@@ -138,7 +138,10 @@ The child is also kept off the shared backend: it gets
 `GUARDIAN_STARTUP_ADOPT_ONLY=1` so startup may adopt a live backend but never
 force-switch it, and the throwaway copy's `services_to_stop` list is blanked
 (the names are printed) because the booted scheduler would otherwise
-`systemctl stop` production services inside its idle window. Note that this
+`systemctl stop` production services inside its idle window. Since issue #147
+the scheduler additionally refuses to touch any unit unless
+`services_control.enabled` is `true` (default `false`), so the blanking is now
+the second layer rather than the only one. Note that this
 repo's unit template sets that flag while an installed unit may not — some
 installations removed it to re-enable startup-heal — so the flag protects the
 *smoke child only*, never production. Because flags are policy rather than

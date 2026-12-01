@@ -582,7 +582,18 @@ the current inference hot path. Benchmark start and stop on the UI port return
 `SchedulerManager` is separate from inference queueing.
 
 - It reads `benchmark.schedule` and `services_to_stop` from
-  [../config/settings.yaml](../config/settings.yaml).
+  [../config/global.settings.yaml](../config/global.settings.yaml).
+- Its authority over host units is opt-in (`services_control.enabled`, default
+  `false`, issue #147): with the switch off it runs no systemd command at all —
+  not for stop, not for start — and logs one refusal line per window transition.
+  The repository's stop list is empty on purpose: host service names are
+  host-local configuration, and this file is what smoke tests and throwaway
+  roots copy.
+- With the switch on, a configured name is resolved against systemd's unit load
+  path before anything runs, template instances (`worker@blue` via
+  `worker@.service`) included. A `not-found` unit, a `masked` unit or an
+  unresolvable symlink is skipped with a warning that names it; only a loadable
+  unit is acted on.
 - During the configured window, it stops the listed services.
 - Outside that window, it starts them again.
 
