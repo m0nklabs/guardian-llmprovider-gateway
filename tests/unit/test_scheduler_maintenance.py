@@ -400,6 +400,124 @@ async def test_alias_symlink_counts_as_found(monkeypatch, tmp_path):
     assert recorder.calls == [("stop", "alias.service")]
 
 
+async def test_template_instance_resolves_through_its_template(monkeypatch, tmp_path):
+    """PR #161 review finding 1: `worker@blue` + `worker@.service` is a real unit."""
+    directory = unit_tree(tmp_path)
+    (directory / "worker@.service").write_text("[Unit]\nDescription=templated\n")
+    config = write_config(
+        tmp_path,
+        base_document(
+            services_to_stop=["worker@blue"], services_control={"enabled": True}
+        ),
+    )
+    recorder = Recorder()
+    manager = build_manager(
+        monkeypatch, config, runner=recorder, search_paths=[directory]
+    )
+
+    await manager.enter_maintenance_mode()
+
+    # The installed template is the evidence; the instance is what systemd acts on.
+    assert recorder.calls == [("stop", "worker@blue.service")]
+
+
+def test_template_lookup_is_reported_as_found(tmp_path):
+    directory = unit_tree(tmp_path)
+    (directory / "worker@.service").write_text("[Unit]\nDescription=templated\n")
+
+    unit = scheduler_manager.lookup_host_unit("worker@blue", [directory])
+
+    assert unit.state == "found"
+    assert unit.name == "worker@blue.service"
+    assert unit.path == directory / "worker@.service"
+
+
+def test_template_name_of_a_plain_or_template_unit_is_none():
+    assert scheduler_manager.template_unit_name("worker@blue.service") == "worker@.service"
+    assert scheduler_manager.template_unit_name("worker@.service") is None
+    assert scheduler_manager.template_unit_name("worker.service") is None
+
+
+async def test_instance_without_its_template_is_skipped(monkeypatch, tmp_path, caplog):
+    config = write_config(
+        tmp_path,
+        base_document(
+            services_to_stop=["worker@blue"], services_control={"enabled": True}
+        ),
+    )
+    recorder = Recorder()
+    manager = build_manager(
+        monkeypatch, config, runner=recorder, search_paths=unit_tree(tmp_path)
+    )
+    caplog.set_level(logging.WARNING, logger="Scheduler")
+
+    await manager.enter_maintenance_mode()
+
+    assert recorder.calls == []
+    assert any(
+        "Skipping worker@blue.service" in record.getMessage()
+        and "not-found" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_a_symlink_loop_is_skipped_not_a_loop_killer(monkeypatch, tmp_path, caplog):
+    """PR #161 review finding 2: an unresolvable symlink must never crash the loop.
+
+    Python answered ``RuntimeError`` for a symlink loop up to 3.12 and
+    ``OSError`` since; both are simulated here so the regression is covered on
+    any interpreter.
+    """
+    directory = unit_tree(tmp_path)
+    (directory / "looping.service").symlink_to(directory / "looping.service")
+
+    real_resolve = pathlib.Path.resolve
+
+    def _raising_resolve(self, *args, **kwargs):
+        if self.name == "looping.service":
+            raise RuntimeError("Symlink loop from 'looping.service'")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", _raising_resolve)
+    config = write_config(
+        tmp_path,
+        base_document(
+            services_to_stop=["looping"], services_control={"enabled": True}
+        ),
+    )
+    recorder = Recorder()
+    manager = build_manager(
+        monkeypatch, config, runner=recorder, search_paths=[directory]
+    )
+    caplog.set_level(logging.WARNING, logger="Scheduler")
+
+    await manager.enter_maintenance_mode()
+
+    assert recorder.calls == []
+    skips = [record.getMessage() for record in caplog.records if "Skipping" in record.getMessage()]
+    assert len(skips) == 1
+    assert "looping.service" in skips[0] and "cannot be resolved" in skips[0]
+
+
+def test_an_os_error_symlink_is_reported_as_unreadable(tmp_path):
+    directory = unit_tree(tmp_path)
+    (directory / "broken.service").symlink_to(directory / "broken.service")
+
+    real_resolve = pathlib.Path.resolve
+
+    def _raising_resolve(self, *args, **kwargs):
+        if self.name == "broken.service":
+            raise OSError(40, "Too many levels of symbolic links")
+        return real_resolve(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(pathlib.Path, "resolve", _raising_resolve)
+        unit = scheduler_manager.lookup_host_unit("broken", [directory])
+
+    assert unit.state == "unreadable"
+    assert unit.name == "broken.service"
+
+
 @pytest.mark.parametrize("name", ["../etc/passwd", "--now", "with space", "/bin/sh"])
 async def test_invalid_unit_names_never_reach_the_executor(
     monkeypatch, tmp_path, caplog, name

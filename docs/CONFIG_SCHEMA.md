@@ -552,11 +552,17 @@ Rules:
 | `enabled: true`, empty list | quiet: nothing to do, nothing to explain |
 | `enabled: true`, unit file found | the existing `sudo systemctl <stop\|start> <unit>` behaviour, unchanged |
 | `enabled: true`, `not-found` or `masked` unit | skipped with a `WARNING` naming the unit and the reason — no privileged call |
+| `enabled: true`, template instance (`worker@blue` with only `worker@.service` on disk) | resolved through the template and acted on, like any real unit |
+| `enabled: true`, symlink that cannot be resolved (loop, unreadable target) | skipped with a `WARNING`; the unit cannot load either, so no privileged call |
 | `enabled` not a boolean (`"maybe"`, `1`, a list, empty) | **startup fails** with a `ValueError`; a malformed safety switch is never read as `false` |
 | `services_control` not a mapping | **startup fails** with a `ValueError` |
 
 The existence check is a read-only scan of systemd's unit load path
-(`systemd.unit(5)`), so it needs no privilege and runs no command. Two limits
+(`systemd.unit(5)`), so it needs no privilege and runs no command. A template
+instance is resolved through its `name@.suffix` template, exactly as systemd
+does; an unresolvable symlink is reported as a skip instead of ever escaping as
+an exception into the scheduler loop (a symlink loop raises `RuntimeError` up to
+Python 3.12 and `OSError` since). Two limits
 are accepted and both degrade to a skip, never to a privileged call: a
 `UnitPath=` override in `/etc/systemd/system.conf` is not modelled, and a
 transient unit (`systemd-run --unit=…`) exists only in the manager's memory and

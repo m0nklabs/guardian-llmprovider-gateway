@@ -17,13 +17,16 @@ Applied in this order:
    empty value) raises at construction: a safety switch that silently reads as
    off is not a switch.
 2. With the switch on, every configured name is resolved against systemd's unit
-   load path *before* anything runs.  A name with no unit file (``not-found``)
-   or one an administrator masked yields a skip line; only a real unit file is
-   acted on.  The lookup is a read-only path scan — no shell, no privilege, no
-   ``systemctl`` probe — and it is honest about its limits: a ``UnitPath=``
-   override in ``/etc/systemd/system.conf`` is not modelled, and a transient
-   unit (``systemd-run --unit=…``) exists only in the manager's memory, so both
-   degrade to ``not-found`` (a skip) rather than to a doomed privileged command.
+   load path *before* anything runs.  A name with no unit file (``not-found``),
+   one an administrator masked, or an unresolvable symlink yields a skip line;
+   only a loadable unit is acted on — including a template instance
+   (``worker@blue.service`` resolved through ``worker@.service``), which systemd
+   treats as a real unit.  The lookup is a read-only path scan — no shell, no
+   privilege, no ``systemctl`` probe — and it is honest about its limits: a
+   ``UnitPath=`` override in ``/etc/systemd/system.conf`` is not modelled, and a
+   transient unit (``systemd-run --unit=…``) exists only in the manager's memory,
+   so both degrade to ``not-found`` (a skip) rather than to a doomed privileged
+   command.
 3. The window announcements keep their exact shape.  ``scripts/smoke_boot.py``
    treats them as backend-contact markers (issue #150); the skip and refusal
    lines added here deliberately avoid every marker on that list, so this
@@ -131,17 +134,63 @@ def normalize_unit_name(raw_name: str) -> str:
     return name if name.endswith(UNIT_SUFFIXES) else f"{name}.service"
 
 
+def template_unit_name(unit: str) -> str | None:
+    """Return the ``name@.suffix`` template that would instantiate *unit*.
+
+    systemd resolves an instance name (``worker@blue.service``) through its
+    template (``worker@.service``) when no literal file matches
+    (``systemd.unit(5)``, "Instantiated units").  The template itself
+    (``worker@.service``) and non-instance names answer ``None`` — there is
+    nothing to fall back to.
+    """
+    suffix = next((s for s in UNIT_SUFFIXES if unit.endswith(s)), None)
+    if suffix is None:
+        return None
+    prefix, separator, instance = unit[: -len(suffix)].rpartition("@")
+    if not separator or not instance:
+        return None
+    return f"{prefix}@{suffix}"
+
+
+def _probe_unit_file(candidate: pathlib.Path) -> HostUnit | None:
+    """Classify one candidate path, or ``None`` when nothing is there.
+
+    ``resolve()`` is the only call that can raise unexpectedly: a symlink loop
+    answered ``RuntimeError`` up to Python 3.12 and ``OSError`` since 3.13, and
+    an unreadable symlink answers ``OSError``.  Both are a skip here — the unit
+    cannot load, so a privileged action on it would be doomed.
+    """
+    if candidate.is_symlink():
+        try:
+            target = candidate.resolve()
+        except (OSError, RuntimeError):
+            return HostUnit(name=candidate.name, state="unreadable", path=candidate)
+        if target == pathlib.Path(os.devnull):
+            return HostUnit(name=candidate.name, state="masked", path=candidate)
+        if target.exists():
+            return HostUnit(name=candidate.name, state="found", path=candidate)
+        return None  # dangling symlink: nothing loadable here
+    if candidate.is_file():
+        return HostUnit(name=candidate.name, state="found", path=candidate)
+    return None
+
+
 def lookup_host_unit(raw_name, search_paths=None) -> HostUnit:
     """Resolve *raw_name* against systemd's unit load path without running anything.
 
     The state is deliberately finer than a boolean:
 
     * ``found`` — a unit file (or a symlink to one) exists; the unit is real.
+      A template instance (``worker@blue.service`` with only ``worker@.service``
+      on disk) also counts: systemd resolves it, so the instance name is what
+      gets acted on.
     * ``masked`` — a symlink to ``/dev/null``.  The unit is *known* to systemd
       but deliberately disabled, so starting it can only fail; stopping it is a
       no-op.  Reported separately so the log can say which it was.
     * ``missing`` — nothing in the load path: ``systemctl`` would answer
       ``not-found``.  This is the case that must never become a privileged call.
+    * ``unreadable`` — the candidate is a symlink that cannot be resolved (a
+      loop, or an unreadable target).  Nothing can load it either.
     * ``invalid`` — not a name systemd would accept at all.
     """
     name = "" if raw_name is None else str(raw_name).strip()
@@ -153,19 +202,20 @@ def lookup_host_unit(raw_name, search_paths=None) -> HostUnit:
     directories = (
         SYSTEMD_UNIT_SEARCH_PATHS if search_paths is None else tuple(search_paths)
     )
-    for directory in directories:
-        candidate = pathlib.Path(directory) / unit
-        try:
-            # The mask check comes first: ``/dev/null`` exists, so a masked unit
-            # would otherwise look like a plain unit file.
-            if candidate.is_symlink() and (
-                candidate.resolve() == pathlib.Path(os.devnull)
-            ):
-                return HostUnit(name=unit, state="masked", path=candidate)
-            if candidate.is_file():
-                return HostUnit(name=unit, state="found", path=candidate)
-        except OSError:  # unreadable directory: keep looking, then report missing
+    # A literal file wins; only then may a template stand in for an instance.
+    for candidate_name in (unit, template_unit_name(unit)):
+        if candidate_name is None:
             continue
+        for directory in directories:
+            candidate = pathlib.Path(directory) / candidate_name
+            try:
+                found = _probe_unit_file(candidate)
+            except OSError:  # unreadable directory: keep looking
+                continue
+            if found is None:
+                continue
+            found = dataclasses.replace(found, name=unit)
+            return found
     return HostUnit(name=unit, state="missing")
 
 
@@ -345,6 +395,16 @@ class SchedulerManager:
             logger.warning(
                 "Skipping %s: masked by %s, so an administrator disabled it and "
                 "the %s could only fail or do nothing — nothing was called for it",
+                unit.name,
+                unit.path,
+                "stop" if action == "stop" else "start",
+            )
+            return
+        if unit.state == "unreadable":
+            logger.warning(
+                "Skipping %s: %s is a symlink that cannot be resolved (a loop or "
+                "an unreadable target), so the unit cannot load and a %s would be "
+                "a doomed privileged call — nothing was called for it",
                 unit.name,
                 unit.path,
                 "stop" if action == "stop" else "start",

@@ -590,8 +590,10 @@ the current inference hot path. Benchmark start and stop on the UI port return
   host-local configuration, and this file is what smoke tests and throwaway
   roots copy.
 - With the switch on, a configured name is resolved against systemd's unit load
-  path before anything runs. A `not-found` or `masked` unit is skipped with a
-  warning that names it; only a real unit file is acted on.
+  path before anything runs, template instances (`worker@blue` via
+  `worker@.service`) included. A `not-found` unit, a `masked` unit or an
+  unresolvable symlink is skipped with a warning that names it; only a loadable
+  unit is acted on.
 - During the configured window, it stops the listed services.
 - Outside that window, it starts them again.
 
