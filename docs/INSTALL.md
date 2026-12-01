@@ -278,35 +278,39 @@ can be pre-created or swapped before `sudo install` reads them):
 
 ```bash
 cd /path/to/guardian              # the checkout that holds this unit's venv/
-INSTALL_DIR="$PWD"                # absolute; no space (systemd splits ExecStart on it)
+INSTALL_DIR="$PWD"                # absolute path to that checkout
 RUN_USER="$(id -un)"              # the user the hourly run must run as
+
+# The units in deploy/systemd/ are UNQUOTED templates, so an exotic value is not
+# escaped here — it is unsupported. Validating beats a patch per character (& | %
+# \ space " $ …): refuse, with the reason, before anything is created.
+refuse_unsafe() {  # refuse_unsafe NAME VALUE
+    case $2 in
+        *[!A-Za-z0-9/._+-]*)
+            printf '%s has an unsupported character: %s\n' "$1" "$2" >&2
+            printf '%s\n' '  allowed: letters, digits and / . _ + - only.' >&2
+            printf '%s\n' '  deploy/systemd/* are unquoted, so a quote, space, %, \,' >&2
+            printf '%s\n' '  &, | or $ cannot be carried into ExecStart/User.' >&2
+            return 1 ;;
+    esac
+}
+refuse_unsafe INSTALL_DIR "$INSTALL_DIR" && refuse_unsafe RUN_USER "$RUN_USER" || exit 1
+
 PY="$INSTALL_DIR/venv/bin/python"; [ -x "$PY" ] || PY=python3
 WORK="$(mktemp -d)" || exit 1     # private staging dir, unpredictable name
 SVC="$WORK/guardian-capture-archive.service"
 TMR="$WORK/guardian-capture-archive.timer"
 
-# Substitution is literal on purpose — no sed. In a sed replacement & means "the
-# whole match", \ is an escape and | ends the s|…|…| expression, so a checkout
-# under /srv/R&D renders as /srv/R@INSTALL_DIR@D and a path with | breaks the
-# command outright; the shell's double quotes then eat backslashes on top. Values
-# are passed in the environment and substituted with str.replace, so no character
-# in a path can change the outcome. The unit file itself does need its own two:
-# \\ is a literal backslash and %% a literal % (otherwise %o is read as a
-# specifier), and a newline would start a second unit line.
-render() {  # render SRC DST
+render() {  # render SRC DST — literal substitution; the guard above vetted both values
     SRC="$1" DST="$2" INSTALL_DIR="$INSTALL_DIR" RUN_USER="$RUN_USER" "$PY" - <<'PY'
 import os, pathlib, sys
-def unit(value):
-    if "\n" in value:
-        sys.exit(f"refusing to render: newline in {value!r}")
-    return value.replace("\\", "\\\\").replace("%", "%%")   # unit syntax: \\ and %%
 src, dst = os.environ["SRC"], os.environ["DST"]
 try:
     text = pathlib.Path(src).read_text()
 except OSError as exc:                      # a missing template must not traceback
     sys.exit(f"cannot read {src}: {exc}")
-text = text.replace("@INSTALL_DIR@", unit(os.environ["INSTALL_DIR"]))
-text = text.replace("@RUN_USER@", unit(os.environ["RUN_USER"]))
+text = text.replace("@INSTALL_DIR@", os.environ["INSTALL_DIR"])
+text = text.replace("@RUN_USER@", os.environ["RUN_USER"])
 pathlib.Path(dst).write_text(text)
 PY
 }
@@ -332,6 +336,15 @@ fi
 
 `ConditionPathIsMountPoint=` makes systemd skip the unit while `/mnt/barracuda2`
 is not mounted; the script refuses on its own even if it is started by hand.
+
+**Known limitation.** The guard above is a refusal, not a fix: an install path
+that needs a quote, a space, `%`, `\`, `&`, `|` or `$` is rejected rather than
+supported. The real fix is quoting in the unit templates themselves —
+`ExecStart="…/venv/bin/python" "…/scripts/archive_capture.py"`, with systemd's
+own `\"` and `\\` escaping inside the quoted words — which is a change to
+`deploy/systemd/*` (and to anything that renders them), not something this block
+should paper over character by character. Until then, install Guardian under a
+plain path.
 
 The **first run happens after you enable it**, not before: nothing is scheduled
 until then, and because `Persistent=true` and the timer has no previous trigger,
