@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -25,9 +26,11 @@ from app.capture.config import CaptureConfig
 from app.capture.sink import CaptureEvent, CaptureSink
 from app.capture.wal_writer import (
     ACTIVE_FILENAME,
+    CORRUPT_MARKER_SUFFIX,
     LEGACY_ACTIVE_FILENAME,
     STATE_FILENAME,
     CaptureWALWriter,
+    _verify_gzip_stream,
 )
 
 
@@ -1692,3 +1695,455 @@ class TestWALWriterLegacyMigration:
         assert lines[-1]["seq"] == 1
         assert not list(tmp_capture_root.glob("guardian_capture_*.jsonl.gz")), \
             "the plain active file must not be rotated away by startup"
+
+
+# ── Rotation-time integrity verification (issue #156) ───────────────────
+#
+# Three archived segments turned out not to be valid gzip months after they
+# were written; their ``.sha256`` sidecars matched the corrupt bytes, so the
+# writer had hashed and closed a broken stream.  The writer now verifies every
+# segment it produces, and a segment that fails is KEPT (its readable prefix is
+# the only surviving record) and flagged with a ``.jsonl.corrupt`` marker.
+
+SEGMENT_GLOB = "guardian_capture_*.jsonl.gz"
+
+
+def _corrupt_marker_for(segment: Path) -> Path:
+    """The marker the writer pairs with ``segment`` (``with_suffix`` family)."""
+    return segment.with_suffix(CORRUPT_MARKER_SUFFIX)
+
+
+def _truncated_gzip_bytes(payload: bytes) -> bytes:
+    """A gzip stream cut short of its trailer: valid magic, no valid stream."""
+    return gzip.compress(payload)[:-8]
+
+
+def _scrambled_gzip_bytes(payload: bytes) -> bytes:
+    """A gzip stream whose deflate body was overwritten (the #156 third shape)."""
+    data = bytearray(gzip.compress(payload))
+    for index in range(10, max(11, len(data) - 8)):
+        data[index] ^= 0xFF
+    return bytes(data)
+
+
+def _gzip_payload_of(segment: Path) -> bytes:
+    with gzip.open(str(segment), "rb") as handle:
+        return handle.read()
+
+
+def _records_in(segment: Path) -> list:
+    """The ``seq`` values of every record in a readable segment."""
+    lines = [
+        line for line in _gzip_payload_of(segment).decode("utf-8").split("\n") if line.strip()
+    ]
+    return [json.loads(line)["seq"] for line in lines]
+
+
+class _ArmedFileHandle:
+    """The writer's live active handle, paused on its next ``write``.
+
+    Models the window that matters for #156/Q2: a write that has already been
+    handed to the active descriptor while a rotation closes that descriptor and
+    renames the file under it.
+    """
+
+    def __init__(self, handle, armed: threading.Event, release: threading.Event) -> None:
+        self._handle = handle
+        self._armed = armed
+        self._release = release
+
+    def write(self, data):
+        self._armed.set()
+        if not self._release.wait(timeout=10):
+            raise AssertionError("the test never released the armed write")
+        return self._handle.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+def _run_in_thread(target: Callable[[], object]):
+    """Run ``target`` in a thread, capturing its result and any exception."""
+    holder: dict = {}
+
+    def _runner() -> None:
+        try:
+            holder["result"] = target()
+        except BaseException as exc:  # noqa: BLE001 — the assertion is about what escapes
+            holder["error"] = exc
+
+    thread = threading.Thread(target=_runner, name="capture-rotate-test")
+    thread.start()
+    return thread, holder
+
+
+class TestGzipVerification:
+    """``_verify_gzip_stream`` is the check the rotation path trusts."""
+
+    def test_valid_stream_verifies(self, tmp_path):
+        payload = b'{"seq": 1}\n{"seq": 2}\n'
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(gzip.compress(payload))
+        assert _verify_gzip_stream(segment) is None
+        assert _verify_gzip_stream(segment, expected_plain_bytes=len(payload)) is None
+
+    def test_truncated_stream_is_rejected(self, tmp_path):
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(b'{"seq": 1}\n' * 5))
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert "truncated" in problem
+
+    def test_scrambled_stream_is_rejected(self, tmp_path):
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(_scrambled_gzip_bytes(b'{"seq": 1}\n' * 5))
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert problem.startswith("invalid gzip stream")
+
+    def test_plain_jsonl_is_rejected(self, tmp_path):
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(b'{"seq": 1}\n')
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert problem.startswith("not gzip")
+
+    def test_trailing_bytes_are_rejected(self, tmp_path):
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(gzip.compress(b'{"seq": 1}\n') + b"garbage")
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert "unexpected bytes after the gzip trailer" in problem
+
+    def test_missing_file_reports_unreadable(self, tmp_path):
+        problem = _verify_gzip_stream(tmp_path / "absent.jsonl.gz")
+        assert problem is not None
+        assert problem.startswith("unreadable")
+
+    def test_short_payload_is_rejected_though_the_stream_is_valid(self, tmp_path):
+        """The decisive case: a *self-consistent* stream of the wrong length.
+
+        Nothing in the deflate stream is broken — zlib is happy — so only the
+        comparison against the plain byte count catches it.  This is the shape
+        that would otherwise be silently wrong.
+        """
+        plain = b'{"seq": 1, "data": "x"}\n' * 20
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(gzip.compress(plain[: len(plain) // 2]))  # valid, half the data
+        assert _verify_gzip_stream(segment) is None, "a valid short stream decodes cleanly"
+        problem = _verify_gzip_stream(segment, expected_plain_bytes=len(plain))
+        assert problem is not None
+        assert "decompressed payload is" in problem
+
+
+class TestRotationVerifiesItsOutput:
+    """A rotation that produces a corrupt segment is detected at once."""
+
+    @pytest.mark.asyncio
+    async def test_corrupt_rotation_is_detected_marked_and_kept(
+        self, writer, sink, config, caplog
+    ):
+        """A rotation that "succeeds" but leaves an invalid gzip is caught.
+
+        The compressor is replaced by the exact shape #156 reports: gzip
+        framing, a stream that dies, and no exception — so the rotation itself
+        believes it worked.  Before this check the segment was certified with a
+        sidecar and never looked at again.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 200}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        payload = b"".join(json.dumps({"seq": i}).encode() + b"\n" for i in range(5))
+        corrupt = _truncated_gzip_bytes(payload)
+
+        def _compress_corruptly(src_path, dst_path):
+            dst_path.write_bytes(corrupt)
+
+        with caplog.at_level(logging.ERROR):
+            with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
+                rotated = writer.rotate()
+
+        assert rotated is not None, "the rotation itself still produced a segment"
+        segment = Path(rotated)
+        assert segment.exists(), "the corrupt segment must be kept"
+        assert segment.read_bytes() == corrupt, "the segment bytes must be untouched"
+        assert not segment.with_suffix(".sha256").exists(), (
+            "a segment that does not decompress must not be certified with a sidecar"
+        )
+
+        marker = _corrupt_marker_for(segment)
+        assert marker.exists(), "the defect must be visible next to the segment"
+        record = json.loads(marker.read_text())
+        assert record["segment"] == segment.name
+        assert record["failure"] and "truncated" in record["failure"]
+        assert record["size_bytes"] == len(corrupt)
+        assert record["readable_records"] == 5, record
+        assert "kept in place" in record["action"]
+
+        metrics = writer.snapshot()["writer_metrics"]
+        assert metrics["segments_corrupt"] == 1
+        assert metrics["files_rotated"] == 1, "the segment was still produced"
+
+        errors = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR]
+        assert any("CAPTURE SEGMENT CORRUPT" in message for message in errors), caplog.text
+        assert any(segment.name in message for message in errors), caplog.text
+
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_corrupt_segment_survives_stop_and_retention(
+        self, writer, sink, config
+    ):
+        """Nothing deletes a corrupt segment behind the operator's back."""
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 200}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        corrupt = _truncated_gzip_bytes(b'{"seq": 1}\n{"seq": 2}\n')
+
+        def _compress_corruptly(src_path, dst_path):
+            dst_path.write_bytes(corrupt)
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
+            segment = Path(writer.rotate())
+
+        await writer.stop()
+        assert segment.exists() and segment.read_bytes() == corrupt, "stop() must not touch it"
+
+        # A retention sweep that keeps 7 days must not remove a fresh segment,
+        # and the marker must never be swept as a unit of its own.
+        writer._enforce_retention_sync()
+        assert segment.exists() and segment.read_bytes() == corrupt
+        assert _corrupt_marker_for(segment).exists()
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 1
+
+    @pytest.mark.asyncio
+    async def test_short_payload_rotation_is_detected(self, writer, sink, config):
+        """A rotation whose segment decompresses cleanly but is short is caught.
+
+        This is the answer to #156's "can it be silently wrong?" question, as a
+        test: the produced stream is perfectly valid gzip, and only the plain
+        byte count reveals that records went missing.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        for seq in range(4):
+            sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":3', message="the batch before the rotation")
+
+        def _compress_half(src_path, dst_path):
+            raw = src_path.read_bytes()
+            dst_path.write_bytes(gzip.compress(raw[: len(raw) // 2]))  # valid, truncated payload
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_half):
+            segment = Path(writer.rotate())
+
+        assert _verify_gzip_stream(segment) is None, "the artifact is a valid gzip stream"
+        marker = _corrupt_marker_for(segment)
+        assert marker.exists(), "a valid-but-short segment must still be flagged"
+        assert "decompressed payload is" in json.loads(marker.read_text())["failure"]
+        assert not segment.with_suffix(".sha256").exists()
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 1
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_failed_rotation_recovery_does_not_certify_a_corrupt_segment(
+        self, writer, sink, config, caplog
+    ):
+        """The recovery path used to treat gzip *magic bytes* as success.
+
+        A rotation that fails after the compression step (here: the compressor
+        writes gzip framing and then raises) reaches
+        ``_recover_failed_rotation``: it now verifies instead of trusting two
+        magic bytes, so the segment is flagged rather than counted as a clean
+        rotation with a sidecar.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 200}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        corrupt = _scrambled_gzip_bytes(b'{"seq": 1}\n' * 4)
+
+        def _compress_then_fail(src_path, dst_path):
+            dst_path.write_bytes(corrupt)
+            raise OSError(errno.EIO, "simulated compression failure")
+
+        with caplog.at_level(logging.ERROR):
+            with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_then_fail):
+                rotated = writer.rotate()
+
+        assert rotated is None, "a failed rotation reports no segment"
+        segments = list(Path(config.capture_root).glob(SEGMENT_GLOB))
+        assert len(segments) == 1
+        segment = segments[0]
+        assert segment.read_bytes() == corrupt, "the corrupt segment must be kept"
+        assert not segment.with_suffix(".sha256").exists(), "the recovery path must not certify it"
+        assert _corrupt_marker_for(segment).exists()
+        metrics = writer.snapshot()["writer_metrics"]
+        assert metrics["write_failures"] == 1
+        assert metrics["segments_corrupt"] == 1
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_healthy_rotation_still_produces_a_verified_segment(self, writer, sink, config):
+        """The verification must not disturb a healthy rotation."""
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        for seq in range(3):
+            sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":2', message="the batch before the rotation")
+
+        segment = Path(writer.rotate())
+        assert _verify_gzip_stream(segment) is None
+        assert _records_in(segment) == [0, 1, 2]
+        sidecar = segment.with_suffix(".sha256")
+        assert sidecar.exists()
+        assert sidecar.read_text() == f"{hashlib.sha256(segment.read_bytes()).hexdigest()}  {segment.name}\n"
+        assert not _corrupt_marker_for(segment).exists()
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 0
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_manual_rotate_is_serialised_against_an_in_flight_write(
+        self, writer, sink, config
+    ):
+        """The rotation endpoint must not close the file a write is using.
+
+        ``POST /api/capture/rotate`` runs ``rotate()`` through
+        ``asyncio.to_thread``, i.e. in a worker thread the writer task does not
+        control.  The write below is paused with its record already handed to
+        the live active descriptor — the exact window in which a rotation that
+        is not serialised closes that descriptor and renames its file.  Without
+        ``_fs_lock`` the write then raises ``ValueError`` from the closed file
+        object (and the record is gone); with the lock the rotation waits, the
+        write finishes, and the segment holds both records.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the race")
+
+        armed = threading.Event()
+        release = threading.Event()
+        writer._active_fd = _ArmedFileHandle(writer._active_fd, armed, release)
+
+        write_thread, write_holder = _run_in_thread(
+            lambda: writer._write_event_sync(CaptureEvent(data={"seq": 2, "data": "y" * 100}))
+        )
+        assert armed.wait(timeout=10), "the write under test never armed"
+        rotate_thread, rotate_holder = _run_in_thread(writer.rotate)
+        # Widen the window: an unserialised rotation reaches the close and the
+        # rename while the write is still in flight.  Not an assertion itself.
+        time.sleep(0.2)
+        release.set()
+        write_thread.join(timeout=10)
+        rotate_thread.join(timeout=10)
+
+        assert not write_thread.is_alive(), "the write never finished"
+        assert not rotate_thread.is_alive(), "the rotation never finished"
+        assert "error" not in write_holder, (
+            f"the in-flight write failed: {write_holder.get('error')!r}"
+        )
+        assert "error" not in rotate_holder, (
+            f"the rotation failed: {rotate_holder.get('error')!r}"
+        )
+        assert write_holder.get("result") is True, "the in-flight record must be written"
+
+        segment = Path(rotate_holder["result"])
+        assert _verify_gzip_stream(segment) is None
+        assert _records_in(segment) == [1, 2], (
+            "the record written during rotation was lost or torn out of the segment"
+        )
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 0
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_retention_removes_the_marker_with_its_segment(self, writer, sink, config):
+        """The marker travels with its segment; it is never swept on its own."""
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 200}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        def _compress_corruptly(src_path, dst_path):
+            dst_path.write_bytes(_truncated_gzip_bytes(b'{"seq": 1}\n'))
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
+            segment = Path(writer.rotate())
+        marker = _corrupt_marker_for(segment)
+        assert marker.exists()
+
+        old = time.time() - 30 * 86400
+        for path in (segment, marker):
+            os.utime(str(path), (old, old))
+        writer._enforce_retention_sync()
+
+        assert not segment.exists(), "retention still retires old segments"
+        assert not marker.exists(), "the marker must not outlive its segment"
+        await writer.stop()
+
+
+class TestStartupSweepIntegrity:
+    """The startup sweep must not certify (or compress) a corrupt artifact."""
+
+    @pytest.mark.asyncio
+    async def test_truncated_legacy_active_file_is_marked_not_certified(
+        self, config, tmp_capture_root, caplog
+    ):
+        """The historic shape: a crash left the legacy stream-gzip active file
+        truncated; the sweep renamed it as-is and hashed the broken bytes.
+
+        Now the migrated file is verified: it is kept, marked and *not*
+        registered with a sidecar.
+        """
+        legacy = tmp_capture_root / LEGACY_ACTIVE_FILENAME
+        legacy.write_bytes(_truncated_gzip_bytes(b'{"seq": 0, "event": "crashed"}\n'))
+
+        sink = CaptureSink(max_pending_events=config.max_pending_events)
+        writer = CaptureWALWriter(sink, config)
+        with caplog.at_level(logging.ERROR):
+            await writer.start()
+            await writer.stop()
+
+        assert not legacy.exists(), "the legacy active file must still be renamed away"
+        migrated = list(tmp_capture_root.glob(SEGMENT_GLOB))
+        assert len(migrated) == 1
+        segment = migrated[0]
+        assert segment.exists() and segment.stat().st_size > 0, "the segment must be kept"
+        assert not segment.with_suffix(".sha256").exists(), (
+            "a truncated segment must not be certified with a sidecar"
+        )
+        record = json.loads(_corrupt_marker_for(segment).read_text())
+        assert "truncated" in record["failure"]
+        assert record["readable_records"] == 1
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 1
+        errors = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR]
+        assert any("CAPTURE SEGMENT CORRUPT" in message for message in errors), caplog.text
+
+    @pytest.mark.asyncio
+    async def test_sweep_does_not_compress_a_corrupt_marker(self, config, tmp_capture_root):
+        """A ``.corrupt`` marker matches the sweep's glob; it must be ignored."""
+        marker = tmp_capture_root / f"guardian_capture_111_1.jsonl{CORRUPT_MARKER_SUFFIX}"
+        marker.write_text(json.dumps({"segment": "guardian_capture_111_1.jsonl.gz"}))
+
+        sink = CaptureSink(max_pending_events=config.max_pending_events)
+        writer = CaptureWALWriter(sink, config)
+        await writer.start()
+        await writer.stop()
+
+        assert marker.exists(), "the marker must survive the sweep untouched"
+        assert marker.read_text() == json.dumps({"segment": "guardian_capture_111_1.jsonl.gz"})
+        assert not (tmp_capture_root / "guardian_capture_111_1.jsonl.gz").exists(), (
+            "the sweep must never compress a marker into a bogus segment"
+        )
