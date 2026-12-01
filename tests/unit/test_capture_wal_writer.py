@@ -2395,6 +2395,38 @@ class TestSweepPreservesFlaggedEvidence:
         with gzip.open(str(damaged), "rt", encoding="utf-8") as handle:
             assert [json.loads(line)["seq"] for line in handle if line.strip()] == [0, 1]
 
+    def test_single_huge_record_is_counted_without_buffering_it(self, writer, tmp_path):
+        """A 32 MiB record must not be carried in memory just to count it.
+
+        The counter used to keep the unfinished line's TEXT in ``tail`` and
+        re-join it with every following piece, so this segment — 32 KiB on
+        disk, one 32 MiB record, truncated trailer — peaked at 96.2 MiB
+        (tracemalloc) and spent 2.4 s copying before the corrupt marker could
+        even be written.  Carrying only a flag: 1.2 MiB and 0.02 s, same count.
+        """
+        payload = b'{"x": "' + b"a" * (32 * 1024 * 1024) + b'"}\n'  # ONE record
+        segment = tmp_path / "one_huge_record.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(payload))
+        assert segment.stat().st_size < 1024 * 1024, "the artifact itself stays small"
+
+        records, peak = _peak_traced_bytes(lambda: writer._count_readable_records(segment))
+
+        # The single record spans ~128 capped pieces: if the carry flag were
+        # dropped, every piece would count as its own record.
+        assert records == 1, records
+        assert peak < 8 * 1024 * 1024, (
+            f"counter peaked at {peak / 1024 / 1024:.1f} MiB for one "
+            f"{len(payload) / 1024 / 1024:.0f} MiB record — the unfinished line is "
+            "still being buffered"
+        )
+
+    def test_record_count_keeps_blank_line_semantics(self, writer, tmp_path):
+        """Only non-blank complete lines count, as before the flag rewrite."""
+        payload = b'{"a":1}\n   \n\n{"b":2}\n'  # a blank and a whitespace-only line
+        segment = tmp_path / "blanks.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(payload))
+        assert writer._count_readable_records(segment) == 2
+
     def test_record_count_spans_complete_members(self, writer, tmp_path):
         """A truncated FINAL member must not hide the earlier members' records.
 

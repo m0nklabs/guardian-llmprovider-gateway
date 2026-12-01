@@ -140,6 +140,32 @@ def _decompress_capped(
         return
 
 
+def _count_complete_lines(piece: bytes, *, continuing_line: bool) -> tuple[int, bool]:
+    """Count the complete non-blank lines in ``piece``; update the carry flag.
+
+    ``continuing_line`` says whether the bytes before ``piece`` already belong
+    to an unfinished line, so the first line ending inside ``piece`` closes
+    that record.  Only the FLAG travels between pieces, never the text:
+    keeping the unfinished record in memory and re-splitting it against every
+    following piece made a segment holding one huge JSONL record cost that
+    record's size again per piece — the same unbounded-growth failure as the
+    uncapped decompress, one layer deeper (review finding, #156).
+
+    Returns ``(complete_lines, trailing_line_has_content)``.  ``strip()`` is
+    applied per piece, so the transient copies stay bounded by the chunk size
+    instead of by the record length.
+    """
+    parts = piece.split(b"\n")
+    complete = 0
+    for line in parts[:-1]:
+        if continuing_line or line.strip():
+            complete += 1
+        continuing_line = False
+    if parts[-1].strip():
+        continuing_line = True
+    return complete, continuing_line
+
+
 def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) -> str | None:
     """Verify that ``path`` is a complete, readable gzip stream.
 
@@ -703,10 +729,14 @@ class CaptureWALWriter:
         definition of unknown expansion, and it spans every complete gzip
         member: a truncated FINAL member must not hide the records in the
         members before it (that is the legacy crash shape this count exists
-        for).  Never raises — an unreadable file simply reports 0.
+        for).  The unfinished line is tracked as a flag, never as text, so a
+        single enormous record costs no memory either.  Never raises — an
+        unreadable file simply reports 0.
         """
         records = 0
-        tail = b""
+        # Only whether an unfinished line still holds content is carried; the
+        # text itself is never buffered (see ``_count_complete_lines``).
+        partial_line = False
         try:
             with open(path, "rb") as handle:
                 pending = b""
@@ -720,8 +750,9 @@ class CaptureWALWriter:
                     while True:
                         try:
                             for piece in _decompress_capped(decompressor, chunk):
-                                *lines, tail = (tail + piece).split(b"\n")
-                                records += sum(1 for line in lines if line.strip())
+                                complete, partial_line = _count_complete_lines(
+                                    piece, continuing_line=partial_line)
+                                records += complete
                         except zlib.error:
                             died = True
                             break  # the prefix before this chunk is what survives
@@ -744,7 +775,7 @@ class CaptureWALWriter:
                     if not rest.startswith(_GZIP_MAGIC):
                         break
                     pending = rest
-            if tail.strip():
+            if partial_line:
                 records += 1
         except OSError:
             pass
