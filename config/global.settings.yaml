@@ -1,6 +1,20 @@
-services_to_stop:
-- caramba-backend
-- agent-forge
+# ── Idle-window host service control (scheduler; issues #147, #150) ────────
+# Host service names are HOST-LOCAL configuration, never a repository fact, so
+# this list is empty on purpose.  It named `caramba-backend` and `agent-forge`
+# until 2026-12-01; both projects are dead (operator decision 2026-12-01) and
+# neither unit exists on the host — the scheduler was therefore firing two
+# doomed `sudo systemctl stop` calls every weekday between 04:00 and 11:00 UTC,
+# swallowing the failure.  A deployment that really wants this names its own
+# units in its own copy of this file.
+#
+# The stop/start authority itself is opt-in: with `enabled` false (the default)
+# the scheduler makes NO systemctl call at all — not for stop, not for start —
+# and logs one informational line per window transition saying why it did
+# nothing.  Absent means false.  A value that is not a real boolean is refused
+# at startup rather than silently read as false; see app/scheduler/manager.py.
+services_to_stop: []
+services_control:
+  enabled: false
 benchmark:
   schedule:
     start_hour: 4
