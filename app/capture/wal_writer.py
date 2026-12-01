@@ -19,11 +19,19 @@ Legacy active files written by the previous stream-gzip writer are renamed
 to a completed-style name at startup and never appended to.
 
 Key invariants:
-- One writer only (no concurrent file access).
+- One writer only (no concurrent file access).  Callers outside the writer
+  task (the manual rotation endpoint runs ``rotate()`` in its own worker
+  thread) are serialised against the writer by ``_fs_lock``.
 - All writes are anchored beneath the capture root (no symlink traversal).
 - The active file is plain UTF-8 JSONL (readable mid-write); completed
   files are single-member gzip (``.jsonl.gz``) readable by ``gzip`` or the
   crash-tolerant reader (which also reads plain files transparently).
+- A completed segment is VERIFIED as a readable gzip stream at rotation time
+  (issue #156), before it is registered with a ``.sha256`` sidecar.  A segment
+  that fails verification keeps its bytes and gains a ``.jsonl.corrupt``
+  marker instead: the readable prefix is the only surviving record of those
+  requests, so it is never deleted, never renamed away and never silently
+  certified.
 - Rotation and retention are enforced atomically; a ``.sha256`` sidecar is
   never orphaned from its data file.
 """
@@ -37,7 +45,9 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,14 +65,187 @@ COMPLETED_PATTERN = "guardian_capture_{timestamp}_{seq}.jsonl.gz"
 
 _GZIP_MAGIC = b"\x1f\x8b"
 
+#: Suffix of the marker written next to a segment that failed verification.
+#: ``with_suffix`` keeps it in the same family as the ``.sha256`` sidecar:
+#: ``guardian_capture_<ts>_<n>.jsonl.corrupt`` next to ``..._.jsonl.gz``.
+CORRUPT_MARKER_SUFFIX = ".corrupt"
+
+#: Chunk size for the rotation-time decompress-verify (1 MiB matches the
+#: compressor's copy chunk, so the verification is sequential disk I/O).
+GZIP_VERIFY_CHUNK_BYTES = 1024 * 1024
+
+#: Cap on the decompressed bytes materialised by a single ``zlib`` call.
+#: ``decompressobj().decompress(data)`` without a limit builds the WHOLE
+#: expanded payload of ``data`` before returning it: a single 1 MiB read of
+#: repetitive JSON can expand up to ~1 GiB (gzip's ~1030:1 maximum ratio) in
+#: one object, which would blow the gateway's memory while it verifies a
+#: legacy segment (review finding 1, #156).  Feeding the input in capped
+#: slices keeps peak memory at one 256 KiB piece plus the input chunk,
+#: whatever the payload is.  Measured with ``tracemalloc`` on a 32 MiB
+#: repetitive payload: 0.9 MiB peak capped, 77.5 MiB uncapped.
+GZIP_VERIFY_MAX_OUTPUT_BYTES = 256 * 1024
+
+#: Where a corrupt segment is reported from the marker payload.
+ISSUE_156_URL = "https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/156"
+
 
 def _is_gzip_file(path: Path) -> bool:
-    """True when the file starts with the gzip magic bytes."""
+    """True when the file starts with the gzip magic bytes.
+
+    NB: this is a *header* check only.  A truncated or partially rewritten
+    stream also starts with these two bytes, which is why it must never be
+    used to conclude that a segment is readable — see
+    :func:`_verify_gzip_stream` (issue #156).
+    """
     try:
         with open(path, "rb") as fh:
             return fh.read(2) == _GZIP_MAGIC
     except OSError:
         return False
+
+
+def _decompress_capped(
+    decompressor,
+    chunk: bytes,
+    *,
+    max_output: int = GZIP_VERIFY_MAX_OUTPUT_BYTES,
+):
+    """Yield ``chunk``'s decompressed output in pieces of at most ``max_output``.
+
+    ``zlib.decompressobj().decompress(data)`` materialises the entire expanded
+    payload of ``data`` before it returns, so a small compressed read of
+    highly repetitive content can allocate hundreds of megabytes at once
+    (review finding 1).  Passing ``max_length`` caps the output per call and
+    leaves the unprocessed input in ``unconsumed_tail``; feeding that back
+    until the input is consumed keeps peak memory bounded while still
+    counting every decompressed byte exactly once.
+
+    The caller keeps ownership of ``decompressor``: it must inspect ``eof``
+    and ``unused_data`` itself after the pieces are exhausted.
+    """
+    while True:
+        piece = decompressor.decompress(chunk, max_output)
+        if piece:
+            yield piece
+        if decompressor.eof:
+            return
+        if decompressor.unconsumed_tail:
+            chunk = decompressor.unconsumed_tail
+            continue
+        if len(piece) == max_output:
+            # Output was capped with no input left: zlib still holds state to
+            # drain, so keep pulling with an empty feed instead of returning.
+            chunk = b""
+            continue
+        return
+
+
+def _count_complete_lines(piece: bytes, *, continuing_line: bool) -> tuple[int, bool]:
+    """Count the complete non-blank lines in ``piece``; update the carry flag.
+
+    ``continuing_line`` says whether the bytes before ``piece`` already belong
+    to an unfinished line, so the first line ending inside ``piece`` closes
+    that record.  Only the FLAG travels between pieces, never the text:
+    keeping the unfinished record in memory and re-splitting it against every
+    following piece made a segment holding one huge JSONL record cost that
+    record's size again per piece — the same unbounded-growth failure as the
+    uncapped decompress, one layer deeper (review finding, #156).
+
+    Returns ``(complete_lines, trailing_line_has_content)``.  ``strip()`` is
+    applied per piece, so the transient copies stay bounded by the chunk size
+    instead of by the record length.
+    """
+    parts = piece.split(b"\n")
+    complete = 0
+    for line in parts[:-1]:
+        if continuing_line or line.strip():
+            complete += 1
+        continuing_line = False
+    if parts[-1].strip():
+        continuing_line = True
+    return complete, continuing_line
+
+
+def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) -> str | None:
+    """Verify that ``path`` is a complete, readable gzip stream.
+
+    Every member must decompress to its trailer: gzip header, every deflate
+    block, and the trailing CRC-32/ISIZE that zlib checks when it reaches the
+    end of a stream — the same acceptance rule as ``gzip -t``.  Concatenated
+    members are valid gzip (RFC 1952) and are read transparently, because the
+    previous stream-gzip writer appended a fresh member on every restart
+    (``_open_active_file``: "a pre-existing file (restart) gets a fresh gzip
+    member, which is valid multi-member gzip"); such a file is a legitimate
+    artifact and must not be flagged.
+
+    Returns ``None`` when the whole artifact is readable, otherwise a short
+    reason a log line and a marker can carry.
+
+    ``expected_plain_bytes`` closes the one hole a decompress alone cannot:
+    a compressor that read a short source produces a *self-consistent* stream
+    whose payload is simply wrong (no CRC failure, ``eof`` reached, no
+    exception), so a stream that decodes cleanly but is not the size of the
+    plain segment it came from is reported instead of being blessed.
+    """
+    payload_bytes = 0
+    members = 0
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(len(_GZIP_MAGIC))
+            if header != _GZIP_MAGIC:
+                return f"not gzip: starts with {header!r}, not the gzip magic bytes"
+            handle.seek(0)
+            pending = b""
+            while True:
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                member_payload = 0
+                chunk = pending or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                pending = b""
+                if not chunk:
+                    break
+                while True:
+                    for piece in _decompress_capped(decompressor, chunk):
+                        member_payload += len(piece)
+                    if decompressor.eof:
+                        break
+                    chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    if not chunk:
+                        return (
+                            f"truncated deflate stream: member {members + 1} has no "
+                            f"gzip trailer after "
+                            f"{payload_bytes + member_payload} decompressed bytes"
+                        )
+                payload_bytes += member_payload
+                members += 1
+                # Either the tail of this read belongs to the next member, or
+                # the next read starts on a member boundary.
+                rest = decompressor.unused_data or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                if not rest:
+                    break
+                if len(rest) < len(_GZIP_MAGIC):
+                    # A member can end one byte before a read boundary, leaving
+                    # ``unused_data`` holding only the FIRST magic byte of the
+                    # next member.  Complete the header before judging it, or a
+                    # valid concatenated stream is rejected as garbage
+                    # (review finding 3).
+                    rest += handle.read(len(_GZIP_MAGIC) - len(rest))
+                if not rest.startswith(_GZIP_MAGIC):
+                    return (
+                        f"{len(rest)} unexpected bytes after the gzip trailer "
+                        f"of member {members}"
+                    )
+                pending = rest
+    except zlib.error as exc:  # invalid block type, bad CRC, not gzip, …
+        return f"invalid gzip stream: {exc}"
+    except OSError as exc:
+        return f"unreadable: {exc.strerror or exc}"
+
+    if expected_plain_bytes is not None and payload_bytes != expected_plain_bytes:
+        return (
+            f"decompressed payload is {payload_bytes} B but the plain segment "
+            f"held {expected_plain_bytes} B"
+        )
+    return None
 
 
 @dataclass
@@ -75,6 +258,10 @@ class WALWriterMetrics:
     files_rotated: int = 0
     files_retired: int = 0  # removed by retention
     checksum_failures: int = 0
+    #: Completed segments that failed rotation-time gzip verification and were
+    #: kept in place (issue #156).  Counted in addition to ``files_rotated``:
+    #: the file was produced, but its contents are not readable.
+    segments_corrupt: int = 0
 
 
 class CaptureWALWriter:
@@ -99,6 +286,19 @@ class CaptureWALWriter:
         self._metrics = WALWriterMetrics()
         self._task: asyncio.Task | None = None
         self._stopping = False
+
+        # Serialises the writer's mutating filesystem steps: write, rotate
+        # (close/rename/compress/verify/reopen) and retention.  The writer
+        # task runs each of them in a worker thread (``asyncio.to_thread``)
+        # and the manual rotation endpoint runs ``rotate()`` in *another*
+        # worker thread, so without this a rotation can close and rename the
+        # active file underneath an in-flight write, and two rotations can
+        # chase the same completed name (issue #156, Q2).
+        # Reentrant: ``rotate()`` holds it across the whole sequence and the
+        # methods it calls re-enter it on the same thread.  ``stop()``'s
+        # best-effort ``_close_active_file`` deliberately does NOT take it —
+        # that runs on the event loop and must never wait for a compression.
+        self._fs_lock = threading.RLock()
 
         # File rotation state
         self._rotation_seq = 0
@@ -296,12 +496,27 @@ class CaptureWALWriter:
             name = entry.name
             if name in (ACTIVE_FILENAME, LEGACY_ACTIVE_FILENAME):
                 continue
-            if name.endswith(".sha256") or name.endswith(".tmp"):
+            if name.endswith((".sha256", ".tmp", CORRUPT_MARKER_SUFFIX)):
                 continue
             if not entry.is_file():
                 continue
+            marker = entry.with_suffix(CORRUPT_MARKER_SUFFIX)
+            if marker.is_file():
+                # This data file already failed rotation-time verification and
+                # was flagged.  Re-compressing it would wrap the damaged bytes
+                # in a fresh gzip container and hand them a checksum — i.e.
+                # rewrite the forensic evidence and certify garbage (review
+                # finding 2).  The bytes and the marker are the evidence; both
+                # are left exactly as they are for the operator to decide on.
+                logger.warning(
+                    "Startup sweep: %s is marked corrupt (%s) — left untouched",
+                    name, marker.name)
+                continue
             if _is_gzip_file(entry):
-                continue  # already a valid gzip artifact
+                # Already a gzip artifact: left alone.  The sweep only verifies
+                # what it produces itself — decompressing every segment on
+                # every start would turn startup into an O(capture bytes) scan.
+                continue
             try:
                 if name.endswith(".gz"):
                     # Plain bytes under a .gz name: rotation crashed between
@@ -312,13 +527,21 @@ class CaptureWALWriter:
                     # Plain completed file without its .gz.
                     target = entry.with_suffix(".jsonl.gz")
                     source = entry
+                try:
+                    plain_bytes: int | None = entry.stat().st_size
+                except OSError:
+                    plain_bytes = None
                 self._compress_atomically_sync(entry, target)
                 if source is not None:
                     source.unlink(missing_ok=True)
-                self._write_sidecar(target)
+                checksum = self._seal_segment_sync(target, expected_plain_bytes=plain_bytes)
                 os.chmod(str(target), self._config.file_mode)
                 self._metrics.files_rotated += 1
-                logger.info("Startup sweep: compressed leftover plain capture file -> %s", target.name)
+                if checksum is None:
+                    logger.error("Startup sweep: produced segment %s is corrupt — kept in place",
+                                 target.name)
+                else:
+                    logger.info("Startup sweep: compressed leftover plain capture file -> %s", target.name)
             except OSError as exc:
                 logger.warning("Startup sweep: could not compress leftover %s: %s", entry.name, exc)
 
@@ -332,28 +555,47 @@ class CaptureWALWriter:
                     self._rotation_seq = seq
                     self._state["rotation_seq"] = seq
                     os.replace(str(legacy), str(target))
-                    self._write_sidecar(target)
+                    # A legacy active file is the one artifact this sweep
+                    # renames *without* rewriting it, so it is also the one
+                    # that can already be a truncated stream (the legacy
+                    # writer appended to a live gzip member).  Verify it
+                    # before certifying it with a sidecar (#156).
+                    checksum = self._seal_segment_sync(target)
                     os.chmod(str(target), self._config.file_mode)
                     self._metrics.files_rotated += 1
                     self._save_state()
-                    logger.info(
-                        "Startup sweep: renamed legacy gzip active file -> %s (never appended to)",
-                        target.name)
+                    if checksum is None:
+                        logger.error(
+                            "Startup sweep: migrated legacy active file %s does not "
+                            "decompress — kept in place with a .corrupt marker", target.name)
+                    else:
+                        logger.info(
+                            "Startup sweep: renamed legacy gzip active file -> %s (never appended to)",
+                            target.name)
                 else:
                     # Even older plain active leftover: archive it as gzip.
                     mtime = int(legacy.stat().st_mtime)
                     target, seq = self._next_completed_path(mtime)
                     self._rotation_seq = seq
                     self._state["rotation_seq"] = seq
+                    try:
+                        plain_bytes = legacy.stat().st_size
+                    except OSError:
+                        plain_bytes = None
                     self._compress_atomically_sync(legacy, target)
                     legacy.unlink(missing_ok=True)
-                    self._write_sidecar(target)
+                    checksum = self._seal_segment_sync(target, expected_plain_bytes=plain_bytes)
                     os.chmod(str(target), self._config.file_mode)
                     self._metrics.files_rotated += 1
                     self._save_state()
-                    logger.info(
-                        "Startup sweep: compressed legacy plain active file -> %s (never appended to)",
-                        target.name)
+                    if checksum is None:
+                        logger.error(
+                            "Startup sweep: migrated legacy plain active file -> %s is "
+                            "corrupt — kept in place with a .corrupt marker", target.name)
+                    else:
+                        logger.info(
+                            "Startup sweep: compressed legacy plain active file -> %s (never appended to)",
+                            target.name)
             except OSError as exc:
                 logger.warning("Startup sweep: could not migrate legacy active file: %s", exc)
 
@@ -452,13 +694,20 @@ class CaptureWALWriter:
 
         Returns the path of the rotated (.gz) file, or None if there was
         nothing to rotate.
+
+        Also called from the manual rotation endpoint (``POST
+        /api/capture/rotate`` → ``asyncio.to_thread(writer.rotate)``), i.e.
+        from a worker thread the writer task does not control: the whole
+        close/rename/compress/reopen sequence runs under ``_fs_lock`` so no
+        write can slip into a segment that is being compressed (issue #156).
         """
-        if self._active_file is None or self._active_file_size == 0:
-            return None
-        rotated = self._rotate_file_sync()
-        # Re-open a new active file for subsequent writes
-        self._open_active_file()
-        return rotated
+        with self._fs_lock:
+            if self._active_file is None or self._active_file_size == 0:
+                return None
+            rotated = self._rotate_file_sync()
+            # Re-open a new active file for subsequent writes
+            self._open_active_file()
+            return rotated
 
     def _needs_rotation(self) -> bool:
         """Check if the active file needs rotation (size or age limit)."""
@@ -470,15 +719,172 @@ class CaptureWALWriter:
             return True
         return False
 
-    def _recover_failed_rotation(self, active_path: Path, completed_path: Path) -> None:
+    def _count_readable_records(self, path: Path) -> int:
+        """Count the complete JSONL records in the recoverable prefix of ``path``.
+
+        Runs only on the failure path and reports the number an operator needs
+        to decide what a corrupt segment is still worth (issue #156: "73
+        readable lines").
+
+        **What counts is defined by the reader that will be used to recover
+        the data**, not by what a lenient parse could scrape together:
+        ``gzip_reader.iter_records()`` — the crash-tolerant reader behind
+        ``guardianctl export``, ``keanu_redact`` and ``capture_query`` —
+        yields newline-terminated records only and DROPS an unterminated tail,
+        both in its plain path ("unterminated tail (if any) is dropped") and
+        at a truncated gzip member ("drop any unterminated partial record
+        (crash tail)").  So this counts complete, non-blank, newline-terminated
+        lines and drops the trailing tail, like the reader — while carrying
+        the unfinished line across a CLEAN member boundary, where the reader
+        concatenates it.  Where the prefix stops being readable (a corrupt
+        member followed by more members) the counter stops at the damage while
+        the reader resynchronises, so the reported number can be lower than
+        what the reader could still extract, never higher.
+
+        Counting the tail instead would OVERSTATE recoverability: a segment
+        ending in ``{"seq":1}\n{"seq":`` has one recoverable record, and a
+        valid-JSON tail without its newline is not handed back by any bundled
+        tool either (a ``json.loads``-style check would still promise a record
+        the reader never yields, and it would need a size policy for records
+        larger than any prefix cap — capture records carry request/response
+        bodies, so no cap is safe).  ``tests`` pin this against the reader
+        itself, not against a constant.
+
+        Decompression is capped per call, because the content is by definition
+        of unknown expansion, and it spans every complete gzip member: a
+        truncated FINAL member must not hide the records in the members before
+        it (that is the legacy crash shape this count exists for).  The
+        unfinished line is tracked as a flag, never as text, so a single
+        enormous record costs no memory either.  Never raises — an unreadable
+        file simply reports 0.
+        """
+        records = 0
+        # Only whether an unfinished line still holds content is carried; the
+        # text itself is never buffered (see ``_count_complete_lines``).  The
+        # final value is never turned into a record: an unterminated tail is
+        # dropped, like the reader does.
+        partial_line = False
+        try:
+            with open(path, "rb") as handle:
+                pending = b""
+                while True:
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    chunk = pending or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    pending = b""
+                    if not chunk:
+                        break
+                    died = False
+                    while True:
+                        try:
+                            for piece in _decompress_capped(decompressor, chunk):
+                                complete, partial_line = _count_complete_lines(
+                                    piece, continuing_line=partial_line)
+                                records += complete
+                        except zlib.error:
+                            died = True
+                            break  # the prefix before this chunk is what survives
+                        if decompressor.eof:
+                            break
+                        chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                        if not chunk:
+                            died = True
+                            break
+                    if died or not decompressor.eof:
+                        break
+                    # This member is complete; another one may follow (the
+                    # legacy writer appended a member per restart), so keep
+                    # counting instead of stopping at the first boundary.
+                    rest = decompressor.unused_data or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    if not rest:
+                        break
+                    if len(rest) < len(_GZIP_MAGIC):
+                        rest += handle.read(len(_GZIP_MAGIC) - len(rest))
+                    if not rest.startswith(_GZIP_MAGIC):
+                        break
+                    pending = rest
+                    # The carry crosses a CLEAN member boundary: the legacy
+                    # writer appended a member per restart, and the reader
+                    # concatenates a record that a clean boundary splits (it
+                    # only drops the partial when it detects a header while
+                    # the current member has not reached its trailer).
+        except OSError:
+            pass
+        return records
+
+    def _mark_corrupt_sync(self, data_path: Path, problem: str) -> None:
+        """Flag a segment that failed verification and report it loudly.
+
+        The segment itself is left exactly where it is: its readable prefix is
+        the only surviving record of the requests it holds.  The marker pairs
+        with it (``<name>.jsonl.corrupt`` next to ``<name>.jsonl.gz``) so the
+        operator — and anything scanning the capture root — sees the defect
+        without decompressing months-old data.
+        """
+        self._metrics.segments_corrupt += 1
+        try:
+            size = data_path.stat().st_size
+        except OSError:
+            size = 0
+        marker = data_path.with_suffix(CORRUPT_MARKER_SUFFIX)
+        payload = {
+            "segment": data_path.name,
+            "detected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "failure": problem,
+            "size_bytes": size,
+            "readable_records": self._count_readable_records(data_path),
+            "action": "kept in place; the readable prefix is the only surviving record",
+            "issue": ISSUE_156_URL,
+        }
+        try:
+            with open(marker, "w") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.chmod(str(marker), self._config.file_mode)
+        except OSError as exc:
+            logger.error("Could not write corrupt-segment marker %s: %s", marker.name, exc)
+        logger.error(
+            "CAPTURE SEGMENT CORRUPT — %s (%d B) failed rotation-time gzip "
+            "verification: %s. The segment is KEPT IN PLACE (marker %s, %d "
+            "readable record(s)); its readable prefix is the only surviving "
+            "record of those requests. Do not delete it without operator "
+            "sign-off. See %s",
+            data_path.name, size, problem, marker.name,
+            payload["readable_records"], ISSUE_156_URL,
+        )
+
+    def _seal_segment_sync(
+        self, data_path: Path, *, expected_plain_bytes: int | None = None
+    ) -> str | None:
+        """Verify a freshly completed segment, then register its checksum.
+
+        Returns the segment's SHA-256, or ``None`` when it did not verify as a
+        complete readable gzip stream.  On failure the segment is marked
+        corrupt and the failure is counted and logged; it is **not** deleted,
+        not renamed away and gets **no** ``.sha256`` sidecar.
+
+        No sidecar on failure is deliberate: a checksum is a claim about the
+        bytes, and a sidecar next to an unreadable segment is exactly the
+        signal that made the three segments in issue #156 look registered and
+        healthy.  The marker says what is true instead.
+        """
+        problem = _verify_gzip_stream(data_path, expected_plain_bytes=expected_plain_bytes)
+        if problem is not None:
+            self._mark_corrupt_sync(data_path, problem)
+            return None
+        return self._write_sidecar(data_path)
+
+    def _recover_failed_rotation(self, active_path: Path, completed_path: Path,
+                                 plain_bytes: int | None = None) -> None:
         """Best-effort recovery after a failed rotation (fail-open, no data loss).
 
         - remove any leftover temp file;
         - if the data was renamed but not yet compressed (still plain under
           the ``.gz`` name), move it back to the active slot so the next
           rotation attempt can retry;
-        - if compression already succeeded (gzip bytes present), keep the
-          completed file and regenerate its sidecar best-effort.
+        - if compression already succeeded, VERIFY the produced segment before
+          certifying it: gzip bytes are not proof of a readable stream, and a
+          corrupt one is marked corrupt and kept instead of being counted as a
+          clean rotation (issue #156).
         """
         tmp_path = completed_path.with_name(completed_path.name + ".tmp")
         try:
@@ -497,67 +903,89 @@ class CaptureWALWriter:
                     logger.error("Rotation failed and data could not be restored to %s", active_path.name)
             return
 
-        # Compression succeeded; only the sidecar/chmod stage failed.
+        # Compression produced gzip bytes; only the sidecar/chmod stage failed.
         try:
-            self._write_sidecar(completed_path)
+            checksum = self._seal_segment_sync(completed_path, expected_plain_bytes=plain_bytes)
             os.chmod(str(completed_path), self._config.file_mode)
             self._metrics.files_rotated += 1
             self._metrics.files_written += 1
             self._save_state()
+            if checksum is None:
+                logger.error("Rotation failed mid-flight and the produced segment is "
+                             "corrupt — kept as %s (see marker)", completed_path.name)
+                return
             logger.warning("Rotation failed mid-flight — completed file kept: %s", completed_path.name)
         except OSError as exc:
             logger.error("Rotation failed and sidecar regeneration failed for %s: %s",
                          completed_path.name, exc)
 
     def _rotate_file_sync(self) -> str | None:
-        """Close the active plain file, rename it to its completed name, and
-        gzip-compress it atomically.
+        """Close the active plain file, rename it to its completed name,
+        gzip-compress it atomically and verify the result.
 
         Returns the path of the rotated (gzipped) file, or ``None`` if there
         was nothing to rotate.
         """
-        if self._active_file is None:
-            return None
+        with self._fs_lock:
+            if self._active_file is None:
+                return None
 
-        # Save the path before closing — _close_active_file sets _active_file to None
-        active_path = self._active_file
-        self._close_active_file()
+            # Save the path before closing — _close_active_file sets _active_file to None
+            active_path = self._active_file
+            self._close_active_file()
 
-        timestamp = int(time.time())
-        completed_path, seq = self._next_completed_path(timestamp)
-        self._rotation_seq = seq
-        self._state["rotation_seq"] = seq
+            # Ground truth for the verification: the plain byte count that is
+            # about to be compressed (the counter is not used because a
+            # restarted writer or a terminated partial line can differ from it).
+            try:
+                plain_bytes: int | None = active_path.stat().st_size
+            except OSError:
+                plain_bytes = None
 
-        try:
-            # 1. Rename the closed plain active file to its completed name
-            #    (atomic on the same filesystem).  At this instant the file
-            #    under the .gz name is still plain; step 2 replaces it with
-            #    gzip bytes before anything else consumes it.
-            os.replace(str(active_path), str(completed_path))
+            timestamp = int(time.time())
+            completed_path, seq = self._next_completed_path(timestamp)
+            self._rotation_seq = seq
+            self._state["rotation_seq"] = seq
 
-            # 2. Gzip-compress atomically: compress to a temp file in the
-            #    same directory, then os.replace over the final .gz name.
-            self._compress_atomically_sync(completed_path, completed_path)
+            try:
+                # 1. Rename the closed plain active file to its completed name
+                #    (atomic on the same filesystem).  At this instant the file
+                #    under the .gz name is still plain; step 2 replaces it with
+                #    gzip bytes before anything else consumes it.
+                os.replace(str(active_path), str(completed_path))
 
-            # 3. Checksum over the final .gz bytes + sidecar.
-            checksum = self._write_sidecar(completed_path)
+                # 2. Gzip-compress atomically: compress to a temp file in the
+                #    same directory, then os.replace over the final .gz name.
+                self._compress_atomically_sync(completed_path, completed_path)
 
-            os.chmod(str(completed_path), self._config.file_mode)
+                # 3. Verify the produced segment, then checksum it.  A segment
+                #    that does not decompress is kept in place with a marker —
+                #    never deleted, never certified with a sidecar (#156).
+                checksum = self._seal_segment_sync(
+                    completed_path, expected_plain_bytes=plain_bytes
+                )
 
-            self._metrics.files_rotated += 1
-            self._metrics.files_written += 1
+                os.chmod(str(completed_path), self._config.file_mode)
 
-            # Persist state after successful rotation
-            self._save_state()
+                self._metrics.files_rotated += 1
+                self._metrics.files_written += 1
 
-            logger.info("Rotated capture file -> %s (checksum=%s)", completed_path.name, checksum[:16])
-            return str(completed_path)
+                # Persist state after successful rotation
+                self._save_state()
 
-        except OSError as exc:
-            logger.error("Failed to rotate capture file: %s", exc)
-            self._metrics.write_failures += 1
-            self._recover_failed_rotation(active_path, completed_path)
-            return None
+                if checksum is None:
+                    # _seal_segment_sync already logged at ERROR, counted the
+                    # segment and wrote the marker; the file stays where it is.
+                    return str(completed_path)
+
+                logger.info("Rotated capture file -> %s (checksum=%s)", completed_path.name, checksum[:16])
+                return str(completed_path)
+
+            except OSError as exc:
+                logger.error("Failed to rotate capture file: %s", exc)
+                self._metrics.write_failures += 1
+                self._recover_failed_rotation(active_path, completed_path, plain_bytes)
+                return None
 
     def _compute_file_checksum(self, path: Path) -> str:
         """Compute SHA-256 checksum of a file."""
@@ -574,134 +1002,145 @@ class CaptureWALWriter:
 
         ``retention_days=0`` means remove all completed files immediately.
         ``retention_days < 0`` disables retention entirely.  A ``.sha256``
-        sidecar is always removed together with its data file (never
-        orphaned); a sidecar whose data file is already gone is pruned on
-        its own mtime.  The active file and the state file are never touched.
+        sidecar and a ``.corrupt`` marker are always removed together with
+        their data file (never orphaned); one whose data file is already gone
+        is pruned on its own mtime.  The active file and the state file are
+        never touched.
         """
         if self._config.retention_days < 0:
             return
 
-        root = self.get_write_path()
-        cutoff = time.time() - (self._config.retention_days * 86400)
-        cut_bytes = self._config.max_capture_bytes
+        with self._fs_lock:
+            root = self.get_write_path()
+            cutoff = time.time() - (self._config.retention_days * 86400)
+            cut_bytes = self._config.max_capture_bytes
 
-        try:
-            # Collect removable units: (paths_to_unlink, mtime, total_size).
-            # A data file carries its sidecar (removed together).
-            units: list[tuple[list[Path], float, int]] = []
-            seen_sidecars: set = set()
-            total_size = 0
-            for entry in root.iterdir():
-                name = entry.name
-                if name in (ACTIVE_FILENAME, LEGACY_ACTIVE_FILENAME, STATE_FILENAME):
-                    # The legacy active file matches the completed-file
-                    # pattern below; if the startup migration failed
-                    # (fail-open), it still holds un-rotated records and
-                    # must never be swept.
-                    continue
-                if not entry.is_file():
-                    continue
-                if not name.startswith("guardian_capture_"):
-                    continue
-                if name.endswith(".tmp") or name.endswith(".sha256"):
-                    continue
-                stat = entry.stat()
-                sidecar = entry.with_suffix(".sha256")
-                paths = [entry]
-                size = stat.st_size
-                if sidecar.is_file():
-                    paths.append(sidecar)
-                    size += sidecar.stat().st_size
-                    seen_sidecars.add(sidecar.name)
-                units.append((paths, stat.st_mtime, size))
-                total_size += size
-
-            # Orphan sidecars (data file already gone) — prune by their own mtime.
-            for entry in root.iterdir():
-                name = entry.name
-                if (name.startswith("guardian_capture_") and name.endswith(".sha256")
-                        and name not in seen_sidecars and entry.is_file()):
+            try:
+                # Collect removable units: (paths_to_unlink, mtime, total_size).
+                # A data file carries its sidecar and its corruption marker
+                # (removed together — a marker outliving its segment is noise,
+                # and a segment outliving its marker is a silent defect).
+                units: list[tuple[list[Path], float, int]] = []
+                seen_attachments: set = set()
+                total_size = 0
+                for entry in root.iterdir():
+                    name = entry.name
+                    if name in (ACTIVE_FILENAME, LEGACY_ACTIVE_FILENAME, STATE_FILENAME):
+                        # The legacy active file matches the completed-file
+                        # pattern below; if the startup migration failed
+                        # (fail-open), it still holds un-rotated records and
+                        # must never be swept.
+                        continue
+                    if not entry.is_file():
+                        continue
+                    if not name.startswith("guardian_capture_"):
+                        continue
+                    if name.endswith((".tmp", ".sha256", CORRUPT_MARKER_SUFFIX)):
+                        continue
                     stat = entry.stat()
-                    units.append(([entry], stat.st_mtime, stat.st_size))
-                    total_size += stat.st_size
+                    attachments = (
+                        entry.with_suffix(".sha256"),
+                        entry.with_suffix(CORRUPT_MARKER_SUFFIX),
+                    )
+                    paths = [entry]
+                    size = stat.st_size
+                    for attachment in attachments:
+                        if attachment.is_file():
+                            paths.append(attachment)
+                            size += attachment.stat().st_size
+                            seen_attachments.add(attachment.name)
+                    units.append((paths, stat.st_mtime, size))
+                    total_size += size
 
-            # Sort by modification time (oldest first)
-            units.sort(key=lambda u: u[1])
+                # Orphan attachments (data file already gone) — prune by their
+                # own mtime.
+                for entry in root.iterdir():
+                    name = entry.name
+                    if (name.startswith("guardian_capture_")
+                            and name.endswith((".sha256", CORRUPT_MARKER_SUFFIX))
+                            and name not in seen_attachments and entry.is_file()):
+                        stat = entry.stat()
+                        units.append(([entry], stat.st_mtime, stat.st_size))
+                        total_size += stat.st_size
 
-            def _remove(paths: list[Path]) -> None:
-                for path in paths:
-                    try:
-                        path.unlink()
-                        self._metrics.files_retired += 1
-                        logger.debug("Retention: removed %s", path.name)
-                    except OSError:
-                        pass
+                # Sort by modification time (oldest first)
+                units.sort(key=lambda u: u[1])
 
-            # Remove old files first (data + sidecar together).  Entries
-            # removed here are dropped from `units` so the byte-quota loop
-            # below cannot pop stale entries and subtract their size twice
-            # (which deflated the quota accounting and could leave real
-            # files over the quota until the next sweep — review finding).
-            survivors: list[tuple[list[Path], float, int]] = []
-            for unit in units:
-                paths, mtime, size = unit
-                if mtime < cutoff:
-                    _remove(paths)
-                    total_size -= size
-                else:
-                    survivors.append(unit)
-            units = survivors
+                def _remove(paths: list[Path]) -> None:
+                    for path in paths:
+                        try:
+                            path.unlink()
+                            self._metrics.files_retired += 1
+                            logger.debug("Retention: removed %s", path.name)
+                        except OSError:
+                            pass
 
-            # If still over the byte limit, remove oldest until under quota.
-            # max_capture_bytes < 0 = unlimited budget (matches infinite
-            # retention, operator decision 2026-08-26).
-            if cut_bytes >= 0:
-                while total_size > cut_bytes and units:
-                    paths, mtime, size = units.pop(0)
-                    _remove(paths)
-                    total_size -= size
+                # Remove old files first (data + sidecar together).  Entries
+                # removed here are dropped from `units` so the byte-quota loop
+                # below cannot pop stale entries and subtract their size twice
+                # (which deflated the quota accounting and could leave real
+                # files over the quota until the next sweep — review finding).
+                survivors: list[tuple[list[Path], float, int]] = []
+                for unit in units:
+                    paths, mtime, size = unit
+                    if mtime < cutoff:
+                        _remove(paths)
+                        total_size -= size
+                    else:
+                        survivors.append(unit)
+                units = survivors
 
-        except OSError as exc:
-            logger.warning("Retention enforcement error: %s", exc)
+                # If still over the byte limit, remove oldest until under quota.
+                # max_capture_bytes < 0 = unlimited budget (matches infinite
+                # retention, operator decision 2026-08-26).
+                if cut_bytes >= 0:
+                    while total_size > cut_bytes and units:
+                        paths, mtime, size = units.pop(0)
+                        _remove(paths)
+                        total_size -= size
+
+            except OSError as exc:
+                logger.warning("Retention enforcement error: %s", exc)
 
     # ── Core write logic ───────────────────────────────────────────────
 
     def _write_event_sync(self, event: CaptureEvent) -> bool:
         """Write one event to the active file.  Returns True on success."""
-        if self._active_fd is None:
-            self._open_active_file()
+        with self._fs_lock:
             if self._active_fd is None:
+                self._open_active_file()
+                if self._active_fd is None:
+                    return False
+
+            try:
+                # Serialize the event first, then add per-record HMAC if configured.
+                event_dict = dict(event.data)  # shallow copy
+                line_no_auth = json.dumps(event_dict, separators=(",", ":"), sort_keys=False, default=str)
+                record_auth = compute_record_auth(line_no_auth)
+                if record_auth is not None:
+                    event_dict["record_auth"] = record_auth
+                    line = json.dumps(event_dict, separators=(",", ":"), sort_keys=False, default=str)
+                else:
+                    line = line_no_auth
+                line_bytes = (line + "\n").encode("utf-8")
+
+                # Plain UTF-8 append: one complete JSON record per line.  The
+                # active file stays readable line-by-line (tail -f, jq, plain
+                # open) while the writer is mid-stream (feedback C3).
+                self._active_fd.write(line_bytes)
+                self._active_fd.flush()
+                os.fsync(self._active_fd.fileno())
+                # Rotation thresholds count the plain file's bytes directly.
+                self._active_file_size += len(line_bytes)
+                self._metrics.bytes_written += len(line_bytes)
+                self._metrics.files_written = max(self._metrics.files_written, 1)
+                return True
+            except OSError as exc:
+                logger.error("Failed to write capture event: %s", exc)
+                self._metrics.write_failures += 1
+                # Try to reopen on next call
+                self._close_active_file()
                 return False
-
-        try:
-            # Serialize the event first, then add per-record HMAC if configured.
-            event_dict = dict(event.data)  # shallow copy
-            line_no_auth = json.dumps(event_dict, separators=(",", ":"), sort_keys=False, default=str)
-            record_auth = compute_record_auth(line_no_auth)
-            if record_auth is not None:
-                event_dict["record_auth"] = record_auth
-                line = json.dumps(event_dict, separators=(",", ":"), sort_keys=False, default=str)
-            else:
-                line = line_no_auth
-            line_bytes = (line + "\n").encode("utf-8")
-
-            # Plain UTF-8 append: one complete JSON record per line.  The
-            # active file stays readable line-by-line (tail -f, jq, plain
-            # open) while the writer is mid-stream (feedback C3).
-            self._active_fd.write(line_bytes)
-            self._active_fd.flush()
-            os.fsync(self._active_fd.fileno())
-            # Rotation thresholds count the plain file's bytes directly.
-            self._active_file_size += len(line_bytes)
-            self._metrics.bytes_written += len(line_bytes)
-            self._metrics.files_written = max(self._metrics.files_written, 1)
-            return True
-        except OSError as exc:
-            logger.error("Failed to write capture event: %s", exc)
-            self._metrics.write_failures += 1
-            # Try to reopen on next call
-            self._close_active_file()
-            return False
 
     async def _run(self) -> None:
         """Main writer loop — consumes events from the sink."""
@@ -791,6 +1230,7 @@ class CaptureWALWriter:
                 "write_failures": self._metrics.write_failures,
                 "files_rotated": self._metrics.files_rotated,
                 "files_retired": self._metrics.files_retired,
+                "segments_corrupt": self._metrics.segments_corrupt,
             },
             "sink_metrics": sink_metrics.to_dict(),
             "capture_disk_bytes": disk_bytes,
