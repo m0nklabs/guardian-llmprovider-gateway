@@ -156,6 +156,21 @@ def template_unit_name(unit: str) -> str | None:
     return f"{prefix}@{suffix}"
 
 
+def _is_empty_unit_file(path: pathlib.Path) -> bool:
+    """True when *path* is a zero-byte unit file.
+
+    ``systemd.unit(5)``: "If a unit file is empty (i.e. has the file size 0) or
+    is symlinked to /dev/null, its configuration will not be loaded and it
+    appears with a load state of ``masked``".  A zero-byte file is therefore
+    the same skip as a /dev/null symlink — a privileged action on it can only
+    fail (start) or do nothing (stop).
+    """
+    try:
+        return path.stat().st_size == 0
+    except OSError:
+        return False
+
+
 def _probe_unit_file(candidate: pathlib.Path) -> HostUnit | None:
     """Classify one candidate path, or ``None`` when nothing is there.
 
@@ -171,10 +186,14 @@ def _probe_unit_file(candidate: pathlib.Path) -> HostUnit | None:
             return HostUnit(name=candidate.name, state="unreadable", path=candidate)
         if target == pathlib.Path(os.devnull):
             return HostUnit(name=candidate.name, state="masked", path=candidate)
-        if target.exists():
-            return HostUnit(name=candidate.name, state="found", path=candidate)
-        return None  # dangling symlink: nothing loadable here
+        if not target.exists():
+            return None  # dangling symlink: nothing loadable here
+        if _is_empty_unit_file(target):
+            return HostUnit(name=candidate.name, state="masked", path=candidate)
+        return HostUnit(name=candidate.name, state="found", path=candidate)
     if candidate.is_file():
+        if _is_empty_unit_file(candidate):
+            return HostUnit(name=candidate.name, state="masked", path=candidate)
         return HostUnit(name=candidate.name, state="found", path=candidate)
     return None
 
@@ -188,8 +207,9 @@ def lookup_host_unit(raw_name, search_paths=None) -> HostUnit:
       A template instance (``worker@blue.service`` with only ``worker@.service``
       on disk) also counts: systemd resolves it, so the instance name is what
       gets acted on.
-    * ``masked`` — a symlink to ``/dev/null``.  The unit is *known* to systemd
-      but deliberately disabled, so starting it can only fail; stopping it is a
+    * ``masked`` — a symlink to ``/dev/null`` **or a zero-byte unit file**;
+      systemd reports both as ``masked``.  The unit is *known* to systemd but
+      deliberately disabled, so starting it can only fail; stopping it is a
       no-op.  Reported separately so the log can say which it was.
     * ``missing`` — nothing in the load path: ``systemctl`` would answer
       ``not-found``.  This is the case that must never become a privileged call.

@@ -432,6 +432,55 @@ def test_template_lookup_is_reported_as_found(tmp_path):
     assert unit.path == directory / "worker@.service"
 
 
+def test_zero_byte_unit_file_is_masked(tmp_path):
+    """PR #161 review finding 4: an empty unit file loads as `masked`."""
+    directory = unit_tree(tmp_path)
+    (directory / "empty.service").write_text("")
+
+    unit = scheduler_manager.lookup_host_unit("empty", [directory])
+
+    assert unit.state == "masked"
+    assert unit.name == "empty.service"
+
+
+def test_symlink_to_a_zero_byte_unit_file_is_masked(tmp_path):
+    directory = unit_tree(tmp_path)
+    (directory / "hollow.service").write_text("")
+    (directory / "via-empty.service").symlink_to(directory / "hollow.service")
+
+    unit = scheduler_manager.lookup_host_unit("via-empty", [directory])
+
+    assert unit.state == "masked"
+    assert unit.name == "via-empty.service"
+
+
+@pytest.mark.parametrize("shape", ["empty-file", "symlink-to-empty"])
+async def test_masked_by_emptiness_never_reaches_the_executor(
+    monkeypatch, tmp_path, caplog, shape
+):
+    directory = unit_tree(tmp_path)
+    if shape == "empty-file":
+        (directory / "hollow.service").write_text("")
+    else:
+        (directory / "target.service").write_text("")
+        (directory / "hollow.service").symlink_to(directory / "target.service")
+    config = write_config(
+        tmp_path,
+        base_document(services_to_stop=["hollow"], services_control={"enabled": True}),
+    )
+    recorder = Recorder()
+    manager = build_manager(
+        monkeypatch, config, runner=recorder, search_paths=[directory]
+    )
+    caplog.set_level(logging.WARNING, logger="Scheduler")
+
+    await manager.enter_maintenance_mode()
+
+    assert recorder.calls == []
+    skips = [r.getMessage() for r in caplog.records if "skipping" in r.getMessage().lower()]
+    assert skips and "masked" in skips[0]
+
+
 def test_template_name_of_a_plain_or_template_unit_is_none():
     assert scheduler_manager.template_unit_name("worker@blue.service") == "worker@.service"
     assert scheduler_manager.template_unit_name("worker@.service") is None
