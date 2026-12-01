@@ -571,9 +571,14 @@ class TestC3PlainActiveFile:
         """The active file must not start with the gzip magic bytes."""
         await writer.start()
         sink.try_put(CaptureEvent(data={"seq": 0}))
-        await asyncio.sleep(0.1)
-
         active = tmp_capture_root / ACTIVE_FILENAME
+        # Wait for the writer to fsync the record instead of betting 100 ms:
+        # the open+write+fsync of that one record is a thread hop away, and a
+        # loaded runner loses that bet (same family as #122/#137).
+        await _wait_for_records(
+            writer, active, '"seq":0', message="the record to be fsynced and accounted"
+        )
+
         assert active.exists()
         assert active.read_bytes()[:2] != b"\x1f\x8b"
         assert active.suffix == ".jsonl"
@@ -586,21 +591,31 @@ class TestC3PlainActiveFile:
         small = replace(config, max_file_bytes=200)
         writer = CaptureWALWriter(sink, small)
         await writer.start()
+        root = Path(small.capture_root)
         for i in range(20):
             sink.try_put(CaptureEvent(data={"seq": i, "data": "x" * 40}))
-        # Drain deterministically instead of sleep-timing: stop() waits for the
-        # writer task, which consumes the queue and applies the size-rotation
-        # check on every write — a fixed sleep flakes on a loaded CI runner.
+        # Observe the rotation while the writer runs.  Asserting on whatever
+        # stop()'s drain leaves behind measured a file this test does not own:
+        # the drain writes without a size check (one final rotation at exit),
+        # so the leftover active file's size says nothing about the threshold.
+        await _wait_until(
+            lambda: bool(list(root.glob("guardian_capture_*.jsonl.gz"))),
+            message="the plain-byte threshold to trigger a rotation",
+        )
         await writer.stop()
 
-        root = Path(small.capture_root)
-        active = root / ACTIVE_FILENAME
-        # The remaining active file must be under the threshold; the rest
-        # was rotated out into gzip files.
-        if active.exists():
-            assert active.stat().st_size < 200 + 200  # at most one record over
+        # Every rotated segment holds at least max_file_bytes of PLAIN records:
+        # the threshold is crossed by the write that triggers the rotation.
+        # The gzip bytes of these records are far below 200, so a threshold
+        # compared against the compressed size could never fire at all.
         rotated = list(root.glob("guardian_capture_*.jsonl.gz"))
-        assert len(rotated) >= 1, "plain-byte threshold should have triggered rotation"
+        assert rotated, "plain-byte threshold should have triggered rotation"
+        for segment in rotated:
+            plain_bytes = len(gzip.decompress(segment.read_bytes()))
+            assert plain_bytes >= small.max_file_bytes, (
+                f"{segment.name} holds {plain_bytes} plain bytes, below the "
+                f"{small.max_file_bytes} B threshold — rotation must count plain bytes"
+            )
 
 
 class TestWALWriterRotation:
@@ -689,10 +704,12 @@ class TestWALWriterRotation:
         """Active file should not have the completed pattern."""
         await writer.start()
         sink.try_put(CaptureEvent(data={"test": "active"}))
-        await asyncio.sleep(0.1)
 
         root = Path(config.capture_root)
         active = root / ACTIVE_FILENAME
+        await _wait_for_records(
+            writer, active, '"test":"active"', message="the record to be fsynced and accounted"
+        )
         assert active.exists()
 
         # No completed files yet (no rotation) — the active file does not
@@ -874,10 +891,12 @@ class TestWALWriterRetention:
         writer = CaptureWALWriter(sink, replace(config, retention_days=0))
         await writer.start()
         sink.try_put(CaptureEvent(data={"seq": 0}))
-        await asyncio.sleep(0.2)
+        active = tmp_capture_root / ACTIVE_FILENAME
+        await _wait_for_records(
+            writer, active, '"seq":0', message="the record to be fsynced and accounted"
+        )
         writer._save_state()  # ensure the state file exists
 
-        active = tmp_capture_root / ACTIVE_FILENAME
         state = tmp_capture_root / STATE_FILENAME
         assert active.exists() and state.exists()
 
@@ -923,7 +942,20 @@ class TestWALWriterRetention:
 
     @pytest.mark.asyncio
     async def test_byte_quota_enforced(self, config, sink, tmp_capture_root):
-        """Files should be removed when disk quota is exceeded."""
+        """Rotated segments are deleted when the byte quota is exceeded.
+
+        The quota is asserted on the completed files retention owns — the
+        rotated ``*.jsonl.gz`` segments plus their ``.sha256`` sidecars — and
+        never on the whole capture root. The active WAL is deliberately
+        excluded: retention never deletes it (by design), and its size is
+        decided by how much of the batch reached the last rotation check,
+        which this test does not control. On a loaded runner ``stop()`` can
+        also cancel the shutdown drain at its 10 s bound and leave the entire
+        tail in the active file, so the old whole-root total measured the sink
+        backlog rather than retention — ``assert 6735 <= 1500`` on
+        ``origin/main`` (issue #155), where 6735 B is exactly the byte length
+        of the first 95 records of this payload.
+        """
         # Set a small max_capture_bytes
         small_config = replace(config,
             max_capture_bytes=500,  # Very small
@@ -932,31 +964,79 @@ class TestWALWriterRetention:
         writer = CaptureWALWriter(sink, small_config)
         await writer.start()
 
-        # Write and rotate files. Drain deterministically via stop() (the
-        # writer task applies size-rotation checks on every write) instead of
-        # sleep-timing, which flakes on a loaded CI runner.
-        for i in range(200):
-            sink.try_put(CaptureEvent(data={"seq": i, "data": "x" * 50}))
-        # Stop first: retention runs INSIDE the writer loop in production
-        # (never concurrently with rotation), so the manual sweep must not
-        # race an in-flight rotation either.
+        root = Path(config.capture_root)
+        active = root / ACTIVE_FILENAME
+        # Cut the segments through the real writer API (wait for the batch to
+        # be fsynced, then rotate) so both the number and the payload of the
+        # completed files are fixed by this test.  A batch of 10 records stays
+        # under max_file_bytes=1024, so the writer's own size-rotation cannot
+        # fire and split one batch across two segments.
+        batch_size = 10
+        batches = 5
+        for batch in range(batches):
+            first_seq = batch * batch_size
+            last_seq = first_seq + batch_size - 1
+            for seq in range(first_seq, last_seq + 1):
+                sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 50}))
+            await _wait_for_records(
+                writer,
+                active,
+                f'"seq":{last_seq}',
+                message=f"batch {batch} to be fsynced and accounted before rotating",
+            )
+            assert writer.rotate() is not None, f"batch {batch} produced no completed segment"
+
+        # Stop before sweeping: retention runs INSIDE the writer loop in
+        # production (never concurrently with rotation), so the manual sweep
+        # must not race an in-flight rotation either.
         await writer.stop()
+
+        def completed_segments() -> list[Path]:
+            """Rotated data files — the units retention accounts for."""
+            return sorted(root.glob("guardian_capture_*.jsonl.gz"))
+
+        def completed_bytes() -> int:
+            """Bytes retention counts: each segment plus its sidecar.
+
+            Sidecar naming: "<data>.jsonl.sha256" for data "<name>.jsonl.gz",
+            i.e. the sidecar is data_path.with_suffix(".sha256").
+            """
+            return sum(
+                f.stat().st_size
+                for data_file in completed_segments()
+                for f in (data_file, data_file.with_suffix(".sha256"))
+                if f.is_file()
+            )
+
+        segments_before = completed_segments()
+        bytes_before = completed_bytes()
+        assert len(segments_before) == batches, (
+            f"precondition: {batches} rotated segments expected, "
+            f"found {[f.name for f in segments_before]}"
+        )
+        assert bytes_before > small_config.max_capture_bytes, (
+            f"precondition: rotated segments ({bytes_before} B) must exceed the "
+            f"{small_config.max_capture_bytes} B quota, otherwise the sweep below proves nothing"
+        )
 
         # Trigger retention manually (the writer checks every 60s, too slow for tests)
         writer._enforce_retention_sync()
 
-        # Check disk usage is within a reasonable multiple of quota
-        disk_bytes = sum(f.stat().st_size for f in tmp_capture_root.rglob("*") if f.is_file())
-        assert disk_bytes <= small_config.max_capture_bytes * 3  # Allow some slack for overhead
+        segments_after = completed_segments()
+        bytes_after = completed_bytes()
+        assert bytes_after <= small_config.max_capture_bytes, (
+            f"retention must prune rotated segments back to the quota: "
+            f"{bytes_after} B > {small_config.max_capture_bytes} B"
+        )
+        assert len(segments_after) < len(segments_before), (
+            "retention must delete rotated segments when the quota is exceeded, "
+            f"but {len(segments_after)} of {len(segments_before)} survived"
+        )
 
         # No orphaned sidecars may remain after quota pruning.
-        # Sidecar naming: "<data>.jsonl.sha256" for data "<name>.jsonl.gz",
-        # i.e. the sidecar is data_path.with_suffix(".sha256").
         for sidecar in tmp_capture_root.glob("*.sha256"):
             data_file = sidecar.with_suffix(".gz")
             assert data_file.exists(), f"orphan sidecar after retention: {sidecar.name}"
-
-        await writer.stop()
 
 
 class TestWALWriterPartialLineRecovery:

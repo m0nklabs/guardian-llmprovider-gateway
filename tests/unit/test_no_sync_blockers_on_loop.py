@@ -109,11 +109,6 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "get_proxy_listener_info",
         "subprocess.run",
     ): "ss probe — every async call site offloads via asyncio.to_thread",
-    (
-        "app/scheduler/manager.py",
-        "manage_service",
-        "subprocess.run",
-    ): "sudo systemctl — async enter/exit_maintenance_mode offload via to_thread",
 }
 
 
