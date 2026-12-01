@@ -1820,6 +1820,27 @@ class TestGzipVerification:
         assert problem is not None
         assert problem.startswith("unreadable")
 
+    def test_multi_member_stream_verifies(self, tmp_path):
+        """Concatenated gzip members are valid gzip and must not be flagged.
+
+        The previous stream-gzip writer appended a fresh member on every
+        restart, so a migrated legacy file is legitimately multi-member.
+        """
+        payload_a = b'{"seq": 1}\n'
+        payload_b = b'{"seq": 2}\n'
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(gzip.compress(payload_a) + gzip.compress(payload_b))
+        assert _verify_gzip_stream(segment) is None
+        assert _verify_gzip_stream(segment, expected_plain_bytes=len(payload_a + payload_b)) is None
+
+    def test_truncated_final_member_is_rejected(self, tmp_path):
+        """A multi-member artifact whose LAST member is cut is still corrupt."""
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(gzip.compress(b'{"seq": 1}\n') + _truncated_gzip_bytes(b'{"seq": 2}\n'))
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert "truncated" in problem and "member 2" in problem
+
     def test_short_payload_is_rejected_though_the_stream_is_valid(self, tmp_path):
         """The decisive case: a *self-consistent* stream of the wrong length.
 
@@ -2130,6 +2151,37 @@ class TestStartupSweepIntegrity:
         assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 1
         errors = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR]
         assert any("CAPTURE SEGMENT CORRUPT" in message for message in errors), caplog.text
+
+    @pytest.mark.asyncio
+    async def test_multi_member_legacy_active_file_migrates_as_healthy(
+        self, config, tmp_capture_root, caplog
+    ):
+        """A valid multi-member legacy file keeps its sidecar and is not flagged.
+
+        This is the false positive the verifier must not produce: the legacy
+        writer appended a fresh gzip member per restart, and concatenated
+        members are valid gzip (RFC 1952).
+        """
+        legacy = tmp_capture_root / LEGACY_ACTIVE_FILENAME
+        legacy.write_bytes(
+            gzip.compress(b'{"seq": 0}\n') + gzip.compress(b'{"seq": 1}\n')
+        )
+
+        sink = CaptureSink(max_pending_events=config.max_pending_events)
+        writer = CaptureWALWriter(sink, config)
+        with caplog.at_level(logging.ERROR):
+            await writer.start()
+            await writer.stop()
+
+        migrated = list(tmp_capture_root.glob(SEGMENT_GLOB))
+        assert len(migrated) == 1
+        segment = migrated[0]
+        assert segment.with_suffix(".sha256").exists(), "a healthy artifact keeps its sidecar"
+        assert not _corrupt_marker_for(segment).exists(), "a valid multi-member file is not corrupt"
+        assert writer.snapshot()["writer_metrics"]["segments_corrupt"] == 0
+        with gzip.open(str(segment), "rt", encoding="utf-8") as handle:
+            assert [json.loads(line)["seq"] for line in handle if line.strip()] == [0, 1]
+        assert not [rec for rec in caplog.records if "CORRUPT" in rec.getMessage()]
 
     @pytest.mark.asyncio
     async def test_sweep_does_not_compress_a_corrupt_marker(self, config, tmp_capture_root):

@@ -94,45 +94,71 @@ def _is_gzip_file(path: Path) -> bool:
 
 
 def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) -> str | None:
-    """Verify that ``path`` is ONE complete, readable gzip stream.
+    """Verify that ``path`` is a complete, readable gzip stream.
 
-    Returns ``None`` when the whole artifact decompresses: gzip header, every
-    deflate block and the trailing CRC-32/ISIZE (zlib checks both when it
-    reaches the end of the stream, exactly like ``gzip -t``).  Otherwise
-    returns a short reason a log line and a marker can carry.
+    Every member must decompress to its trailer: gzip header, every deflate
+    block, and the trailing CRC-32/ISIZE that zlib checks when it reaches the
+    end of a stream — the same acceptance rule as ``gzip -t``.  Concatenated
+    members are valid gzip (RFC 1952) and are read transparently, because the
+    previous stream-gzip writer appended a fresh member on every restart
+    (``_open_active_file``: "a pre-existing file (restart) gets a fresh gzip
+    member, which is valid multi-member gzip"); such a file is a legitimate
+    artifact and must not be flagged.
+
+    Returns ``None`` when the whole artifact is readable, otherwise a short
+    reason a log line and a marker can carry.
 
     ``expected_plain_bytes`` closes the one hole a decompress alone cannot:
     a compressor that read a short source produces a *self-consistent* stream
     whose payload is simply wrong (no CRC failure, ``eof`` reached, no
-    exception), so a stream that decodes cleanly but is shorter than the plain
-    segment it came from is reported instead of being blessed.
+    exception), so a stream that decodes cleanly but is not the size of the
+    plain segment it came from is reported instead of being blessed.
     """
-    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
     payload_bytes = 0
+    members = 0
     try:
         with open(path, "rb") as handle:
             header = handle.read(len(_GZIP_MAGIC))
             if header != _GZIP_MAGIC:
                 return f"not gzip: starts with {header!r}, not the gzip magic bytes"
             handle.seek(0)
-            while not decompressor.eof:
-                chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+            pending = b""
+            while True:
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                member_payload = 0
+                chunk = pending or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                pending = b""
                 if not chunk:
                     break
-                payload_bytes += len(decompressor.decompress(chunk))
-            if not decompressor.eof:
-                return (
-                    f"truncated deflate stream: no gzip trailer after "
-                    f"{payload_bytes} decompressed bytes"
-                )
-            trailing = len(decompressor.unused_data) + len(handle.read())
+                while True:
+                    member_payload += len(decompressor.decompress(chunk))
+                    if decompressor.eof:
+                        break
+                    chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    if not chunk:
+                        return (
+                            f"truncated deflate stream: member {members + 1} has no "
+                            f"gzip trailer after "
+                            f"{payload_bytes + member_payload} decompressed bytes"
+                        )
+                payload_bytes += member_payload
+                members += 1
+                # Either the tail of this read belongs to the next member, or
+                # the next read starts on a member boundary.
+                rest = decompressor.unused_data or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                if not rest:
+                    break
+                if not rest.startswith(_GZIP_MAGIC):
+                    return (
+                        f"{len(rest)} unexpected bytes after the gzip trailer "
+                        f"of member {members}"
+                    )
+                pending = rest
     except zlib.error as exc:  # invalid block type, bad CRC, not gzip, …
         return f"invalid gzip stream: {exc}"
     except OSError as exc:
         return f"unreadable: {exc.strerror or exc}"
 
-    if trailing:
-        return f"{trailing} unexpected bytes after the gzip trailer"
     if expected_plain_bytes is not None and payload_bytes != expected_plain_bytes:
         return (
             f"decompressed payload is {payload_bytes} B but the plain segment "
