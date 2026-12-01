@@ -44,6 +44,12 @@ DEFAULT_QUEUE_MAX_DEPTH = 32
 #: Cancel reason recorded when a queued request exceeds its wait budget.
 QUEUE_TIMEOUT_REASON = "queue_timeout"
 
+#: Cancel reason recorded when the shutdown drain cancels a request that is
+#: still *waiting* (``app/proxy/drain.py``, ``DRAIN_QUEUED_REASON``).  Such a
+#: request produced nothing, so the client is asked to retry rather than told
+#: its request was cancelled.
+QUEUE_DRAIN_REASON = "shutdown"
+
 
 def _normalize_queue_timeout(queue_timeout: object) -> float:
     """Return the enforced queue wait budget in seconds.
@@ -116,6 +122,20 @@ class QueueRequestCancelled(Exception):
     def __init__(self, request_id: str, reason: str = "cancelled"):
         super().__init__(f"request {request_id} was cancelled: {reason}")
         self.request_id = request_id
+        self.reason = reason
+
+
+class QueueDraining(Exception):
+    """Raised when a submission arrives after the shutdown drain has begun.
+
+    Distinct from :class:`QueueDepthExceeded` on purpose: the queue is not full
+    (it is being emptied), and the right answer to the client is "retry after the
+    restart", not "the queue is at its bound" — the HTTP layer turns this into
+    ``503 shutting_down`` with ``Retry-After`` (``app/proxy/admission.py``).
+    """
+
+    def __init__(self, reason: str = QUEUE_DRAIN_REASON):
+        super().__init__(f"queue refuses submissions during shutdown ({reason})")
         self.reason = reason
 
 
@@ -209,6 +229,9 @@ class InferenceQueue:
         self._total_cancelled = 0
         self._total_failed = 0
         self._total_expired = 0
+        #: Set by :meth:`begin_drain`; from then on submissions are refused and
+        #: no waiting entry may acquire a slot (see ``app/proxy/drain.py``).
+        self._draining = False
 
     @property
     def active_count(self) -> int:
@@ -222,6 +245,11 @@ class InferenceQueue:
     def queue_timeout_enforced(self) -> bool:
         """Whether the configured wait budget is actually enforced."""
         return self.queue_timeout > 0
+
+    @property
+    def draining(self) -> bool:
+        """Whether a shutdown drain has begun (no new work is admitted)."""
+        return self._draining
 
     def _signal_change(self) -> None:
         current = self._change_event
@@ -300,6 +328,11 @@ class InferenceQueue:
         if normalized_owner_id is None:
             raise ValueError("authenticated owner_id required for queue submission")
 
+        # Graceful shutdown: the queue is being emptied, not filled.  Refused
+        # before an entry is registered, so the client can retry cleanly.
+        if self._draining:
+            raise QueueDraining()
+
         if self.max_queue_depth is None:
             raise QueueDepthExceeded(
                 max_queue_depth=None,
@@ -354,6 +387,14 @@ class InferenceQueue:
             if entry.cancel_event.is_set():
                 self.cancel(request_id, reason=entry.cancel_reason or "cancelled")
                 raise QueueRequestCancelled(request_id, entry.cancel_reason or "cancelled")
+
+            # Graceful shutdown: a waiting request must never take a slot after
+            # the drain began (that would start new backend work during a
+            # restart).  ``begin_drain`` already cancelled every waiting entry;
+            # this covers the racing submission.
+            if self._draining and entry.status == "queued":
+                self.cancel(request_id, reason=QUEUE_DRAIN_REASON)
+                raise QueueRequestCancelled(request_id, QUEUE_DRAIN_REASON)
 
             # Wait budget: a live connection does not buy an unbounded wait, and
             # an elapsed budget wins over a slot that frees at the same instant.
@@ -503,6 +544,55 @@ class InferenceQueue:
         """Legacy alias for ``finish(..., outcome='completed')``."""
         return self.finish(request_id, outcome="completed")
 
+    # ── Graceful shutdown (app/proxy/drain.py) ─────────────────────────
+
+    def begin_drain(self, reason: str = QUEUE_DRAIN_REASON) -> int:
+        """Refuse new submissions and cancel every *waiting* request.
+
+        Returns the number of requests shed.  Idempotent: a second call cancels
+        nothing more (the waiting list is already empty) and keeps the flag set —
+        a drain is one-way, there is no "undrain" (the process is restarting).
+        """
+        self._draining = True
+        shed = 0
+        for request_id in list(self._waiting):
+            snapshot = self.get_request_status(request_id)
+            cancelled = self.cancel(
+                request_id,
+                reason=reason,
+                detail="the gateway is shutting down; retry after the restart",
+            )
+            if cancelled is not None:
+                shed += 1
+                logger.info(
+                    "🚧 [%s] Shed from the queue for shutdown (client: %s, waited %.1fs)",
+                    request_id[:8],
+                    clean_log_value((snapshot or {}).get("client_id", "?")),
+                    float((snapshot or {}).get("waiting_s") or 0.0),
+                )
+        self._signal_change()
+        return shed
+
+    def cancel_active(self, *, reason: str, detail: str | None = None) -> list[dict]:
+        """Request cancellation of every *running* request; returns snapshots.
+
+        Used by the drain when its window expires.  Cancelling through the queue
+        (rather than killing the task) keeps the response path's own bookkeeping
+        intact: the SSE iterator and every ``await_or_cancel_request`` watcher
+        observe ``cancel_event``, so the request unwinds as a cancelled one and
+        still emits its capture record.
+        """
+        snapshot_now = time.time()
+        cancelled: list[dict] = []
+        for request_id in list(self._active):
+            entry = self._get_entry(request_id)
+            if entry is None:
+                continue
+            snapshot = entry.snapshot(now=snapshot_now)
+            if self.cancel(request_id, reason=reason, detail=detail) is not None:
+                cancelled.append(snapshot)
+        return cancelled
+
     def get_cancel_event(self, request_id: str) -> asyncio.Event | None:
         """Return the cancellation event for a tracked request, if present."""
         entry = self._get_entry(request_id)
@@ -556,6 +646,9 @@ class InferenceQueue:
             "max_concurrent": self.max_concurrent,
             "max_queue_depth": self.max_queue_depth,
             "queue_timeout_s": self.queue_timeout,
+            # Shutdown drain state (app/proxy/drain.py): once true, submissions
+            # are refused with 503 shutting_down and waiting work is shed.
+            "draining": self._draining,
             # Derived from the configured budget: 0 (or absent/negative, which
             # normalize to 0) means the wait is unbounded and thus unenforced.
             "queue_timeout_enforced": self.queue_timeout_enforced,

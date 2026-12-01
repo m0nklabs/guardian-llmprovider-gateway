@@ -575,3 +575,53 @@ Measured 2026-12-01: `caramba-backend` and `agent-forge` — the two names this
 file carried until then — have no unit file anywhere in that search path, so
 every weekday between 04:00 and 11:00 UTC Guardian was issuing two failing
 `sudo systemctl stop` calls and swallowing the error.
+
+## 14. `shutdown` — graceful shutdown / drain bounds (2026-12-01)
+
+Layer 1 of the graceful-restart plan (`docs/decisions/graceful-drain-layer-1.md`).
+Code: `app/proxy/drain.py` (policy + tracker), `app/proxy/queue.py`
+(`begin_drain` / `cancel_active`), `app/gateway/queue_helpers.py` (the typed
+`503 shutting_down`), `app/main.py` (the shutdown watcher).
+
+| Key | Type | Default | Bounds | Meaning |
+| --- | --- | --- | --- | --- |
+| `shutdown.drain_timeout_seconds` | number (seconds) | `25` | `1`..`60`, clamped | How long an **already-admitted** request may keep running after a stop was requested. New requests are refused and queued requests are shed immediately; this window is only for work that is already on a backend. |
+| `shutdown.retry_after_seconds` | number (seconds) | `5` | `1`..`300`, clamped | The `Retry-After` handed to a request refused or terminated by the drain. |
+
+Why these numbers:
+
+* **25 s** covers a normal local generation with margin — the peak local sample
+  in [G0_BASELINE.md](G0_BASELINE.md) is ~7 s — while keeping the whole stop far
+  below systemd's 90 s default `TimeoutStopSec`: 25 s window + 2 s termination
+  grace + the capture WAL writer's own 10 s stop budget. A cloud stream longer
+  than the window is cut and logged; that is the deliberate trade-off.
+* **5 s** is the ready-again latency: measured SIGTERM→exit on an idle instance
+  is 0.42–0.52 s and the measured cold start is 1.50–2.15 s (six boots,
+  2026-12-01), i.e. under 2.7 s worst case. The client is pointed at a listener
+  that is already serving, not one still binding.
+* The **60 s ceiling** exists because a drain that outlives `TimeoutStopSec`
+  turns a graceful stop into SIGKILL — which loses the very WAL tail this
+  feature protects.
+
+Rules:
+
+| Condition | Behaviour |
+| --- | --- |
+| section or key absent | the shipped default, logged once at `ERROR` at startup (the safe direction here is *bounded*, unlike an admission bound) |
+| value not a number / boolean / non-finite / not representable as a float (an overflowing integer) | shipped default + `ERROR` naming the key and the value |
+| value outside the documented bounds | clamped to the nearest bound + `WARNING` |
+| `shutdown` not a mapping | every key falls back to its default + one `ERROR` |
+| `0` / negative / `null` | **not** an "off" switch: clamped to `1` s (a stopped process has no unbounded wait to offer) |
+
+**Restart-only.** The coordinator resolves this section once, when the process
+starts; `POST /api/config/reload` does not apply it (the same rule as the
+`queue` section, and for the same reason: the coordinator is wired into the
+listeners at import time).
+
+Behaviour in one line per stage — see the decision record for the full sequence:
+new requests get `503 shutting_down`, *waiting* requests are shed with the same
+503 (they produced nothing), running requests get `drain_timeout_seconds` to
+finish, and whatever is still running then is terminated and logged per request
+(a stream cut mid-flight is logged distinctly from a finished one). Capture's
+WAL writer stops **after** the drain window closes, so the last record is still
+written.

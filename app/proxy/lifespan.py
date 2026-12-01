@@ -43,6 +43,10 @@ _inference_queue = None
 # Injected via init() — the remote caretaker control-API client used for the
 # lifecycle *execution* of idle-unload.  None until injected by server.py.
 _caretaker_client = None
+# Injected via init() — the graceful-shutdown coordinator (app/proxy/drain.py).
+# Its window is awaited *before* the capture writer stops, so a request that is
+# still finishing can still write its WAL record.
+_shutdown_coordinator = None
 
 
 def init(
@@ -65,6 +69,7 @@ def init(
     capture_controller,
     inference_queue,
     caretaker_client=None,
+    shutdown_coordinator=None,
     cloud_catalog=None,
     reference_catalog=None,
     catalog_refresh_interval_s: float = 60.0,
@@ -88,6 +93,7 @@ def init(
     globals()["_capture_controller"] = capture_controller
     globals()["_inference_queue"] = inference_queue
     globals()["_caretaker_client"] = caretaker_client
+    globals()["_shutdown_coordinator"] = shutdown_coordinator
     globals()["_cloud_catalog"] = cloud_catalog
     globals()["_reference_catalog"] = reference_catalog
     globals()["_catalog_refresh_interval_s"] = float(catalog_refresh_interval_s)
@@ -263,6 +269,16 @@ async def run_lifespan(app):
     with suppress(asyncio.CancelledError):
         await idle_task
 
+    # Shutdown: wait for the shutdown drain (app/proxy/drain.py) before the
+    # capture writer stops.  uvicorn runs this lifespan shutdown only after its
+    # own connection drain, and the coordinator's window is the bound on that
+    # wait — so it is normally already closed and this returns at once.  It is
+    # awaited here explicitly rather than relied upon implicitly: "the last WAL
+    # record is written after the last request finished" is the property that
+    # makes a restart lossless, and it must survive a change in uvicorn's task
+    # bookkeeping.  ``wait_closed()`` returns immediately when no drain ran.
+    await _wait_for_shutdown_drain()
+
     # Shutdown: Stop capture writer
     try:
         await _capture_controller.stop_writer()
@@ -284,6 +300,23 @@ async def run_lifespan(app):
                      logger.info("PID file removed.")
         except Exception as e:
             logger.warning(f"Failed to clean up PID file: {e}")
+
+
+async def _wait_for_shutdown_drain() -> None:
+    """Wait for the drain window to close before capture stops (no-op when idle).
+
+    Deliberately defensive: the coordinator already bounds its own window, so a
+    failure here must not turn into a hung shutdown.  Any exception is logged and
+    the shutdown continues — capture still stops, which is the property that
+    matters.
+    """
+    coordinator = _shutdown_coordinator
+    if coordinator is None:
+        return
+    try:
+        await coordinator.wait_closed()
+    except Exception as exc:  # noqa: BLE001 — never block shutdown on this
+        logger.warning("Shutdown drain wait failed (continuing): %s", exc)
 
 
 async def _close_caretaker_client() -> None:

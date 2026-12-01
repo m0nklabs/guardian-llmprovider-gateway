@@ -125,6 +125,40 @@ audit:
   # 12-hex fingerprint only. Names are operator-assigned labels, not secrets —
   # the token is the secret — but they can identify a person.
   include_key_name: true
+# Graceful shutdown, layer 1 (2026-12-01): a restart holds the work it already
+# admitted instead of dropping it.  Why: DSH retries a model request on
+# TRANSPORT/SERVER/STREAM_CLOSED, but every retry is another billed generation
+# and a retried stream throws away the tokens it already produced.  Holding and
+# finishing is strictly cheaper than failing and retrying.
+#
+# What a drain does, in order:
+#   1. new requests are refused with `503 shutting_down` + `Retry-After`;
+#   2. requests still *queued* (never started, nothing produced) are shed with
+#      the same 503 — the cheap half of the win;
+#   3. requests already running get drain_timeout_seconds to finish;
+#   4. whatever is still running then is terminated, one log line per request,
+#      and an SSE stream cut mid-flight is logged distinctly from a finished one;
+#   5. the capture WAL writer stops last, so the last record is still written.
+#
+# Restart-only: the coordinator reads this section once when the process starts
+# (POST /api/config/reload does not apply it).
+shutdown:
+  # How long an already-admitted request may keep running, in seconds.  Range
+  # 1..60, clamped with a warning.  25 s covers a normal local generation with
+  # margin (peak local sample in docs/G0_BASELINE.md is ~7 s) while the whole
+  # stop stays far below systemd's 90 s TimeoutStopSec: 25 s window + 2 s
+  # termination grace + the WAL writer's own 10 s stop budget.  A cloud stream
+  # longer than the window is cut and logged.  Measured cold start of a
+  # throwaway instance: 1.52 s median, 2.15 s max (six boots, smoke-boot
+  # harness, 2026-12-01) — the hold window is sized by what is worth holding,
+  # not by the restart cost.
+  drain_timeout_seconds: 25
+  # `Retry-After` handed to a refused request, in seconds.  Ready-again latency
+  # after SIGTERM is SIGTERM->exit (0.42-0.52 s measured) plus cold start
+  # (1.50-2.15 s measured): under 2.7 s worst case, so 5 s points the client at
+  # a listener that is already serving rather than one still binding.  Range
+  # 1..300, clamped with a warning.
+  retry_after_seconds: 5
 services:
   comfyui_url: http://127.0.0.1:8188
 # Caretaker-runtime poll windows (F5 follow-up; hot-reloadable via

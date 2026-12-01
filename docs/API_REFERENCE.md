@@ -312,6 +312,24 @@ Common statuses:
     [CONFIG_SCHEMA.md](CONFIG_SCHEMA.md) §10). **No** `Retry-After`: waiting
     cannot fix a configuration. Body reports `limit` and `reason`, and the
     refusal covers only the requests that bound guards.
+  - `shutting_down` — the process is restarting (graceful drain, see
+    [CONFIG_SCHEMA.md](CONFIG_SCHEMA.md) §14 and
+    [decisions/graceful-drain-layer-1.md](decisions/graceful-drain-layer-1.md)).
+    `Retry-After` is set (`shutdown.retry_after_seconds`, 5 s) and the request
+    produced nothing: it either arrived after the drain began, was still
+    *waiting* for a queue slot, or was still running when the drain window
+    expired. `reason` names which: `shutdown` (shed from the queue) or
+    `drain_timeout` (terminated at the window's edge). A response body that had
+    already started streaming cannot be re-statused — that stream is closed and
+    logged instead. Body:
+    ```json
+    {"detail": {"error": "shutting_down",
+                "message": "Guardian is shutting down for a restart; this request was not started. Retry after 5s.",
+                "retry_after_s": 5, "reason": "shutdown",
+                "request_id": "28b9fd72-8aed-4426-9645-156a43ec9074"}}
+    ```
+    A request terminated at the window's edge carries `reason: "drain_timeout"`
+    and a `message` saying it was terminated rather than never started.
 - `410`: legacy benchmark start/stop endpoints are disabled
 
 ## Proxy Surface (`:11434`)
@@ -933,6 +951,7 @@ Representative response:
   "max_queue_depth": 32,
   "queue_timeout_s": 1800,
   "queue_timeout_enforced": true,
+  "draining": false,
   "wait_policy": "disconnect_or_cancel",
   "stats": {
     "total_queued": 12,
@@ -962,6 +981,14 @@ enforced `1800`-second default. A request that expires reports
 `your_status: "expired"` with
 `your_cancel_reason: "queue_timeout"` and increments
 `stats.total_timeouts` / `stats.total_expired`.
+
+`draining` is `true` from the moment a graceful shutdown begins
+(`shutdown.drain_timeout_seconds`, see
+[CONFIG_SCHEMA.md](CONFIG_SCHEMA.md) §14): no further submission is accepted
+(`503 shutting_down`), waiting requests are cancelled with
+`cancel_reason: "shutdown"`, and requests still running at the window's edge are
+cancelled with `cancel_reason: "drain_timeout"`. It is a one-way flag: a new
+process starts with `false`.
 
 #### `GET /v1/queue/requests/{request_id}`
 

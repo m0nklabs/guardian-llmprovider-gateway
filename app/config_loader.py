@@ -13,6 +13,7 @@ to re-read YAML on every use.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,11 @@ from app.paths import (
     global_settings_file,
     provider_names,
     provider_settings_file,
+)
+from app.proxy.drain import (
+    DEFAULT_DRAIN_TIMEOUT_S,
+    DEFAULT_RETRY_AFTER_S,
+    MAX_DRAIN_TIMEOUT_S,
 )
 from app.proxy.ratelimit import RateLimitConfig
 
@@ -259,6 +265,82 @@ def load_queue_config(config: dict[str, Any] | None = None) -> dict:
     """Return the ``queue`` section of the configuration."""
     cfg = config if config is not None else CONFIG
     return cfg.get("queue", {}) or {}
+
+
+# Graceful-shutdown bounds (``shutdown`` section; see app/proxy/drain.py).
+# The safe direction here is the opposite of an admission bound: a malformed
+# drain window must never mean "wait forever" (that is what turns a graceful
+# stop into a systemd SIGKILL and loses the capture WAL tail), so a broken value
+# falls back to the shipped default with an ERROR line instead of refusing
+# traffic, and an out-of-range value is clamped to the documented bounds.
+# The shipped defaults live in the module that enforces them; this table is only
+# a mirror for validation, so the two can never drift.  60 s ceiling on the
+# window: it plus the termination grace plus the capture writer's own 10 s stop
+# budget must stay clear of systemd's 90 s ``TimeoutStopSec``.
+_SHUTDOWN_DEFAULTS = {
+    "drain_timeout_seconds": DEFAULT_DRAIN_TIMEOUT_S,
+    "retry_after_seconds": DEFAULT_RETRY_AFTER_S,
+}
+_SHUTDOWN_BOUNDS = {
+    "drain_timeout_seconds": (1.0, MAX_DRAIN_TIMEOUT_S),
+    "retry_after_seconds": (1.0, 300.0),
+}
+
+
+def load_shutdown_config(config: dict[str, Any] | None = None) -> dict:
+    """Return the graceful-shutdown bounds (typed, bounded, never unbounded).
+
+    Reads the ``shutdown`` section of ``global.settings.yaml``:
+    ``drain_timeout_seconds`` (how long already-admitted requests may finish)
+    and ``retry_after_seconds`` (the ``Retry-After`` a refused request receives).
+    Restart-only: the coordinator reads it once when the process starts.
+    """
+    cfg = config if config is not None else CONFIG
+    section = cfg.get("shutdown", {})
+    if not isinstance(section, dict):
+        logger.error(
+            "⚠️  shutdown section is %s, not a mapping; using the shipped "
+            "graceful-shutdown defaults (%s)",
+            type(section).__name__,
+            _SHUTDOWN_DEFAULTS,
+        )
+        section = {}
+    result: dict[str, Any] = {}
+    for key, default in _SHUTDOWN_DEFAULTS.items():
+        lo, hi = _SHUTDOWN_BOUNDS[key]
+        raw = section.get(key, default)
+        try:
+            if isinstance(raw, bool):  # bool is an int: never a duration
+                raise TypeError("boolean is not a duration")
+            # OverflowError: a YAML integer of ~400 digits parses as a Python int
+            # and ``float()`` refuses it.  It must fall back like any other
+            # unusable value — this loader runs at import time (server.py builds
+            # the coordinator eagerly), so an escaped exception would block
+            # startup instead of taking the documented bounded default.
+            value = float(raw)
+            if not math.isfinite(value):  # nan, inf, -inf
+                raise ValueError("not finite")
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.error(
+                "⚠️  shutdown.%s is unusable (%r: %s); using the shipped default %s",
+                key,
+                raw,
+                exc,
+                default,
+            )
+            value = float(default)
+        if value < lo or value > hi:
+            logger.warning(
+                "⚠️  shutdown.%s=%s is outside the documented bounds %s..%s; "
+                "clamped",
+                key,
+                value,
+                lo,
+                hi,
+            )
+            value = max(lo, min(hi, value))
+        result[key] = value
+    return result
 
 
 def load_tts_config(config: dict[str, Any] | None = None) -> dict:
