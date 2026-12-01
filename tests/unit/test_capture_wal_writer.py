@@ -2427,6 +2427,104 @@ class TestSweepPreservesFlaggedEvidence:
         segment.write_bytes(_truncated_gzip_bytes(payload))
         assert writer._count_readable_records(segment) == 2
 
+    def test_truncated_mid_record_tail_is_not_counted(self, writer, tmp_path):
+        """``{"seq":1}\n{"seq":`` holds ONE recoverable record, not two.
+
+        The trailing tail is an unterminated record: the crash-tolerant reader
+        drops it, so counting it made the ``.corrupt`` marker promise data that
+        nothing can deliver (review finding, round 4).
+        """
+        segment = tmp_path / "tail.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(b'{"seq":1}\n{"seq":'))
+        assert writer._count_readable_records(segment) == 1
+
+    def test_complete_json_without_trailing_newline_is_not_counted(self, writer, tmp_path):
+        """Deliberate: a newline-less final record is not recoverable either.
+
+        The bytes parse, but no bundled tool hands them back — the reader
+        yields newline-terminated records only — so the marker must not count
+        them.  Counting would need a size policy too: capture records carry
+        request/response bodies, so no prefix cap is a safe "record cannot be
+        larger" assumption.
+        """
+        segment = tmp_path / "nonewline.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(b'{"seq":1}\n{"seq":2}'))
+        assert json.loads(b'{"seq":2}') == {"seq": 2}, "the tail really does parse"
+        assert writer._count_readable_records(segment) == 1
+
+    def test_count_matches_the_recovery_reader(self, writer, tmp_path):
+        """The count is defined by the reader that recovers the data.
+
+        ``app.capture.gzip_reader.iter_records()`` (behind ``guardianctl
+        export``, ``keanu_redact`` and ``capture_query``) drops unterminated
+        tails in both its plain and gzip paths.  Binding the counter to that
+        reader — rather than to a constant — means the marker can never
+        overstate recoverability again, whatever the damage shape.
+        """
+        from app.capture.gzip_reader import iter_records
+
+        one = b'{"seq":1}\n'
+        shapes = {
+            "truncated mid-record": _truncated_gzip_bytes(one + b'{"seq":'),
+            "complete json without newline": _truncated_gzip_bytes(one + b'{"seq":2}'),
+            "multi-member, final member truncated": (
+                gzip.compress(b'{"seq":1}\n{"seq":2}\n')
+                + _truncated_gzip_bytes(b'{"seq":3}\n{"seq":')
+            ),
+            # The legacy writer appended a member per restart; a clean boundary
+            # can split a record and the reader concatenates it.
+            "record split across a clean member boundary": (
+                gzip.compress(b'{"a":1}\n{"b":2}')
+                + gzip.compress(b'\n{"c":3}\n')
+            ),
+            "blank and whitespace-only lines": _truncated_gzip_bytes(b'{"a":1}\n   \n\n{"b":2}\n'),
+            "huge unterminated tail": _truncated_gzip_bytes(
+                one + b'{"big":"' + b"a" * (4 * 1024 * 1024)
+            ),
+            "healthy single member": gzip.compress(one * 3),
+            "healthy two members": gzip.compress(one * 2) + gzip.compress(one),
+            "cut inside the deflate data": gzip.compress(
+                one * 3 + b'{"x":"' + b"b" * 100000
+            )[:40],
+        }
+        for label, blob in shapes.items():
+            segment = tmp_path / f"{label.replace(' ', '_')}.jsonl.gz"
+            segment.write_bytes(blob)
+            expected = len([rec for rec in iter_records(segment) if rec.strip()])
+            assert writer._count_readable_records(segment) == expected, label
+
+        # Where the readable prefix ENDS at a corrupt member the counter stops,
+        # while the reader resynchronises at the next header.  The marker may
+        # therefore report fewer recoverable records than the reader can still
+        # extract — never more, which is the direction that misleads.
+        corrupt_then_readable = (
+            _truncated_gzip_bytes(one)  # member 1: no trailer
+            + gzip.compress(one * 2)    # member 2: intact
+        )
+        segment = tmp_path / "corrupt_then_readable.jsonl.gz"
+        segment.write_bytes(corrupt_then_readable)
+        counted = writer._count_readable_records(segment)
+        recovered = len([rec for rec in iter_records(segment) if rec.strip()])
+        assert counted <= recovered, (counted, recovered)
+
+    def test_huge_unterminated_tail_is_bounded_and_not_counted(self, writer, tmp_path):
+        """Both properties at once: no memory blow-up AND no over-count.
+
+        Round 3 bounded the memory by dropping the buffer; this pins that the
+        bound did not come back together with a phantom record.
+        """
+        payload = b'{"a":1}\n{"big":"' + b"a" * (32 * 1024 * 1024)  # no closing, no newline
+        segment = tmp_path / "huge_tail.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(payload))
+
+        records, peak = _peak_traced_bytes(lambda: writer._count_readable_records(segment))
+
+        assert records == 1, records
+        assert peak < 8 * 1024 * 1024, (
+            f"counter peaked at {peak / 1024 / 1024:.1f} MiB for a "
+            f"{len(payload) / 1024 / 1024:.0f} MiB unterminated tail"
+        )
+
     def test_record_count_spans_complete_members(self, writer, tmp_path):
         """A truncated FINAL member must not hide the earlier members' records.
 

@@ -722,20 +722,47 @@ class CaptureWALWriter:
     def _count_readable_records(self, path: Path) -> int:
         """Count the complete JSONL records in the recoverable prefix of ``path``.
 
-        Runs only on the failure path: it decompresses until the stream dies
-        and counts complete lines, which is the number an operator needs to
-        decide what a corrupt segment is still worth (issue #156: "73 readable
-        lines").  Decompression is capped per call, because the content is by
-        definition of unknown expansion, and it spans every complete gzip
-        member: a truncated FINAL member must not hide the records in the
-        members before it (that is the legacy crash shape this count exists
-        for).  The unfinished line is tracked as a flag, never as text, so a
-        single enormous record costs no memory either.  Never raises — an
-        unreadable file simply reports 0.
+        Runs only on the failure path and reports the number an operator needs
+        to decide what a corrupt segment is still worth (issue #156: "73
+        readable lines").
+
+        **What counts is defined by the reader that will be used to recover
+        the data**, not by what a lenient parse could scrape together:
+        ``gzip_reader.iter_records()`` — the crash-tolerant reader behind
+        ``guardianctl export``, ``keanu_redact`` and ``capture_query`` —
+        yields newline-terminated records only and DROPS an unterminated tail,
+        both in its plain path ("unterminated tail (if any) is dropped") and
+        at a truncated gzip member ("drop any unterminated partial record
+        (crash tail)").  So this counts complete, non-blank, newline-terminated
+        lines and drops the trailing tail, like the reader — while carrying
+        the unfinished line across a CLEAN member boundary, where the reader
+        concatenates it.  Where the prefix stops being readable (a corrupt
+        member followed by more members) the counter stops at the damage while
+        the reader resynchronises, so the reported number can be lower than
+        what the reader could still extract, never higher.
+
+        Counting the tail instead would OVERSTATE recoverability: a segment
+        ending in ``{"seq":1}\n{"seq":`` has one recoverable record, and a
+        valid-JSON tail without its newline is not handed back by any bundled
+        tool either (a ``json.loads``-style check would still promise a record
+        the reader never yields, and it would need a size policy for records
+        larger than any prefix cap — capture records carry request/response
+        bodies, so no cap is safe).  ``tests`` pin this against the reader
+        itself, not against a constant.
+
+        Decompression is capped per call, because the content is by definition
+        of unknown expansion, and it spans every complete gzip member: a
+        truncated FINAL member must not hide the records in the members before
+        it (that is the legacy crash shape this count exists for).  The
+        unfinished line is tracked as a flag, never as text, so a single
+        enormous record costs no memory either.  Never raises — an unreadable
+        file simply reports 0.
         """
         records = 0
         # Only whether an unfinished line still holds content is carried; the
-        # text itself is never buffered (see ``_count_complete_lines``).
+        # text itself is never buffered (see ``_count_complete_lines``).  The
+        # final value is never turned into a record: an unterminated tail is
+        # dropped, like the reader does.
         partial_line = False
         try:
             with open(path, "rb") as handle:
@@ -775,8 +802,11 @@ class CaptureWALWriter:
                     if not rest.startswith(_GZIP_MAGIC):
                         break
                     pending = rest
-            if partial_line:
-                records += 1
+                    # The carry crosses a CLEAN member boundary: the legacy
+                    # writer appended a member per restart, and the reader
+                    # concatenates a record that a clean boundary splits (it
+                    # only drops the partial when it detects a header while
+                    # the current member has not reached its trailer).
         except OSError:
             pass
         return records
