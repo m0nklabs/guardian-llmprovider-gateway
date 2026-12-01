@@ -24,11 +24,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
 import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
+import yaml
 from fastapi import FastAPI
 from starlette.middleware import Middleware
 
@@ -577,3 +580,267 @@ async def test_terminated_queue_request_is_named_once_with_its_stream_state(
     assert "abcdef12" in cut[0], cut[0]
     plain = [m for m in messages if "drain window of" in m and "mid-stream" not in m]
     assert not plain, messages
+
+
+# ── Signal coordination: never pre-arm uvicorn's listeners ─────────────
+
+
+async def _noop_asgi_app(scope, receive, send):  # pragma: no cover - never called
+    return None
+
+
+async def test_pre_arming_a_uvicorn_listener_would_force_exit_on_its_re_raised_sigint():
+    """Why the watcher may observe `should_exit` but never set it.
+
+    uvicorn's ``handle_exit`` reads "should_exit is already true and the signal is
+    SIGINT" as the operator's SECOND Ctrl-C and sets ``force_exit``.
+    ``Server.shutdown()`` then skips ``lifespan.shutdown()`` — the capture WAL
+    flush and the pid-file cleanup would be lost.  Pre-arming the second listener
+    turns uvicorn's own restore-and-re-raise into exactly that second delivery
+    (verified against uvicorn 0.40.0, the pinned version).
+    """
+    config = uvicorn.Config(app=_noop_asgi_app, log_level="critical")
+
+    pre_armed = uvicorn.Server(config)
+    pre_armed.should_exit = True  # what the watcher used to do to the other listener
+    pre_armed.handle_exit(signal.SIGINT, None)
+    assert pre_armed.force_exit is True
+
+    untouched = uvicorn.Server(config)
+    untouched.handle_exit(signal.SIGINT, None)
+    assert untouched.should_exit is True
+    assert untouched.force_exit is False
+
+    # SIGTERM is not force-quit on a second delivery; the pre-arming damage is
+    # specific to SIGINT, which is why the old code looked harmless under
+    # `systemctl restart` and only broke Ctrl-C.
+    term = uvicorn.Server(config)
+    term.should_exit = True
+    term.handle_exit(signal.SIGTERM, None)
+    assert term.force_exit is False
+
+
+@pytest.mark.parametrize("first_listener", ["proxy", "ui"])
+async def test_watcher_starts_the_drain_without_pre_arming_either_listener(
+    coordinator, first_listener
+):
+    """Either listener may notice the stop first; neither is pre-armed.
+
+    Both completion orders are exercised explicitly: whichever listener got the
+    signal stops first and uvicorn re-raises it for the other one.  Pre-arming
+    the other one here would change that chain (see the test above).
+    """
+    from app.main import GuardianService
+
+    proxy = SimpleNamespace(should_exit=False)
+    ui = SimpleNamespace(should_exit=False)
+    service = SimpleNamespace(
+        proxy_server=proxy, ui_server=ui, shutdown_coordinator=coordinator
+    )
+    watcher = asyncio.create_task(GuardianService._watch_for_shutdown(service))
+    await asyncio.sleep(0.02)
+
+    signalled, other = (proxy, ui) if first_listener == "proxy" else (ui, proxy)
+    signalled.should_exit = True  # uvicorn's own handle_exit does exactly this
+
+    assert await _wait_until(lambda: coordinator.draining), "the watcher missed the stop"
+    assert other.should_exit is False, (
+        f"the watcher pre-armed the other listener ({first_listener} order) — "
+        "that turns its re-raised SIGINT into force_exit"
+    )
+    assert signalled.should_exit is True
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+    await asyncio.wait_for(watcher, timeout=5.0)
+
+
+# ── A terminated request answers 503, not uvicorn's generic 500 ────────
+
+
+async def test_terminated_request_without_a_queue_entry_gets_503(coordinator):
+    """The real response route: no queue entry, window expires, client gets 503.
+
+    Cancelling the request task (the old behaviour) is caught by uvicorn's
+    ``run_asgi`` as ``BaseException`` and answered with a generic 500 when no
+    response had started.  The gate answers on the request's behalf instead.
+    """
+    app = FastAPI()
+    reached = {"n": 0}
+
+    @app.post("/v1/chat/completions")
+    async def never_finishes():
+        reached["n"] += 1
+        await asyncio.Event().wait()  # a cloud forward / speech hop that hangs
+
+    app.user_middleware.insert(0, Middleware(drain_mod.DrainGateMiddleware))
+    coordinator.drain_timeout_s = 0.05
+    coordinator.terminate_grace_s = 0.05
+
+    async with _asgi_client(app) as client:
+        request_task = asyncio.create_task(
+            client.post("/v1/chat/completions", json={"model": "m"})
+        )
+        assert await _wait_until(lambda: coordinator.in_flight())
+        coordinator.begin("test")
+        response = await asyncio.wait_for(request_task, timeout=10.0)
+
+    assert reached["n"] == 1, "the request never ran"
+    assert response.status_code == 503, (
+        f"a terminated request must answer 503 shutting_down, got {response.status_code}"
+    )
+    assert response.headers["retry-after"] == str(int(coordinator.retry_after_s))
+    detail = response.json()["detail"]
+    assert detail["error"] == "shutting_down"
+    assert detail["reason"] == drain_mod.DRAIN_TERMINATED_REASON
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+    assert coordinator.snapshot()["terminated"] == 1
+
+
+async def test_stream_that_already_started_is_cut_not_re_statused(coordinator, caplog):
+    """A body already on the wire can only be cut: no 503 is invented mid-stream.
+
+    Driven through the gate with a manual ASGI ``send`` (httpx's ASGITransport
+    buffers the whole body, so it cannot show a response that is mid-flight).
+    """
+    chunk_sent = asyncio.Event()
+    sent: list[dict] = []
+    never = asyncio.Event()
+
+    async def streaming_app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"data: one\n\n", "more_body": True})
+        chunk_sent.set()
+        await never.wait()  # the backend stream never ends
+
+    app = drain_mod.DrainGateMiddleware(streaming_app, coordinator=coordinator)
+    coordinator.drain_timeout_s = 0.05
+    coordinator.terminate_grace_s = 0.2
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():  # pragma: no cover - the gate never reads the body
+        await never.wait()
+
+    with caplog.at_level(logging.WARNING, logger="Guardian"):
+        task = asyncio.create_task(
+            app(
+                {"type": "http", "method": "GET", "path": "/stream", "headers": []},
+                receive,
+                send,
+            )
+        )
+        await asyncio.wait_for(chunk_sent.wait(), timeout=5.0)
+        assert coordinator.in_flight()[0]["streaming"] is True
+        coordinator.begin("test")
+        await asyncio.wait_for(task, timeout=10.0)
+
+    starts = [message for message in sent if message["type"] == "http.response.start"]
+    assert len(starts) == 1, "a second response start was attempted mid-stream"
+    assert starts[0]["status"] == 200
+    assert not any(
+        message["type"] == "http.response.body" and b"shutting_down" in message.get("body", b"")
+        for message in sent
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("mid-stream" in message for message in messages), messages
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+
+
+# ── The request path cannot forge a log line ──────────────────────────
+
+
+async def test_drain_refusal_log_escapes_line_breaks_in_the_path(coordinator, caplog):
+    """An unauthenticated CR/LF path must not inject a line into guardian.log."""
+    reached = {"n": 0}
+
+    async def inner(scope, receive, send):  # pragma: no cover - must not run
+        reached["n"] += 1
+
+    app = _app_with_gate(inner, coordinator)
+    coordinator.begin("test")
+    forged = "/v1/x%0d%0aINFO:Guardian:FORGED-RECORD"
+    with caplog.at_level(logging.INFO, logger="Guardian"):
+        async with _asgi_client(app) as client:
+            response = await client.get(forged)
+
+    assert response.status_code == 503
+    assert reached["n"] == 0  # refused before the router
+    logged = [record.getMessage() for record in caplog.records if "FORGED-RECORD" in record.getMessage()]
+    assert logged, "the refusal was not logged at all"
+    for message in logged:
+        assert "\r" not in message and "\n" not in message, repr(message)
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+
+
+async def test_termination_log_escapes_line_breaks_in_the_path(coordinator, caplog):
+    """The tracked (termination) line is sanitized too."""
+    # Raw ASGI, not a FastAPI route: a `{path:path}` pattern compiles to `.*`,
+    # and `.` does not match a newline, so a CR/LF path would 404 before the
+    # request is ever tracked.
+    async def never_finishes(scope, receive, send):
+        await asyncio.Event().wait()
+
+    app = drain_mod.DrainGateMiddleware(never_finishes, coordinator=coordinator)
+    coordinator.drain_timeout_s = 0.05
+    coordinator.terminate_grace_s = 0.05
+    forged = "/v1/x%0d%0aINFO:Guardian:FORGED-TRACKED"
+
+    async with _asgi_client(app) as client:
+        request_task = asyncio.create_task(client.get(forged))
+        assert await _wait_until(lambda: coordinator.in_flight())
+        # The stored path is already clean (it is what the log line prints).
+        assert "\r" not in coordinator.in_flight()[0]["path"]
+        assert "\n" not in coordinator.in_flight()[0]["path"]
+        with caplog.at_level(logging.WARNING, logger="Guardian"):
+            coordinator.begin("test")
+            await asyncio.wait_for(request_task, timeout=10.0)
+
+    messages = [record.getMessage() for record in caplog.records if "FORGED-TRACKED" in record.getMessage()]
+    assert messages, "the termination was not logged"
+    for message in messages:
+        assert "\r" not in message and "\n" not in message, repr(message)
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+
+
+# ── A malformed (overflowing) config value cannot block startup ────────
+
+
+async def test_huge_integer_shutdown_values_fall_back_instead_of_blocking_startup(monkeypatch):
+    """A ~400-digit YAML integer must take the bounded default, not raise.
+
+    ``float()`` raises ``OverflowError`` for such an int, and ``app/proxy/server.py``
+    builds the coordinator eagerly — an escaped exception blocks startup instead
+    of applying the documented fallback.
+    """
+    from app import config_loader
+
+    huge = yaml.safe_load("value: " + "9" * 400)["value"]
+    assert isinstance(huge, int)
+
+    cfg = config_loader.load_shutdown_config(
+        {"shutdown": {"drain_timeout_seconds": huge, "retry_after_seconds": huge}}
+    )
+    assert cfg == {
+        "drain_timeout_seconds": drain_mod.DEFAULT_DRAIN_TIMEOUT_S,
+        "retry_after_seconds": drain_mod.DEFAULT_RETRY_AFTER_S,
+    }
+
+    # The eager coordinator construction at import time must survive it too.
+    monkeypatch.setitem(
+        config_loader.CONFIG,
+        "shutdown",
+        {"drain_timeout_seconds": huge, "retry_after_seconds": huge},
+    )
+    drain_mod.set_coordinator(None)
+    try:
+        coordinator = drain_mod.get_coordinator()
+        assert coordinator.drain_timeout_s == drain_mod.DEFAULT_DRAIN_TIMEOUT_S
+        assert coordinator.retry_after_s == drain_mod.DEFAULT_RETRY_AFTER_S
+    finally:
+        drain_mod.set_coordinator(None)

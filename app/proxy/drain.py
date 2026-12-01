@@ -58,9 +58,12 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+
+from app.log_safety import clean_log_value
 
 logger = logging.getLogger("Guardian")
 
@@ -176,6 +179,11 @@ class TrackedRequest:
     #: request (``bind_queue_request_id``).  Only used to name a terminated
     #: request in the log.
     queue_request_id: str | None = None
+    #: Set by the drain when the window expired.  The gate watches it, cancels
+    #: the request's own work and — when no response had started — answers
+    #: ``503 shutting_down`` itself.  Cancelling the task from here instead would
+    #: be turned into a generic 500 by uvicorn's ``run_asgi``.
+    terminate_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def snapshot(self, now: float) -> dict[str, Any]:
         return {
@@ -253,6 +261,10 @@ class ShutdownCoordinator:
     def in_flight(self) -> list[dict[str, Any]]:
         now = self._clock()
         return [tracked.snapshot(now) for tracked in self._requests.values()]
+
+    def tracked(self, token: int) -> TrackedRequest | None:
+        """Return the tracked request for *token* (the gate keeps the handle)."""
+        return self._requests.get(token)
 
     def live_work_count(self) -> int:
         """Tracked requests plus whatever the queue still reports as running.
@@ -481,16 +493,28 @@ class ShutdownCoordinator:
         # 2. Running GPU work is cancelled through the queue first: setting its
         # cancel event lets the response path unwind on its own and still record
         # its capture event (and its 503 view of the request).
+        at_edge = len(self._requests)
         cancelled = self._cancel_active_queue_requests()
-        self._terminated_count = len(cancelled) or len(self._requests)
+        self._terminated_count = max(at_edge, len(cancelled))
         if cancelled:
             # Give the cancel event one grace period to unwind: a stream's
             # iterator, an in-flight backend await and every queue watcher
             # observe the event, and their ``finally`` blocks still run.
             await self._wait_for_requests(self.terminate_grace_s)
 
-        # 3. Whatever is left did not observe the cancel (a cloud forward, a
-        # speech hop, a stuck backend): cancel the task itself.
+        # 3. Whatever is left did not observe the queue cancel (a cloud forward, a
+        # speech hop, a stuck backend).  Ask the gate to end it: the middleware
+        # cancels the request's own work and, when no response had started,
+        # answers `503 shutting_down` + Retry-After itself.  (Cancelling the task
+        # from here instead is caught by uvicorn's `run_asgi` as a BaseException
+        # and turned into a generic 500.)
+        remaining = list(self._requests.values())
+        for tracked in remaining:
+            tracked.terminate_event.set()
+        if remaining:
+            await self._wait_for_requests(self.terminate_grace_s)
+
+        # 4. Last resort: something ignored the terminate signal entirely.
         for tracked in list(self._requests.values()):
             task = tracked.task
             if task is not None and not task.done():
@@ -575,10 +599,22 @@ def _is_event_stream(headers: list[tuple[bytes, bytes]]) -> bool:
 async def _send_drain_response(
     send: Callable[[dict[str, Any]], Any],
     coordinator: ShutdownCoordinator,
+    *,
+    reason: str | None = None,
 ) -> None:
-    """Answer a request that arrived while draining: 503 + Retry-After."""
+    """Answer a request the drain refuses or terminates: 503 + Retry-After.
+
+    ``reason`` is ``None`` for a request that arrived after the drain began (it
+    never started) and ``drain_timeout`` for one the drain terminated before its
+    response had started — the client needs to know the difference between "your
+    request was not run" and "your request was cut".
+    """
     body = json.dumps(
-        {"detail": draining_detail(retry_after_s=coordinator.retry_after_s)},
+        {
+            "detail": draining_detail(
+                retry_after_s=coordinator.retry_after_s, reason=reason
+            )
+        },
         sort_keys=True,
     ).encode("utf-8")
     headers = [
@@ -590,24 +626,6 @@ async def _send_drain_response(
     ]
     await send({"type": "http.response.start", "status": 503, "headers": headers})
     await send({"type": "http.response.body", "body": body, "more_body": False})
-
-
-def _tracking_send(
-    send: Callable[[dict[str, Any]], Any],
-    coordinator: ShutdownCoordinator,
-    token: int,
-) -> Callable[[dict[str, Any]], Any]:
-    """Wrap ``send`` so a response that starts streaming is marked as such."""
-
-    async def tracked_send(message: dict[str, Any]) -> None:
-        if message.get("type") == "http.response.start":
-            if _is_event_stream(message.get("headers") or []):
-                coordinator.mark_streaming(token)
-        elif message.get("type") == "http.response.body" and message.get("more_body"):
-            coordinator.mark_streaming(token)
-        await send(message)
-
-    return tracked_send
 
 
 class DrainGateMiddleware:
@@ -643,21 +661,80 @@ class DrainGateMiddleware:
             return
 
         coordinator = self.coordinator
-        path = scope.get("path") or ""
-        if coordinator.draining and path not in self._exempt_paths:
+        # The path is attacker-controlled: the ASGI server percent-decodes it, so
+        # it can contain real CR/LF and forge a second line in guardian.log.  The
+        # refusal check and the exemption match use the raw value; everything
+        # logged or stored goes through the repo's log-injection sanitizer first
+        # (app/log_safety.clean_log_value — the sanitizer CodeQL models).
+        raw_path = scope.get("path") or ""
+        log_path = clean_log_value(raw_path, limit=200)
+        method = clean_log_value(scope.get("method") or "?", limit=16)
+        if coordinator.draining and raw_path not in self._exempt_paths:
             logger.info(
                 "🚧 refusing %s %s during shutdown drain (503 + Retry-After %ss)",
-                scope.get("method", "?"),
-                path,
+                method,
+                log_path,
                 int(coordinator.retry_after_s),
             )
             await _send_drain_response(send, coordinator)
             return
 
-        token = coordinator.track(path=path, task=asyncio.current_task())
+        token = coordinator.track(path=log_path, task=asyncio.current_task())
+        tracked = coordinator.tracked(token)
+        response_started = False
+
+        async def tracked_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                if _is_event_stream(message.get("headers") or []):
+                    coordinator.mark_streaming(token)
+            elif message.get("type") == "http.response.body" and message.get("more_body"):
+                coordinator.mark_streaming(token)
+            await send(message)
+
         context_token = _CURRENT_TOKEN.set(token)
+        if tracked is None:  # pragma: no cover - track() just created it
+            try:
+                await self.app(scope, receive, tracked_send)
+            finally:
+                _CURRENT_TOKEN.reset(context_token)
+                coordinator.untrack(token)
+            return
+
+        # The app runs as its own task so a drain-induced termination can end it
+        # *and* still answer the client.  Cancelling the request task from the
+        # drain would be caught by uvicorn's ``run_asgi`` as ``BaseException`` and
+        # answered with a generic 500 when no response had started.
+        app_task = asyncio.create_task(self.app(scope, receive, tracked_send))
+        tracked.task = app_task
+        terminate_task = asyncio.create_task(tracked.terminate_event.wait())
         try:
-            await self.app(scope, receive, _tracking_send(send, coordinator, token))
+            await asyncio.wait(
+                {app_task, terminate_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if tracked.terminate_event.is_set() and not app_task.done():
+                # The drain window expired while this request was still running.
+                # Stop its work, then answer on its behalf — a response already on
+                # the wire can only be cut, which the caller logged separately.
+                app_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await app_task
+                if not response_started:
+                    await _send_drain_response(
+                        send, coordinator, reason=DRAIN_TERMINATED_REASON
+                    )
+                return
+            # Nothing to add: the app's own result or exception propagates exactly
+            # as it did when it ran inline (uvicorn handles the 500 case).
+            await app_task
+        except asyncio.CancelledError:
+            if not app_task.done():
+                app_task.cancel()
+            raise
         finally:
+            terminate_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await terminate_task
             _CURRENT_TOKEN.reset(context_token)
             coordinator.untrack(token)

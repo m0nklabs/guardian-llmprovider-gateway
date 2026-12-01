@@ -70,10 +70,18 @@ On a stop request, in this order:
    request. Queue-backed work is cancelled through the queue first (its cancel
    event makes the SSE iterator and every `await_or_cancel_request` watcher
    unwind, so the response path still writes its own capture record and answers
-   `503 shutting_down` when the body has not started); anything that ignores that
-   is force-cancelled. An SSE stream that already began cannot be paused, so it
-   is **logged distinctly** (`✂️ … cutting SSE response`) — an operator can tell
-   a cut stream from a finished one.
+   `503 shutting_down` when the body has not started). Anything the queue does
+   not cover is ended **by the gate**, not by a bare task cancel: the middleware
+   stops the request's own work and, when no response had started, answers
+   `503 shutting_down` + `Retry-After` itself. That distinction is load-bearing —
+   uvicorn's `run_asgi` catches `BaseException` (which includes
+   `asyncio.CancelledError`) and answers a **generic 500** when the response had
+   not started, so cancelling from the drain would hand the client exactly the
+   wrong error. An SSE stream that already began cannot be paused or re-statused:
+   it is cut and **logged distinctly** (`✂️ … cutting SSE response`), so an
+   operator can tell a cut stream from a finished one. The request path itself is
+   sanitized with `app.log_safety.clean_log_value` before it reaches a log line —
+   it is percent-decoded request data and can carry CR/LF.
 5. **Capture stops last.** `app/proxy/lifespan.py` now awaits the drain before
    `capture_controller.stop_writer()`, so the last WAL record is written before
    the process leaves. (uvicorn already ran the lifespan shutdown after its
@@ -82,11 +90,17 @@ On a stop request, in this order:
 
 ## 3. What layer 1 deliberately does not do
 
-* **No signal handler of our own.** `uvicorn.Server` owns SIGTERM/SIGINT; the
-  process still exits by signal, exactly as `scripts/smoke_boot.py` and the
-  operator's muscle memory expect. `app/main.py` polls `Server.should_exit`
-  every 50 ms and starts the drain from there — no handler ordering to fight, and
-  the trigger is observable (and testable) without signalling the test process.
+* **No signal handler of our own, and no writing of uvicorn's flags.** uvicorn
+  owns SIGTERM/SIGINT; the process still exits by signal, exactly as
+  `scripts/smoke_boot.py` and the operator's muscle memory expect. `app/main.py`
+  only *observes* `Server.should_exit` (50 ms poll) and starts the drain from
+  there. It deliberately does **not** set `should_exit` on the other listener to
+  "help" them stop together: uvicorn's `handle_exit` reads "already exiting and
+  the signal is SIGINT" as the operator's *second* Ctrl-C and sets `force_exit`,
+  and `Server.shutdown()` then skips `lifespan.shutdown()` — i.e. no capture WAL
+  flush and no pid-file cleanup on every Ctrl-C. Pre-arming the second listener
+  turns uvicorn's own restore-and-re-raise into exactly that second delivery.
+  The second listener still stops, the way it always did.
 * **No listener survival.** When the process exits the socket closes; a client
   that connects during the gap is refused by the kernel. Layer 2 (systemd socket
   activation) is what makes the listener outlive the restart; layer 3 (nginx
@@ -159,7 +173,9 @@ INFO:Queue:🛑 [646c6615] Cancellation requested while running (drain_timeout)
   not started, so the client received `HTTP 503`, `Retry-After: 5` and
   `{"error": "shutting_down", "reason": "drain_timeout", "request_id": ...}` in
   2.51 s. Work that never started, or is cut before the first byte, still gets a
-  well-formed answer; only a body already on the wire can only be cut.
+  well-formed answer; only a body already on the wire can only be cut. Requests
+  with no queue entry at all (cloud forwards, speech hops) get the same `503`
+  from the gate.
 
 ## 5. Tests
 
@@ -174,6 +190,11 @@ only, no socket opened):
 | capture `stop()` runs before exit | `test_capture_writer_stops_after_the_drain_closes` |
 | normal operation unaffected | `test_normal_request_is_unaffected_by_the_coordinator`, `test_normal_queue_delivery_is_unaffected`, `test_streaming_response_is_tracked_as_streaming` |
 | idempotence and the no-drain path | `test_begin_is_idempotent`, `test_wait_closed_is_immediate_when_no_drain_ran` |
+| either listener may notice the stop, and neither is pre-armed (both orders) | `test_watcher_starts_the_drain_without_pre_arming_either_listener[proxy]`, `[…ui]`, `test_pre_arming_a_uvicorn_listener_would_force_exit_on_its_re_raised_sigint` |
+| a terminated request answers `503`, not uvicorn's generic `500` | `test_terminated_request_without_a_queue_entry_gets_503` |
+| a body already streaming is cut, never re-statused | `test_stream_that_already_started_is_cut_not_re_statused` |
+| the request path cannot forge a log line | `test_drain_refusal_log_escapes_line_breaks_in_the_path`, `test_termination_log_escapes_line_breaks_in_the_path` |
+| an overflowing config value falls back instead of blocking startup | `test_huge_integer_shutdown_values_fall_back_instead_of_blocking_startup` |
 
 `scripts/smoke_boot.py` still passes (its `BACKEND_CONTACT_MARKERS` do not match
 any new log line; the graceful-shutdown marker is still written), and its
@@ -198,3 +219,36 @@ pull request for the recorded output.
   (`drain_timeout_seconds + 2 s grace + 5 s`); if *it* fires, its line
   (`Cancel N running task(s), timeout graceful shutdown exceeded`) names a count
   rather than a request.
+
+## 7. Review remediation (round 2, four `[verified-bug]` findings)
+
+All four were reproduced before fixing, and each fix has a regression test plus a
+mutation check (fix removed → red → restored byte-identical → green).
+
+1. **Signal coordination (`app/main.py`).** The watcher used to set
+   `should_exit` on *both* listeners. On SIGINT that is a regression: uvicorn's
+   re-raised signal then hits a listener that is already exiting, `handle_exit`
+   reads it as a second Ctrl-C, sets `force_exit`, and `Server.shutdown()` skips
+   `lifespan.shutdown()` — losing the capture WAL flush and the pid cleanup. The
+   watcher now only observes. Mutation (pre-arm restored): both parametrised
+   watcher tests red.
+2. **Cancellation response (`app/proxy/drain.py`).** A tracked request with no
+   queue entry was ended with a bare `task.cancel()`; uvicorn's `run_asgi` turns
+   that into a generic **500** when no response had started. The gate now ends
+   such a request itself and answers `503 shutting_down` + `Retry-After`; a body
+   already on the wire is still cut. Mutation (bare cancel restored): the 503
+   test and the mid-stream test red.
+3. **Log injection (`app/proxy/drain.py`).** `scope["path"]` is percent-decoded
+   by the ASGI server, so `%0d%0a` in a URL reaches the log as real CR/LF and can
+   forge a record while the gate is reachable — unauthenticated. Path and method
+   now pass `app.log_safety.clean_log_value` before they are logged or stored;
+   the exemption match still uses the raw value. Mutation (raw path restored):
+   both log-injection tests red.
+4. **Numeric overflow (`app/config_loader.py`).** A ~400-digit YAML integer
+   raises `OverflowError` from `float()`, which the loader did not catch; because
+   `app/proxy/server.py` builds the coordinator eagerly, that blocked startup
+   instead of taking the documented bounded default. `OverflowError` is now
+   caught with the other unusable-value cases and `math.isfinite` replaced the
+   hand-rolled non-finite check. Mutation (OverflowError removed): the huge-int
+   test red.
+

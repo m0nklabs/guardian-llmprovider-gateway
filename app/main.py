@@ -500,11 +500,17 @@ class GuardianService:
         servers = [server for server in (self.proxy_server, self.ui_server) if server is not None]
         while not self.shutdown_coordinator.draining:
             if any(server.should_exit for server in servers):
-                # Both listeners stop together.  uvicorn's re-raise normally
-                # makes sure of that a moment later; saying it here is
-                # deterministic and costs nothing.
-                for server in servers:
-                    server.should_exit = True
+                # Observe only: never set `should_exit` on the other listener.
+                # uvicorn's `handle_exit` reads "should_exit and the signal is
+                # SIGINT" as a SECOND Ctrl-C and sets `force_exit`, which makes
+                # `Server.shutdown()` skip the lifespan shutdown — i.e. we would
+                # lose the capture WAL flush and the pid-file cleanup on every
+                # Ctrl-C.  Pre-arming the other listener turns uvicorn's own
+                # restore-and-re-raise into exactly that second delivery.  The
+                # stop reaches the second listener the way it always did (uvicorn
+                # restores the previous handler and re-raises the captured
+                # signal), and the drain itself is process-wide, so it does not
+                # need both listeners to have noticed.
                 self.shutdown_coordinator.begin(reason="server should_exit")
                 break
             await asyncio.sleep(SHUTDOWN_POLL_INTERVAL_S)

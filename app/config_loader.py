@@ -13,6 +13,7 @@ to re-read YAML on every use.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -311,10 +312,15 @@ def load_shutdown_config(config: dict[str, Any] | None = None) -> dict:
         try:
             if isinstance(raw, bool):  # bool is an int: never a duration
                 raise TypeError("boolean is not a duration")
+            # OverflowError: a YAML integer of ~400 digits parses as a Python int
+            # and ``float()`` refuses it.  It must fall back like any other
+            # unusable value — this loader runs at import time (server.py builds
+            # the coordinator eagerly), so an escaped exception would block
+            # startup instead of taking the documented bounded default.
             value = float(raw)
-            if value != value or value in (float("inf"), float("-inf")):
+            if not math.isfinite(value):  # nan, inf, -inf
                 raise ValueError("not finite")
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             logger.error(
                 "⚠️  shutdown.%s is unusable (%r: %s); using the shipped default %s",
                 key,

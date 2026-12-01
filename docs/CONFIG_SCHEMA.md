@@ -608,7 +608,7 @@ Rules:
 | Condition | Behaviour |
 | --- | --- |
 | section or key absent | the shipped default, logged once at `ERROR` at startup (the safe direction here is *bounded*, unlike an admission bound) |
-| value not a number / boolean / non-finite | shipped default + `ERROR` naming the key and the value |
+| value not a number / boolean / non-finite / not representable as a float (an overflowing integer) | shipped default + `ERROR` naming the key and the value |
 | value outside the documented bounds | clamped to the nearest bound + `WARNING` |
 | `shutdown` not a mapping | every key falls back to its default + one `ERROR` |
 | `0` / negative / `null` | **not** an "off" switch: clamped to `1` s (a stopped process has no unbounded wait to offer) |
