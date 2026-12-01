@@ -93,9 +93,13 @@ UNIT_SUFFIXES: tuple[str, ...] = (
     ".scope",
 )
 
-#: A unit name systemd would accept: no ``/`` (so no path traversal), no
-#: whitespace and no leading ``-`` (which argv parsers read as an option).
-UNIT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@\\-]{0,255}")
+#: A unit name systemd would accept.  ``systemd.unit(5)`` allows ASCII letters,
+#: digits, ``:``, ``-``, ``_``, ``.`` and ``\`` in the prefix and imposes no
+#: restriction on which of them may come first, so ``_worker.service`` is a
+#: valid unit and must reach the executor.  Two characters stay excluded from
+#: the first position: ``/`` (no path traversal) and ``-``, which argv parsers
+#: read as an option no matter what the name means to systemd.
+UNIT_NAME_PATTERN = re.compile(r"[A-Za-z0-9_:.\\][A-Za-z0-9:_.@\\-]{0,255}")
 
 #: Present/past forms used in the log lines.  Kept in one place because
 #: ``scripts/smoke_boot.py`` matches ``Stopping service:`` / ``Starting

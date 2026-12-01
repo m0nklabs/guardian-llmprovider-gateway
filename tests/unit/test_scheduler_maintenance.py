@@ -518,6 +518,30 @@ def test_an_os_error_symlink_is_reported_as_unreadable(tmp_path):
     assert unit.name == "broken.service"
 
 
+@pytest.mark.parametrize("name", ["_worker", ":", ".hidden", "_worker@blue"])
+async def test_valid_initial_characters_do_reach_the_executor(
+    monkeypatch, tmp_path, name
+):
+    """PR #161 review finding 3: systemd allows `_`, `:` and `.` as the first
+    character of the prefix, so the name must not be rejected as invalid."""
+    directory = unit_tree(tmp_path)
+    unit_file = directory / ("_worker@.service" if "@" in name else f"{name}.service")
+    unit_file.write_text("[Unit]\nDescription=underscored\n")
+    config = write_config(
+        tmp_path,
+        base_document(services_to_stop=[name], services_control={"enabled": True}),
+    )
+    recorder = Recorder()
+    manager = build_manager(
+        monkeypatch, config, runner=recorder, search_paths=[directory]
+    )
+
+    await manager.enter_maintenance_mode()
+
+    expected = "_worker@blue.service" if "@" in name else f"{name}.service"
+    assert recorder.calls == [("stop", expected)]
+
+
 @pytest.mark.parametrize("name", ["../etc/passwd", "--now", "with space", "/bin/sh"])
 async def test_invalid_unit_names_never_reach_the_executor(
     monkeypatch, tmp_path, caplog, name
