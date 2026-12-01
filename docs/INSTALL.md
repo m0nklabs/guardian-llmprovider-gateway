@@ -278,15 +278,37 @@ can be pre-created or swapped before `sudo install` reads them):
 
 ```bash
 cd /path/to/guardian              # the checkout that holds this unit's venv/
-INSTALL_DIR="$PWD"                # absolute path — systemd resolves no "."
+INSTALL_DIR="$PWD"                # absolute; no space (systemd splits ExecStart on it)
 RUN_USER="$(id -un)"              # the user the hourly run must run as
+PY="$INSTALL_DIR/venv/bin/python"; [ -x "$PY" ] || PY=python3
 WORK="$(mktemp -d)" || exit 1     # private staging dir, unpredictable name
 SVC="$WORK/guardian-capture-archive.service"
 TMR="$WORK/guardian-capture-archive.timer"
 
+# Substitution is literal on purpose — no sed. In a sed replacement & means "the
+# whole match", \ is an escape and | ends the s|…|…| expression, so a checkout
+# under /srv/R&D renders as /srv/R@INSTALL_DIR@D and a path with | breaks the
+# command outright; the shell's double quotes then eat backslashes on top. Values
+# are passed in the environment and substituted with str.replace, so no character
+# in a path can change the outcome. The unit file itself does need its own two:
+# \\ is a literal backslash and %% a literal % (otherwise %o is read as a
+# specifier), and a newline would start a second unit line.
 render() {  # render SRC DST
-    sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" \
-        -e "s|@RUN_USER@|$RUN_USER|g" "$1" > "$2"
+    SRC="$1" DST="$2" INSTALL_DIR="$INSTALL_DIR" RUN_USER="$RUN_USER" "$PY" - <<'PY'
+import os, pathlib, sys
+def unit(value):
+    if "\n" in value:
+        sys.exit(f"refusing to render: newline in {value!r}")
+    return value.replace("\\", "\\\\").replace("%", "%%")   # unit syntax: \\ and %%
+src, dst = os.environ["SRC"], os.environ["DST"]
+try:
+    text = pathlib.Path(src).read_text()
+except OSError as exc:                      # a missing template must not traceback
+    sys.exit(f"cannot read {src}: {exc}")
+text = text.replace("@INSTALL_DIR@", unit(os.environ["INSTALL_DIR"]))
+text = text.replace("@RUN_USER@", unit(os.environ["RUN_USER"]))
+pathlib.Path(dst).write_text(text)
+PY
 }
 
 if render deploy/systemd/guardian-capture-archive.service "$SVC" &&
