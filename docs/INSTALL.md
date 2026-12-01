@@ -223,8 +223,9 @@ What a run guarantees, in order:
   run refuses (exit `2`) and writes nothing at all.
 * **Free space** on the target (`bytes this run still has to write — segments,
   sidecars and media — + 1 GiB`, not the whole backlog: a rerun after an
-  interrupted copy only needs room for what is actually missing) and an existing,
-  readable source directory, or the run refuses.
+  interrupted copy only needs room for what is actually missing, and a run with
+  **nothing** to write needs no margin at all, so an empty plan is never refused
+  for space) and an existing, readable source directory, or the run refuses.
 * **A frozen candidate list**: regular `*.jsonl.gz` files *directly in*
   `data/capture`, past the age gate, gzip-magic-checked, never a name containing
   `current`. `media/` is entered only for a file a frozen segment references, and
@@ -267,23 +268,45 @@ Installing the timer is an **operator step**. Nothing does it for you:
 `scripts/install.sh` renders the gateway unit and the nginx configs by name and
 never touches these files.
 
+Both files are **templates**: `@INSTALL_DIR@` and `@RUN_USER@` are placeholders,
+and an installed template cannot start. systemd would read `User=@RUN_USER@` and
+`ExecStart=@INSTALL_DIR@/venv/bin/python …`, so the unit fails and the enabled
+hourly timer fails with it — quietly, because nobody watches a timer that
+"ran". So **render first, verify the render, install the rendered file**:
+
 ```bash
-sudo install -m 644 deploy/systemd/guardian-capture-archive.service \
-                    deploy/systemd/guardian-capture-archive.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now guardian-capture-archive.timer
-systemctl list-timers guardian-capture-archive.timer      # next elapse
+cd /path/to/guardian              # the checkout that holds this unit's venv/
+INSTALL_DIR="$PWD"                # absolute path — systemd resolves no "."
+RUN_USER="$(id -un)"              # the user the hourly run must run as
+
+render() {  # render SRC DST
+    sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" \
+        -e "s|@RUN_USER@|$RUN_USER|g" "$1" > "$2"
+}
+render deploy/systemd/guardian-capture-archive.service /tmp/guardian-capture-archive.service
+render deploy/systemd/guardian-capture-archive.timer   /tmp/guardian-capture-archive.timer
+
+# Never install a template: a surviving @PLACEHOLDER@ means the unit cannot start.
+if grep -n '@[A-Z_]*@' /tmp/guardian-capture-archive.service /tmp/guardian-capture-archive.timer; then
+    echo "unrendered placeholder above — NOT installing; fix the render first" >&2
+else
+    sudo install -m 644 /tmp/guardian-capture-archive.service \
+                        /tmp/guardian-capture-archive.timer /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now guardian-capture-archive.timer
+    systemctl list-timers guardian-capture-archive.timer      # next elapse
+fi
 ```
 
-The templates carry the same `@INSTALL_DIR@`/`@RUN_USER@` placeholders as the
-other deploy files, so either substitute them by hand or render them with the
-`sed` from `scripts/install.sh` before installing. `ConditionPathIsMountPoint=`
-makes systemd skip the unit while `/mnt/barracuda2` is not mounted; the script
-refuses on its own even if it is started by hand.
+`ConditionPathIsMountPoint=` makes systemd skip the unit while `/mnt/barracuda2`
+is not mounted; the script refuses on its own even if it is started by hand.
 
 The **first run happens after you enable it**, not before: nothing is scheduled
 until then, and because `Persistent=true` and the timer has no previous trigger,
 enabling fires one run almost immediately. That run moves everything past the
 7-day gate, so dry-run it first if the backlog is large. Watch it with
 `journalctl -u guardian-capture-archive.service -n 40` and the audit line in
-`/mnt/barracuda2/guardian-capture-archive/ARCHIVE.log`.
+`/mnt/barracuda2/guardian-capture-archive/ARCHIVE.log`: a healthy run carries a
+`[PASS]` line for every step and ends with exactly one `result=ok` line
+(`result=nothing-to-do` when nothing was past the gate) — a `[FAIL]` line or
+`result=copy-failed|verify-failed|delete-failed|media-failed` needs attention.
