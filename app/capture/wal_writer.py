@@ -74,6 +74,17 @@ CORRUPT_MARKER_SUFFIX = ".corrupt"
 #: compressor's copy chunk, so the verification is sequential disk I/O).
 GZIP_VERIFY_CHUNK_BYTES = 1024 * 1024
 
+#: Cap on the decompressed bytes materialised by a single ``zlib`` call.
+#: ``decompressobj().decompress(data)`` without a limit builds the WHOLE
+#: expanded payload of ``data`` before returning it: a single 1 MiB read of
+#: repetitive JSON can expand up to ~1 GiB (gzip's ~1030:1 maximum ratio) in
+#: one object, which would blow the gateway's memory while it verifies a
+#: legacy segment (review finding 1, #156).  Feeding the input in capped
+#: slices keeps peak memory at one 256 KiB piece plus the input chunk,
+#: whatever the payload is.  Measured with ``tracemalloc`` on a 32 MiB
+#: repetitive payload: 0.9 MiB peak capped, 77.5 MiB uncapped.
+GZIP_VERIFY_MAX_OUTPUT_BYTES = 256 * 1024
+
 #: Where a corrupt segment is reported from the marker payload.
 ISSUE_156_URL = "https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/156"
 
@@ -91,6 +102,42 @@ def _is_gzip_file(path: Path) -> bool:
             return fh.read(2) == _GZIP_MAGIC
     except OSError:
         return False
+
+
+def _decompress_capped(
+    decompressor,
+    chunk: bytes,
+    *,
+    max_output: int = GZIP_VERIFY_MAX_OUTPUT_BYTES,
+):
+    """Yield ``chunk``'s decompressed output in pieces of at most ``max_output``.
+
+    ``zlib.decompressobj().decompress(data)`` materialises the entire expanded
+    payload of ``data`` before it returns, so a small compressed read of
+    highly repetitive content can allocate hundreds of megabytes at once
+    (review finding 1).  Passing ``max_length`` caps the output per call and
+    leaves the unprocessed input in ``unconsumed_tail``; feeding that back
+    until the input is consumed keeps peak memory bounded while still
+    counting every decompressed byte exactly once.
+
+    The caller keeps ownership of ``decompressor``: it must inspect ``eof``
+    and ``unused_data`` itself after the pieces are exhausted.
+    """
+    while True:
+        piece = decompressor.decompress(chunk, max_output)
+        if piece:
+            yield piece
+        if decompressor.eof:
+            return
+        if decompressor.unconsumed_tail:
+            chunk = decompressor.unconsumed_tail
+            continue
+        if len(piece) == max_output:
+            # Output was capped with no input left: zlib still holds state to
+            # drain, so keep pulling with an empty feed instead of returning.
+            chunk = b""
+            continue
+        return
 
 
 def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) -> str | None:
@@ -131,7 +178,8 @@ def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) 
                 if not chunk:
                     break
                 while True:
-                    member_payload += len(decompressor.decompress(chunk))
+                    for piece in _decompress_capped(decompressor, chunk):
+                        member_payload += len(piece)
                     if decompressor.eof:
                         break
                     chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
@@ -148,6 +196,13 @@ def _verify_gzip_stream(path: Path, *, expected_plain_bytes: int | None = None) 
                 rest = decompressor.unused_data or handle.read(GZIP_VERIFY_CHUNK_BYTES)
                 if not rest:
                     break
+                if len(rest) < len(_GZIP_MAGIC):
+                    # A member can end one byte before a read boundary, leaving
+                    # ``unused_data`` holding only the FIRST magic byte of the
+                    # next member.  Complete the header before judging it, or a
+                    # valid concatenated stream is rejected as garbage
+                    # (review finding 3).
+                    rest += handle.read(len(_GZIP_MAGIC) - len(rest))
                 if not rest.startswith(_GZIP_MAGIC):
                     return (
                         f"{len(rest)} unexpected bytes after the gzip trailer "
@@ -419,6 +474,18 @@ class CaptureWALWriter:
                 continue
             if not entry.is_file():
                 continue
+            marker = entry.with_suffix(CORRUPT_MARKER_SUFFIX)
+            if marker.is_file():
+                # This data file already failed rotation-time verification and
+                # was flagged.  Re-compressing it would wrap the damaged bytes
+                # in a fresh gzip container and hand them a checksum — i.e.
+                # rewrite the forensic evidence and certify garbage (review
+                # finding 2).  The bytes and the marker are the evidence; both
+                # are left exactly as they are for the operator to decide on.
+                logger.warning(
+                    "Startup sweep: %s is marked corrupt (%s) — left untouched",
+                    name, marker.name)
+                continue
             if _is_gzip_file(entry):
                 # Already a gzip artifact: left alone.  The sweep only verifies
                 # what it produces itself — decompressing every segment on
@@ -632,25 +699,51 @@ class CaptureWALWriter:
         Runs only on the failure path: it decompresses until the stream dies
         and counts complete lines, which is the number an operator needs to
         decide what a corrupt segment is still worth (issue #156: "73 readable
-        lines").  Never raises — an unreadable file simply reports 0.
+        lines").  Decompression is capped per call, because the content is by
+        definition of unknown expansion, and it spans every complete gzip
+        member: a truncated FINAL member must not hide the records in the
+        members before it (that is the legacy crash shape this count exists
+        for).  Never raises — an unreadable file simply reports 0.
         """
         records = 0
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
         tail = b""
         try:
             with open(path, "rb") as handle:
+                pending = b""
                 while True:
-                    chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    chunk = pending or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    pending = b""
                     if not chunk:
                         break
-                    try:
-                        out = decompressor.decompress(chunk)
-                    except zlib.error:
-                        break  # the prefix before this chunk is what survives
-                    *lines, tail = (tail + out).split(b"\n")
-                    records += sum(1 for line in lines if line.strip())
-                    if decompressor.eof:
+                    died = False
+                    while True:
+                        try:
+                            for piece in _decompress_capped(decompressor, chunk):
+                                *lines, tail = (tail + piece).split(b"\n")
+                                records += sum(1 for line in lines if line.strip())
+                        except zlib.error:
+                            died = True
+                            break  # the prefix before this chunk is what survives
+                        if decompressor.eof:
+                            break
+                        chunk = handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                        if not chunk:
+                            died = True
+                            break
+                    if died or not decompressor.eof:
                         break
+                    # This member is complete; another one may follow (the
+                    # legacy writer appended a member per restart), so keep
+                    # counting instead of stopping at the first boundary.
+                    rest = decompressor.unused_data or handle.read(GZIP_VERIFY_CHUNK_BYTES)
+                    if not rest:
+                        break
+                    if len(rest) < len(_GZIP_MAGIC):
+                        rest += handle.read(len(_GZIP_MAGIC) - len(rest))
+                    if not rest.startswith(_GZIP_MAGIC):
+                        break
+                    pending = rest
             if tail.strip():
                 records += 1
         except OSError:

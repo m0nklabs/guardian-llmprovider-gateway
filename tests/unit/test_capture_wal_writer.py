@@ -15,6 +15,8 @@ import logging
 import os
 import threading
 import time
+import tracemalloc
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
@@ -2199,3 +2201,211 @@ class TestStartupSweepIntegrity:
         assert not (tmp_capture_root / "guardian_capture_111_1.jsonl.gz").exists(), (
             "the sweep must never compress a marker into a bogus segment"
         )
+
+
+# ── Review findings on the first round of #156 work ─────────────────────
+#
+# Three verified defects in the verification code itself: unbounded expansion
+# in one decompress call, the startup sweep rewriting already-flagged evidence,
+# and a gzip member header split across a read boundary being misjudged.
+
+#: A payload that would expand to 32 MiB in a single decompress call.  Small
+#: enough for CI, hostile enough that an uncapped call peaks at ~33 MiB while
+#: the capped path stays under a megabyte.
+_REPETITIVE_PAYLOAD = b'{"z": "' + b"a" * (32 * 1024 * 1024) + b'"}\n'
+
+#: Peak traced memory the capped verification may use for that payload.
+#: Measured after the fix: ~0.9 MiB.  The pre-fix code allocates the whole
+#: 32 MiB expansion (plus the input chunk) in one object.
+_CAPPED_PEAK_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+def _gzip_stored_member(payload: bytes) -> bytes:
+    """A single gzip member using stored blocks (length = 23 + len(payload))."""
+    compressor = zlib.compressobj(0, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    return compressor.compress(payload) + compressor.flush()
+
+
+def _peak_traced_bytes(func) -> tuple[object, int]:
+    """Run ``func`` and return ``(result, peak traced bytes)``."""
+    tracemalloc.start()
+    try:
+        result = func()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+class TestVerificationMemoryBound:
+    """Finding 1: one ``decompress()`` call must never materialise a whole payload."""
+
+    def test_repetitive_segment_verifies_with_bounded_memory(self, tmp_path):
+        """A 32 MiB expansion is counted exactly, without a 32 MiB allocation.
+
+        ``decompressobj().decompress(chunk)`` builds the ENTIRE expanded
+        payload of ``chunk`` before ``len()`` can see it, so a legacy segment
+        of repetitive JSON would blow the gateway's memory during the startup
+        migration.  The fix caps the output per call and drains
+        ``unconsumed_tail``, so the count stays exact and the peak stays flat.
+        """
+        payload = _REPETITIVE_PAYLOAD
+        segment = tmp_path / "repetitive.jsonl.gz"
+        segment.write_bytes(gzip.compress(payload, compresslevel=6))
+        assert segment.stat().st_size < 1024 * 1024, "the artifact itself stays tiny"
+
+        problem, peak = _peak_traced_bytes(
+            lambda: _verify_gzip_stream(segment, expected_plain_bytes=len(payload))
+        )
+
+        assert problem is None, problem
+        assert peak < _CAPPED_PEAK_LIMIT_BYTES, (
+            f"verification peaked at {peak / 1024 / 1024:.1f} MiB for a "
+            f"{len(payload) / 1024 / 1024:.0f} MiB payload — the decompress output "
+            "is not capped"
+        )
+
+    def test_wrong_size_on_a_repetitive_segment_is_still_detected(self, tmp_path):
+        """The cap must not blunt the byte-count cross-check."""
+        payload = _REPETITIVE_PAYLOAD
+        segment = tmp_path / "repetitive.jsonl.gz"
+        segment.write_bytes(gzip.compress(payload))
+        problem = _verify_gzip_stream(segment, expected_plain_bytes=len(payload) - 1)
+        assert problem is not None and "decompressed payload is" in problem
+
+    def test_readable_record_count_is_capped_too(self, writer, tmp_path):
+        """The corrupt-segment counter runs the same capped decompress.
+
+        It only ever runs on a segment that FAILED verification — i.e. on
+        content of unknown expansion — so it must not materialise the payload
+        either, and it must still count the records in the readable prefix.
+        Measured: 3.2 MiB peak with the cap, 58.9 MiB without it (the uncapped
+        call hands ``split()`` one 9.9 MB string and 900k line objects at
+        once), which is why the bound below separates the two cleanly.
+        """
+        payload = b'{"seq":1}\n' * 900000  # ~9.9 MB of short records
+        segment = tmp_path / "segment.jsonl.gz"
+        segment.write_bytes(_truncated_gzip_bytes(payload))
+
+        records, peak = _peak_traced_bytes(lambda: writer._count_readable_records(segment))
+
+        assert records == 900000, records
+        assert peak < 12 * 1024 * 1024, f"counter peaked at {peak / 1024 / 1024:.1f} MiB"
+
+
+class TestSplitMemberHeader:
+    """Finding 3: a member ending one byte before a read boundary is valid."""
+
+    def test_member_header_split_across_a_read_boundary_is_accepted(self, tmp_path):
+        """The boundary case that made a valid concatenated stream look corrupt.
+
+        With a 32-byte read size and a first member of exactly 31 bytes, the
+        first read ends on the next member's FIRST magic byte, so
+        ``unused_data`` is a single ``b"\\x1f"``.  A two-byte prefix check
+        without padding rejects a perfectly valid multi-member artifact, marks
+        a legitimate legacy segment corrupt and withholds its sidecar.
+        """
+        member_one = _gzip_stored_member(b'{"a":1}\n')
+        member_two = _gzip_stored_member(b'{"b":2}\n')
+        assert len(member_one) == 31, f"fixture must end 1 byte before the boundary, got {len(member_one)}"
+
+        segment = tmp_path / "split.jsonl.gz"
+        segment.write_bytes(member_one + member_two)
+
+        with patch("app.capture.wal_writer.GZIP_VERIFY_CHUNK_BYTES", 32):
+            problem = _verify_gzip_stream(segment)
+        assert problem is None, f"valid multi-member stream rejected: {problem}"
+
+    def test_split_header_still_counts_both_members(self, tmp_path):
+        """Padding the header must not lose or double-count payload bytes."""
+        member_one = _gzip_stored_member(b'{"a":1}\n')
+        segment = tmp_path / "split.jsonl.gz"
+        segment.write_bytes(member_one + _gzip_stored_member(b'{"b":2}\n'))
+
+        with patch("app.capture.wal_writer.GZIP_VERIFY_CHUNK_BYTES", 32):
+            assert _verify_gzip_stream(segment, expected_plain_bytes=16) is None
+            problem = _verify_gzip_stream(segment, expected_plain_bytes=8)
+        assert problem is not None and "decompressed payload is" in problem
+
+    def test_single_trailing_byte_is_still_rejected(self, tmp_path):
+        """Padding may not turn a broken tail into a pass."""
+        segment = tmp_path / "tail.jsonl.gz"
+        segment.write_bytes(_gzip_stored_member(b'{"a":1}\n') + b"\x1f")
+        problem = _verify_gzip_stream(segment)
+        assert problem is not None
+        assert "unexpected bytes after the gzip trailer" in problem
+
+
+class TestSweepPreservesFlaggedEvidence:
+    """Finding 2: a data file with a ``.corrupt`` marker must not be rewritten."""
+
+    @pytest.mark.asyncio
+    async def test_marked_corrupt_data_file_is_not_touched(
+        self, config, tmp_capture_root, caplog
+    ):
+        """Recompressing flagged bytes would rewrite the evidence and bless it.
+
+        The damaged artifact sits under a completed ``.jsonl.gz`` name without
+        gzip framing; without the marker check the sweep takes it for the
+        "plain bytes under a .gz name" crash shape, wraps it in gzip and writes
+        a checksum sidecar — turning forensic evidence into a certified
+        segment.
+        """
+        damaged = tmp_capture_root / "guardian_capture_1690000000_9.jsonl.gz"
+        damaged_bytes = b"\x00\x01\x02damaged-bytes-without-gzip-framing\xff"
+        damaged.write_bytes(damaged_bytes)
+        marker = damaged.with_suffix(CORRUPT_MARKER_SUFFIX)
+        marker_text = json.dumps(
+            {"segment": damaged.name, "failure": "invalid gzip stream: synthetic"}
+        )
+        marker.write_text(marker_text)
+
+        sink = CaptureSink(max_pending_events=config.max_pending_events)
+        writer = CaptureWALWriter(sink, config)
+        with caplog.at_level(logging.WARNING):
+            await writer.start()
+            await writer.stop()
+
+        assert damaged.exists(), "the damaged artifact must be kept"
+        assert damaged.read_bytes() == damaged_bytes, "the bytes must not be rewritten"
+        assert not damaged.with_suffix(".sha256").exists(), (
+            "flagged evidence must not be certified with a sidecar"
+        )
+        assert marker.exists() and marker.read_text() == marker_text
+        warnings = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert any("marked corrupt" in message for message in warnings), caplog.text
+
+    @pytest.mark.asyncio
+    async def test_unmarked_plain_bytes_under_gz_name_are_still_recovered(
+        self, config, tmp_capture_root
+    ):
+        """The crash shape this branch exists for still works (no marker)."""
+        damaged = tmp_capture_root / "guardian_capture_1690000000_8.jsonl.gz"
+        damaged.write_bytes(b'{"seq": 0}\n{"seq": 1}\n')
+        assert not damaged.with_suffix(CORRUPT_MARKER_SUFFIX).exists()
+
+        sink = CaptureSink(max_pending_events=config.max_pending_events)
+        writer = CaptureWALWriter(sink, config)
+        await writer.start()
+        await writer.stop()
+
+        assert _verify_gzip_stream(damaged) is None, "the sweep must recover the plain bytes"
+        assert damaged.with_suffix(".sha256").exists(), "recovered segments get their sidecar"
+        assert not damaged.with_suffix(CORRUPT_MARKER_SUFFIX).exists()
+        with gzip.open(str(damaged), "rt", encoding="utf-8") as handle:
+            assert [json.loads(line)["seq"] for line in handle if line.strip()] == [0, 1]
+
+    def test_record_count_spans_complete_members(self, writer, tmp_path):
+        """A truncated FINAL member must not hide the earlier members' records.
+
+        The legacy writer appended a gzip member per restart, so the historic
+        crash shape is "N complete members + one truncated".  Reporting only
+        the first member's records understates exactly the number the operator
+        uses to judge what a corrupt segment is still worth.
+        """
+        segment = tmp_path / "multi.jsonl.gz"
+        segment.write_bytes(
+            gzip.compress(b'{"seq": 0}\n{"seq": 1}\n')
+            + _truncated_gzip_bytes(b'{"seq": 2}\n{"seq": 3}\n')
+        )
+        assert writer._count_readable_records(segment) == 4
