@@ -55,6 +55,13 @@ cannot be proven:
    backlog run) leaves every segment already archived, and a rerun demanding
    their full size again would refuse with exit 2 every hour while needing to
    write nothing — an unattended timer wedged forever.
+
+   The margin follows the same logic (:func:`required_margin`): it exists to
+   absorb a *partially written* copy, so a plan with nothing pending writes
+   nothing and demands no headroom at all.  A kill between the copy and the
+   delete step plus an archive filesystem that has since drifted below the
+   margin would otherwise refuse every hourly run while the already-verified
+   sources sit there undeleted — the same wedge, reachable only via the margin.
 6. **Copy** with ``rsync -a --checksum --chmod=F640,D750`` (or a ``shutil``
    copy when rsync is unavailable): owners, modes and times preserved, so the
    archive is a faithful mirror of the capture tree.
@@ -241,7 +248,8 @@ DIR_MODE = 0o750
 #: opens it, so it does not follow the archive modes.
 LOCK_MODE = 0o600
 
-#: Headroom demanded on the target beyond the bytes being transferred.
+#: Headroom demanded on the target beyond the bytes being transferred.  It is only
+#: ever demanded when bytes are actually transferred: see :func:`required_margin`.
 SPACE_MARGIN_BYTES = 1 << 30  # 1 GiB
 
 HASH_CHUNK = 1 << 20
@@ -322,6 +330,25 @@ def is_regular_file(path: pathlib.Path) -> bool:
 def _is_within(child: pathlib.Path, parent: pathlib.Path) -> bool:
     """True when *child* is *parent* or lives below it (both already resolved)."""
     return child == parent or parent in child.parents
+
+
+def required_margin(pending: int, margin_bytes: int = SPACE_MARGIN_BYTES) -> int:
+    """Headroom to demand beyond *pending*, the bytes this run still has to write.
+
+    The margin exists to absorb a **partially written copy**, so it only exists
+    while something is being written.  ``pending == 0`` is the state a run is
+    killed into after the copy step and before the delete step: every segment is
+    already in the archive, the rerun has nothing to write, and demanding a margin
+    it cannot use refuses that rerun with exit 2 forever — the wedge this script
+    exists to avoid, reachable only through the margin (issue #153).  So a
+    zero-write plan demands no headroom at all, while every non-empty plan keeps
+    the original, equally strict rule ``pending + margin``.
+
+    Sibling note: ``scripts/backfill_archived_media.py`` already skips its guard
+    when nothing is pending; the archiver was the one that did not.
+    """
+    written = max(0, int(pending))
+    return 0 if written == 0 else max(0, int(margin_bytes))
 
 
 # ── Guard 1: the target is a mount point ───────────────────────────────
@@ -1232,11 +1259,17 @@ class Archiver:
         if self.media:
             self._plan_media()
         to_copy, already, pending = self._plan_totals()
-        needed = pending + self.margin_bytes
+        # The margin scales with what is actually written: a plan with nothing
+        # pending writes nothing, so it needs no headroom and must never be
+        # refused for space (issue #153 — the wedge, reachable only via the
+        # margin).  A non-empty plan keeps the original `pending + margin` rule.
+        margin = required_margin(pending, self.margin_bytes)
+        needed = pending + margin
         free = self._free_bytes(self._mount_root if self._mount_root else self.dest)
         scope = (
             f"{pending} byte(s) to copy for {to_copy} of {len(self._transfers)} "
-            f"segment(s) ({already} already archived) + {self.margin_bytes} margin"
+            f"segment(s) ({already} already archived) + {margin} margin"
+            + ("" if pending else " — nothing to write, so no margin is demanded")
         )
         media_pending = sum(media.bytes_needed for media in self._media_transfers)
         if media_pending:
@@ -1244,7 +1277,7 @@ class Archiver:
                 f", {len(self._media_transfers)} media file(s) / "
                 f"{media_pending} byte(s)"
             )
-        if (self._transfers or self._media_transfers) and free < needed:
+        if free < needed:
             self._line(FAIL, f"{free} byte(s) free on the target, {needed} needed ({scope})")
             self._record("free-space", FAIL)
             return self._refuse("insufficient free space on the target")

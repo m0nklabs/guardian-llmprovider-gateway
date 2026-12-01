@@ -709,21 +709,26 @@ def test_already_archived_file_is_skipped_and_still_cleaned_up(sandbox: Sandbox)
     assert not made["a"].exists(), "the verified source file is finally deleted"
 
 
-def _interrupted_run_fixture(sandbox: Sandbox, count: int = 3) -> dict[str, pathlib.Path]:
-    """N cold segments in the source, N-1 of them *already copied* to the archive.
+def _interrupted_run_fixture(
+    sandbox: Sandbox, count: int = 3, copied: int | None = None
+) -> dict[str, pathlib.Path]:
+    """N cold segments in the source, ``copied`` of them *already in the archive*.
 
-    This is the state left by a run that was killed after the copy step and before
-    the delete step: ``systemctl stop``, a reboot, an OOM kill, or the unit's own
-    ``TimeoutStartSec`` during the first multi-hour backlog run.
+    The default (N-1 copied) is the state left by a run killed after the copy step
+    and before the delete step: ``systemctl stop``, a reboot, an OOM kill, or the
+    unit's own ``TimeoutStartSec`` during the first multi-hour backlog run.
+    ``copied=count`` is the same kill one segment later — every source is already
+    archived, so the rerun has nothing to write at all.
     """
     made: dict[str, pathlib.Path] = {}
     sandbox.dest.mkdir(parents=True)
+    already_there = count - 1 if copied is None else copied
     for index in range(count):
         name = f"guardian_capture_17000000{index}0_{index}.jsonl.gz"
         segment = make_segment(sandbox.source, name, mtime=COLD)
         sidecar = make_sidecar(segment)
         made[name] = segment
-        if index < count - 1:  # ...and this one already sits in the archive
+        if index < already_there:  # ...and this one already sits in the archive
             shutil.copy2(segment, sandbox.dest / segment.name)
             shutil.copy2(sidecar, sandbox.dest / sidecar.name)
     return made
@@ -780,6 +785,78 @@ def test_refuses_when_space_for_the_real_remaining_set_is_short(sandbox: Sandbox
 
     assert code == archive.EXIT_REFUSED
     assert snapshot(sandbox.source) == before, "a refusal touches nothing"
+    assert not (sandbox.dest / archive.LOG_NAME).exists()
+
+
+def test_required_margin_is_demanded_only_when_something_is_written() -> None:
+    """The margin rule itself: no bytes written, no headroom owed (issue #153)."""
+    assert archive.required_margin(0) == 0
+    assert archive.required_margin(0, 4096) == 0
+    assert archive.required_margin(1, 4096) == 4096
+    assert archive.required_margin(10**9, 4096) == 4096
+    assert archive.required_margin(1) == archive.SPACE_MARGIN_BYTES
+
+
+def test_a_zero_write_run_is_not_refused_for_the_margin(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Nothing to write means no margin is owed, so the run proceeds and deletes.
+
+    The kill was one segment later than the fixture above: every frozen segment is
+    already in the archive, so this run has **0 bytes** to copy.  It still demanded
+    the full 1 GiB margin, and an archive filesystem that had meanwhile drifted
+    below that margin refused every hourly run with exit 2 while the verified
+    sources sat there undeleted — the wedge the archiver exists to avoid, reachable
+    only through the margin.  The margin absorbs a partially written copy; there
+    is no copy here, so there is nothing to absorb.
+    """
+    made = _interrupted_run_fixture(sandbox, count=3, copied=3)
+    margin = archive.SPACE_MARGIN_BYTES
+    # Below the margin the old guard demanded, and every segment is verified-present
+    # in the archive already.
+    sandbox.free = margin - 1
+
+    archiver = sandbox.archiver()  # the production 1 GiB margin
+    assert archiver.run() == archive.EXIT_OK, "a zero-write run must not refuse"
+    output = capsys.readouterr().out
+
+    assert archiver.outcome.files_skipped == 3, "nothing was copied again"
+    assert archiver.outcome.files_moved == 3, "the verified sources are deleted"
+    assert "0 byte(s) to copy for 0 of 3 segment(s) (3 already archived) + 0 margin" in output
+    assert "nothing to write, so no margin is demanded" in output
+    for name, segment in made.items():
+        assert not segment.exists(), f"{name} must be deleted, not held hostage"
+        assert (sandbox.dest / name).is_file()
+    assert "result=ok" in audit_lines(sandbox)[0]
+
+
+def test_a_non_empty_plan_still_demands_pending_plus_the_margin(sandbox: Sandbox) -> None:
+    """The strictness is unchanged where it matters: the margin is still owed.
+
+    Same shape as the zero-write case above but with one segment still to copy:
+    one byte short of ``pending + margin`` refuses, touches nothing and writes no
+    audit line.  Without this pair, "the margin scales with the write" could be
+    implemented by simply dropping the margin.
+    """
+    made = _interrupted_run_fixture(sandbox, count=3)  # one segment still pending
+    margin = archive.SPACE_MARGIN_BYTES
+    remaining = [
+        segment for name, segment in made.items() if not (sandbox.dest / name).exists()
+    ]
+    assert len(remaining) == 1
+    pending = (
+        remaining[0].stat().st_size
+        + remaining[0].with_suffix(".sha256").stat().st_size
+    )
+    sandbox.free = pending + margin - 1
+
+    before = snapshot(sandbox.source)
+    archive_before = dest_files(sandbox)
+    code = sandbox.archiver().run()  # the production 1 GiB margin
+
+    assert code == archive.EXIT_REFUSED, "one byte short of pending + margin still refuses"
+    assert snapshot(sandbox.source) == before, "a refusal touches nothing"
+    assert dest_files(sandbox) == archive_before, "the archive is untouched too"
     assert not (sandbox.dest / archive.LOG_NAME).exists()
 
 
