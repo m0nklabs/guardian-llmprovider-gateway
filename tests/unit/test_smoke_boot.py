@@ -564,18 +564,42 @@ def test_neutralize_maintenance_stops_ignores_an_empty_or_invalid_document(tmp_p
     assert smoke.neutralize_maintenance_stops(tmp_path / "missing") == []
 
 
-def test_neutralize_maintenance_stops_against_the_real_repo_config(tmp_path):
-    """Pin the actual hazard: the shipped config stops two production units."""
+def test_the_shipped_config_names_no_unit_and_is_never_written(tmp_path):
+    """#147: the shipped stop list is empty; the helper still blanks an old copy.
+
+    Until 2026-12-01 this test pinned the opposite hazard — "the shipped config
+    stops two production units".  The repository list is now empty on purpose
+    (host service names are host-local configuration), so the protective
+    function moves to the second half: the helper must still do its job on the
+    same document shape when a host-local copy or an older checkout names units,
+    and the repo's own file must never be written.
+    """
     config_dir = tmp_path / "config"
     config_dir.mkdir()
-    shutil.copy2(REPO / "config" / "global.settings.yaml", config_dir / "global.settings.yaml")
-    removed = smoke.neutralize_maintenance_stops(config_dir)
-    assert removed == ["caramba-backend", "agent-forge"]
+    shipped = REPO / "config" / "global.settings.yaml"
+    shutil.copy2(shipped, config_dir / "global.settings.yaml")
+
+    # 1. Nothing to neutralize in the shipped config, and no rewrite.
+    before = (config_dir / "global.settings.yaml").read_text()
+    assert smoke.neutralize_maintenance_stops(config_dir) == []
+    assert (config_dir / "global.settings.yaml").read_text() == before
+
+    # 2. The same document, with names added, is still blanked and reported.
+    document = yaml_safe_load(config_dir / "global.settings.yaml")
+    assert document["services_to_stop"] == []
+    document["services_to_stop"] = ["caramba-backend", "agent-forge"]
+    (config_dir / "global.settings.yaml").write_text(
+        yaml.safe_dump(document, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    assert smoke.neutralize_maintenance_stops(config_dir) == [
+        "caramba-backend",
+        "agent-forge",
+    ]
     assert yaml_safe_load(config_dir / "global.settings.yaml")["services_to_stop"] == []
-    # The repo's own file is never written.
-    assert "services_to_stop:\n- caramba-backend" in (
-        REPO / "config" / "global.settings.yaml"
-    ).read_text()
+
+    # 3. The repo's own file is never written.
+    assert "services_to_stop: []" in shipped.read_text()
 
 
 # ── Operator-facing output and the parser ──────────────────────────────

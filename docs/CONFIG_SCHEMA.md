@@ -73,7 +73,7 @@ config/
 |---|---|
 | `providers` | `providers/<naam>.settings.yaml` — één document per provider (F2) |
 | `context_overrides` | per-provider `models:`-blok (context_window) — was `models.cloud.overrides.yaml` |
-| `proxy`, `services`, `services_to_stop`, `queue`, `timeouts`, `scaler`, `benchmark` | `global.settings.yaml` |
+| `proxy`, `services`, `services_to_stop`, `services_control`, `queue`, `timeouts`, `scaler`, `benchmark` | `global.settings.yaml` |
 | `capture`, `grammar`, `cloud_retry`, `failover_health` | `global.settings.yaml` |
 | `failover_groups` (failover.py) | `global.settings.yaml` |
 
@@ -203,7 +203,7 @@ Sources: [OpenRouter service tiers](https://openrouter.ai/docs/guides/features/s
 | `context_overrides` | `proxy/providers.py` |
 | `services` | `engine/manager.py` |
 | `benchmark` | `scheduler/manager.py` |
-| `services_to_stop` | `scheduler/manager.py` |
+| `services_to_stop`, `services_control` | `scheduler/manager.py` |
 | `failover_groups` | `proxy/failover.py` |
 
 `app/config_loader.py` = centrale leesswitch: merges de nieuwe files tot het
@@ -531,3 +531,41 @@ What a record contains, and what it can never contain, is stated in
 `docs/API_REFERENCE.md` ("Audit records") and in the decision record §11.1. There
 is no key to disable the audit itself: `log_decisions: false` only removes the
 log line, and the bounded buffer plus the metric keep the decision observable.
+
+## 13. `services_control` — idle-window host service authority (2026-12-01, #147)
+
+The scheduler can stop and start **host** systemd units inside the idle window.
+That authority is opt-in; the repository config is what smoke tests, staging
+instances and throwaway roots copy, so a boot must never inherit it.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `services_to_stop` | list of unit names | `[]` | Units the scheduler stops when the window opens and starts again when it closes. **Empty in the repository on purpose**: host service names are host-local configuration, and a deployment that wants this names its own units in its own copy. |
+| `services_control.enabled` | boolean | `false` | The authority switch. With it absent or `false` the scheduler runs **no** systemd command at all — not for stop, not for start — and logs one informational line per window transition naming the services it refused. |
+
+Rules:
+
+| Condition | Behaviour |
+| --- | --- |
+| section and flag absent | authority off (no `systemd` action anywhere) |
+| `enabled: false` | authority off, one refusal line per transition when the list is not empty |
+| `enabled: true`, empty list | quiet: nothing to do, nothing to explain |
+| `enabled: true`, unit file found | the existing `sudo systemctl <stop\|start> <unit>` behaviour, unchanged |
+| `enabled: true`, `not-found` or `masked` unit | skipped with a `WARNING` naming the unit and the reason — no privileged call |
+| `enabled` not a boolean (`"maybe"`, `1`, a list, empty) | **startup fails** with a `ValueError`; a malformed safety switch is never read as `false` |
+| `services_control` not a mapping | **startup fails** with a `ValueError` |
+
+The existence check is a read-only scan of systemd's unit load path
+(`systemd.unit(5)`), so it needs no privilege and runs no command. Two limits
+are accepted and both degrade to a skip, never to a privileged call: a
+`UnitPath=` override in `/etc/systemd/system.conf` is not modelled, and a
+transient unit (`systemd-run --unit=…`) exists only in the manager's memory and
+therefore reads as `not-found`. The window evaluation takes an injectable clock
+(`SchedulerManager.is_idle_window(now=...)`), so no test depends on the real
+weekday; the window itself is host-local wall-clock time (this host is UTC, which
+is why the measured window is 04:00–11:00 UTC).
+
+Measured 2026-12-01: `caramba-backend` and `agent-forge` — the two names this
+file carried until then — have no unit file anywhere in that search path, so
+every weekday between 04:00 and 11:00 UTC Guardian was issuing two failing
+`sudo systemctl stop` calls and swallowing the error.
