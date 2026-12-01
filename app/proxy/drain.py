@@ -527,6 +527,11 @@ class ShutdownCoordinator:
                     self.terminate_grace_s,
                 )
                 task.cancel()
+                # Even here the request's own cleanup gets its grace period: a
+                # cancelled task that unwinds properly finishes its ``finally``
+                # blocks, and the drain must not report "nothing left" before
+                # that.  Only a task that survives even this is abandoned.
+                await asyncio.wait({task}, timeout=self.terminate_grace_s)
             # The task's own ``finally`` calls untrack(); drop it here too so a
             # task that was already gone cannot keep the drain open.
             self._requests.pop(tracked.token, None)
@@ -728,13 +733,28 @@ class DrainGateMiddleware:
             # Nothing to add: the app's own result or exception propagates exactly
             # as it did when it ran inline (uvicorn handles the 500 case).
             await app_task
-        except asyncio.CancelledError:
-            if not app_task.done():
-                app_task.cancel()
-            raise
         finally:
             terminate_task.cancel()
             with suppress(asyncio.CancelledError):
                 await terminate_task
+            # Never untrack a request whose own cleanup is still running.  This
+            # middleware can be cancelled from the outside (the listener shutting
+            # down, the connection task being killed), and the downstream app's
+            # ``finally`` blocks — capture dispatch, upstream close, queue
+            # bookkeeping — are async: cancelling the child and walking away would
+            # let the drain see an idle process and stop the capture WAL while
+            # that cleanup was still in flight.  ``done()`` is only true once the
+            # coroutine (finally blocks included) has finished, so awaiting here
+            # is what makes the drain's "nothing left" honest on every exit path.
+            if not app_task.done():
+                app_task.cancel()
+                try:
+                    await app_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001 — the propagating exception wins
+                    logger.debug(
+                        "request task raised while it was being stopped", exc_info=True
+                    )
             _CURRENT_TOKEN.reset(context_token)
             coordinator.untrack(token)

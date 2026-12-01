@@ -195,6 +195,7 @@ only, no socket opened):
 | a body already streaming is cut, never re-statused | `test_stream_that_already_started_is_cut_not_re_statused` |
 | the request path cannot forge a log line | `test_drain_refusal_log_escapes_line_breaks_in_the_path`, `test_termination_log_escapes_line_breaks_in_the_path` |
 | an overflowing config value falls back instead of blocking startup | `test_huge_integer_shutdown_values_fall_back_instead_of_blocking_startup` |
+| a cancelled request's own cleanup finishes before the drain may close | `test_outer_cancellation_waits_for_the_request_cleanup_before_untracking`, `test_force_cancel_still_waits_for_the_cleanup_to_finish` |
 
 `scripts/smoke_boot.py` still passes (its `BACKEND_CONTACT_MARKERS` do not match
 any new log line; the graceful-shutdown marker is still written), and its
@@ -220,7 +221,7 @@ pull request for the recorded output.
   (`Cancel N running task(s), timeout graceful shutdown exceeded`) names a count
   rather than a request.
 
-## 7. Review remediation (round 2, four `[verified-bug]` findings)
+## 7. Review remediation (rounds 2 and 3)
 
 All four were reproduced before fixing, and each fix has a regression test plus a
 mutation check (fix removed → red → restored byte-identical → green).
@@ -251,4 +252,19 @@ mutation check (fix removed → red → restored byte-identical → green).
    caught with the other unusable-value cases and `math.isfinite` replaced the
    hand-rolled non-finite check. Mutation (OverflowError removed): the huge-int
    test red.
+
+5. **Detached cleanup (`app/proxy/drain.py`, round 3).** Cancelling the gate's
+   child task and returning without awaiting it left the downstream app's async
+   `finally` blocks (capture dispatch, upstream close, queue bookkeeping) running
+   *detached* while the middleware untracked the request — so the drain could
+   report "nothing left" and stop the capture WAL underneath that cleanup. That
+   is the same window this feature exists to close, in the cancellation
+   direction. The child is now cancelled and awaited on **every** exit path, and
+   the last-resort force-cancel in `_terminate` likewise waits one bounded grace
+   period for the cancellation to unwind before it abandons a task. Because the
+   coordinator now has up to three bounded wait phases, uvicorn's backstop
+   `timeout_graceful_shutdown` is `drain_timeout_seconds + 3 x grace + 5 s`
+   (36 s with the shipped values, still far below the 90 s `TimeoutStopSec`).
+   Mutation (await removed): the outer-cancellation test red; mutation (bounded
+   wait removed from the force-cancel): the force-cancel cleanup test red.
 

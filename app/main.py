@@ -428,9 +428,12 @@ class GuardianService:
         # terminates and logs each request it knows about first, so this timeout
         # exists for a connection nothing tracks.
         self.shutdown_coordinator = _drain.get_coordinator()
+        # The coordinator's worst case: the window, then up to three bounded
+        # wait phases (queue cancel unwinding, the gate's termination, and the
+        # last-resort force-cancel) — each `TERMINATION_GRACE_S` long.
         self.graceful_shutdown_timeout = (
             self.shutdown_coordinator.drain_timeout_s
-            + _drain.TERMINATION_GRACE_S
+            + 3 * _drain.TERMINATION_GRACE_S
             + 5.0
         )
         self.proxy_config = uvicorn.Config(

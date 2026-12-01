@@ -808,6 +808,99 @@ async def test_termination_log_escapes_line_breaks_in_the_path(coordinator, capl
     await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
 
 
+# ── A request's own cleanup runs before the drain may close ────────────
+
+
+async def test_outer_cancellation_waits_for_the_request_cleanup_before_untracking(
+    coordinator,
+):
+    """Cancelling the middleware must not orphan the downstream app's cleanup.
+
+    The listener shutting down (or the connection task being killed) cancels the
+    outer ASGI task.  The request's own ``finally`` blocks are async — capture
+    dispatch, upstream close, queue bookkeeping — so the middleware has to await
+    the child before it untracks, or the drain sees an idle process and stops the
+    capture WAL while that cleanup is still running.
+    """
+    cleanup_started = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    order: list[str] = []
+
+    async def app_with_blocked_cleanup(scope, receive, send):
+        try:
+            await asyncio.Event().wait()  # a request that is in flight
+        finally:
+            cleanup_started.set()
+            await cleanup_release.wait()  # a slow, async cleanup
+            order.append("cleanup-finished")
+
+    middleware = drain_mod.DrainGateMiddleware(
+        app_with_blocked_cleanup, coordinator=coordinator
+    )
+
+    async def send(message):  # pragma: no cover - nothing is sent in this test
+        return None
+
+    async def receive():  # pragma: no cover
+        await asyncio.Event().wait()
+
+    outer = asyncio.create_task(
+        middleware(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+            receive,
+            send,
+        )
+    )
+    assert await _wait_until(lambda: coordinator.in_flight())
+    coordinator.begin("test")
+
+    outer.cancel()
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+    await asyncio.sleep(0.1)  # give an unawaited child every chance to be orphaned
+
+    assert not outer.done(), (
+        "the middleware returned while the request's cleanup was still running"
+    )
+    assert coordinator.in_flight(), (
+        "the request was untracked while its cleanup was still running"
+    )
+    assert coordinator.closed is False, (
+        "the drain closed while a request cleanup was still running — capture "
+        "could have been stopped underneath it"
+    )
+
+    cleanup_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(outer, timeout=5.0)
+    assert order == ["cleanup-finished"]
+    assert coordinator.in_flight() == []
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=5.0)
+
+
+async def test_force_cancel_still_waits_for_the_cleanup_to_finish(coordinator):
+    """The last-resort force-cancel is bounded, not fire-and-forget."""
+    cleanup_finished = asyncio.Event()
+
+    async def ignores_terminate():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.1)  # async cleanup after the cancellation
+            cleanup_finished.set()
+
+    coordinator.track(path="/v1/chat/completions", task=asyncio.create_task(ignores_terminate()))
+    coordinator.drain_timeout_s = 0.02
+    coordinator.terminate_grace_s = 0.5  # long enough for the cleanup below
+
+    coordinator.begin("test")
+    await asyncio.wait_for(coordinator.wait_closed(), timeout=10.0)
+
+    assert cleanup_finished.is_set(), (
+        "the drain reported itself closed while the request's cleanup was still running"
+    )
+    assert coordinator.snapshot()["force_cancelled"] == 1
+
+
 # ── A malformed (overflowing) config value cannot block startup ────────
 
 
