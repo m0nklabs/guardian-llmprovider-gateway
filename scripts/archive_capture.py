@@ -22,8 +22,13 @@ cannot be proven:
    ``/`` is refused (exit 2) and never written to.
 2. **Source.**  The source directory must exist and be readable; a typo must
    not look like "nothing to do".
-3. **Single instance.**  An ``fcntl`` lock, non-blocking: two concurrent runs
-   would interleave a copy and a delete over the same file.
+3. **Single instance, shared with the backfill.**  An ``fcntl`` lock,
+   non-blocking: two concurrent runs would interleave a copy and a delete over the
+   same file — and so would a run of ``scripts/backfill_archived_media.py``, which
+   moves the same media out of the same tree.  Both tools take **this one** lock
+   file, so only one of them mutates the media set at a time; a run that finds it
+   held skips this iteration (exit 0) rather than refusing, because an hourly timer
+   must not turn a transient condition into a wedged unit.
 4. **Freeze the list.**  Candidates are regular ``*.jsonl.gz`` files **directly
    in** the source directory, older than the age gate, that start with the gzip
    magic bytes, and never a name containing ``current`` (the active WAL is not
@@ -258,6 +263,12 @@ RSYNC_TIMEOUT_S = 900.0
 
 LOG_NAME = "ARCHIVE.log"
 SUMS_NAME = "SHA256SUMS"
+#: The one lock of the capture-archive pair.  Both tools that copy into
+#: ``<archive>/media/`` and delete the local originals take it — this archiver and
+#: ``scripts/backfill_archived_media.py`` — so the media set is never mutated by
+#: both at once.  Two separate lock files refused neither of them, and that is how
+#: a concurrent run could delete the verified copy the other had just made
+#: (issue #157): one resource, one lock.
 LOCK_NAME = ".archive.lock"
 
 #: ``ARCHIVE.log`` result tokens (one audit line per run, after the guards).
@@ -1188,9 +1199,21 @@ class Archiver:
                 self._record("lock", FAIL)
                 return self._refuse("the single-instance lock is unusable")
             if not acquired:
-                self._line(SKIP, f"already running (lock {self.lock_path} is held)")
+                # A skip, not a refusal: this tool runs from an hourly timer, and a
+                # transient holder of the shared lock (the one-off media backfill,
+                # or an earlier run that is still going) must cost one iteration,
+                # never a wedged unit or a red one.  The backfill's side of the
+                # same lock is a refusal instead — see its docstring.
+                self._line(
+                    SKIP,
+                    f"already running (lock {self.lock_path} is held) — the archiver "
+                    "and the media backfill share this lock, so the media set is "
+                    "never mutated by both at once",
+                )
                 self._record("lock", SKIP)
-                return self._finish(EXIT_OK, "already running — nothing to do")
+                return self._finish(
+                    EXIT_OK, "already running — nothing to do; the next iteration retries"
+                )
             self._line(PASS, f"lock acquired ({self.lock_path})")
             self._record("lock", PASS)
 

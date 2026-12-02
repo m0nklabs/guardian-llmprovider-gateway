@@ -24,11 +24,16 @@ the plan is printed before anything is touched.
    and a *deleted* local file in that state would be a data loss, not a nuisance.
 2. **Source and archive must exist** and be readable: a typo must not read as
    "nothing to do".
-3. **Single instance** (``fcntl`` lock, non-blocking) so two runs cannot interleave
-   a copy and a delete over the same file.  The archiver's lock and this one are
-   separate files; a run of each at the same time is refused by neither, but the
-   archiver is the only thing that can delete a segment and it re-checks every
-   reference before deleting, so the two cannot combine into a dangling reference.
+3. **One lock with the archiver** (``fcntl``, non-blocking, ``<archive>/.archive.lock``).
+   Both tools copy into ``<archive>/media/`` and delete the local originals, so a
+   run of each at the same time mutates one media set — and exactly that
+   concurrency is what turned a failed copy into a deleted *verified* copy
+   (issue #157).  The lock file is the archiver's own, deliberately: one shared
+   resource, one lock, no second mechanism to keep in step.  The archiver still
+   skips its hourly iteration when the lock is held (exit 0 — an unattended timer
+   must not wedge on a transient condition); this tool **refuses** (exit 2),
+   because a one-off an operator typed must never report success for doing
+   nothing.
 4. **Verify against the reference, never against the copy.**  Every media file is
    hashed and compared with the ``sha256`` its own reference records; a file that
    does not match is left in place, reported as ``[FAIL]``, and the run exits 1.
@@ -41,6 +46,14 @@ the plan is printed before anything is touched.
    ``media/<name>``, so ``sha256sum -c`` covers the media like the segments.
 7. **Audit.**  One line per run in ``<archive>/BACKFILL.log`` (its own log: the
    segments' ``ARCHIVE.log`` keeps describing segment archives).
+8. **Never discards a verified copy.**  After a failed copy or a failed
+   verification the archive target is removed only when three facts are measured
+   *immediately* before the ``unlink``: it is a regular file, its own SHA-256 is
+   **not** the digest the reference records, and the local source is still present
+   and still hashes to that digest.  Anything else — a target that verifies, a
+   vanished or changed source, an unreadable file, an absent target — changes
+   nothing and is reported.  A target that verifies is a good copy and, after a
+   failed copy, may be the only one left.
 
 **Never touched.**  No segment is copied, moved, rewritten or deleted — this tool
 only moves media files and the archive manifest.  No symlink is created anywhere:
@@ -54,8 +67,9 @@ Usage::
 
 Exit codes: ``0`` success or nothing to do, ``1`` failure (a media file that could
 not be verified, copied or deleted), ``2`` refused for safety (archive not on a
-mount, missing source/archive, no space).  ``--dry-run`` changes nothing at all —
-no directory, no lock file, no log line, no manifest.
+mount, missing source/archive, no space, another capture-archive run holds the
+lock).  ``--dry-run`` changes nothing at all — no directory, no lock file, no log
+line, no manifest.
 """
 
 from __future__ import annotations
@@ -88,6 +102,7 @@ from archive_capture import (
     FAIL,
     FILE_MODE,
     LOCK_MODE,
+    LOCK_NAME,
     MEDIA_SUBDIR,
     PASS,
     SECONDS_PER_DAY,
@@ -115,7 +130,10 @@ DEFAULT_ARCHIVE = pathlib.Path("/mnt/barracuda2/guardian-capture-archive")
 DEFAULT_ARCHIVE_MOUNT = pathlib.Path("/mnt/barracuda2")
 
 BACKFILL_LOG = "BACKFILL.log"
-LOCK_NAME = ".backfill.lock"
+# ``LOCK_NAME`` is imported from ``archive_capture`` on purpose: it is the
+# archiver's own lock file, not a second one.  Both tools copy into
+# ``<archive>/media/`` and delete the local originals, so they must not run at the
+# same time (issue #157) — and two separate lock files refuse neither of them.
 
 #: What to do with one referenced media file.  ``MOVE`` is the normal outcome;
 #: the rest exist so a report can say *why* a file stayed where it is.
@@ -404,13 +422,20 @@ class Backfill:
             self._line(PASS, f"{label} directory {path} exists")
             self._record(recorder, PASS)
 
-        self._step("3/7 single-instance lock")
+        self._step("3/7 shared lock with the archiver")
         lock = InstanceLock(self.lock_path, LOCK_MODE)
         if self.dry_run:
             if probe_lock(self.lock_path) == "busy":
-                self._line(SKIP, f"already running (lock {self.lock_path} is held)")
+                self._line(
+                    SKIP,
+                    f"another capture-archive run holds the lock "
+                    f"({self.lock_path}) — no plan is measured against a media set "
+                    "that is being changed; rerun when it has finished",
+                )
                 self._record("lock", SKIP)
-                return self._finish(EXIT_OK, "already running — nothing to do")
+                return self._finish(
+                    EXIT_OK, "another capture-archive run is active — nothing planned"
+                )
             self._line(SKIP, f"not taken in dry-run (lock file {self.lock_path})")
             self._record("lock", SKIP)
         else:
@@ -421,9 +446,21 @@ class Backfill:
                 self._record("lock", FAIL)
                 return self._refuse("the single-instance lock is unusable")
             if not acquired:
-                self._line(SKIP, f"already running (lock {self.lock_path} is held)")
+                # The archiver's lock, taken by both tools: this is a refusal, not a
+                # quiet "nothing to do", because an operator's one-off must never
+                # look like it ran.  The archiver's side of the same lock is a
+                # skip (exit 0) instead — it is on a timer and self-heals.
+                self._line(
+                    SKIP,
+                    f"another capture-archive run holds the lock "
+                    f"({self.lock_path}) — the archiver and this backfill share it "
+                    "so the media set is never mutated by both at once",
+                )
                 self._record("lock", SKIP)
-                return self._finish(EXIT_OK, "already running — nothing to do")
+                return self._refuse(
+                    "another capture-archive run is mutating this archive — "
+                    "retry when it has finished"
+                )
             self._line(PASS, f"lock acquired ({self.lock_path})")
             self._record("lock", PASS)
 
@@ -787,26 +824,101 @@ class Backfill:
                 + (f": {detail[-1]}" if detail else "")
             )
 
-    def _discard_unverified(self, target: pathlib.Path) -> None:
-        """Remove an archive file that does not hash to its reference.
+    def _source_still_verified(self, reference: MediaReference) -> bool:
+        """Re-measure the local source: present *and* still the reference bytes?
 
-        Only ever called while the local source is present and verified, so nothing
-        is lost: the next run re-copies from the source instead of tripping over the
-        same bad file forever.  A stale ``SHA256SUMS`` line for it is dropped by the
-        manifest prune, which drops entries whose file is gone.
+        Planning hashed it once, but this run is not alone in the tree: the archiver
+        moves local media into the archive and deletes it, so "verified at plan
+        time" is a fact about the past.  Recomputing the digest here covers both a
+        source that vanished and one that changed.
+        """
+        local = self._local_path(reference)
+        if not is_regular_file(local):
+            return False
+        return self._digest(local) == reference.sha256
+
+    def _discard_unverified(
+        self, reference: MediaReference, target: pathlib.Path
+    ) -> bool:
+        """Remove an archive file **only** when it is proven not to be the reference copy.
+
+        The docstring this replaces promised exactly that and the code did not: it
+        unlinked whatever sat at the target after a failed copy or verify.  Those
+        two facts disagree when the target is a *good* copy and the copy attempt
+        failed for an unrelated reason — and that is not hypothetical, it is the
+        archiver running: it copies the local media file into ``<archive>/media/``,
+        verifies it and deletes the local source, so the backfill's copy then fails
+        with its source gone while the target holds the only copy left (issue #157).
+
+        So three independent facts are measured immediately before the ``unlink``,
+        and all three must hold:
+
+        1. the target is a regular file;
+        2. its own SHA-256 differs from the digest the reference records — a target
+           that matches is good bytes and is never removed;
+        3. the local source is still present *and still hashes to the reference*,
+           which is what makes the removal lossless: the next run repairs from that
+           file.  A vanished (or no-longer-matching) source means the target may be
+           the last surviving copy, so it is left alone whatever it holds.
+
+        Returns ``True`` only when a file was actually removed.  Everything else —
+        an absent target, an unreadable target, a good target, an unproven source,
+        a failed unlink — changes nothing and is reported, never guessed at.
         """
         if not is_regular_file(target):
-            return
+            return False
+        try:
+            actual = sha256_file(target)
+        except OSError as exc:
+            self._line(
+                FAIL,
+                f"{target.name}: the archive copy cannot be read ({exc}) — kept, "
+                "nothing is removed unproven",
+            )
+            return False
+        source_verified = self._source_still_verified(reference)
+        if actual == reference.sha256:
+            # Good bytes.  Removing them would be the data loss this guard exists
+            # for, whichever side of the copy the failure came from.
+            if source_verified:
+                self._detail(
+                    f"{target.name}: the archive copy verifies against the "
+                    "reference — kept"
+                )
+            else:
+                self._line(
+                    SKIP,
+                    f"{target.name}: the archive copy verifies against the "
+                    "reference and no matching local source is left — kept, it is "
+                    "the only copy",
+                )
+            return False
+        if not source_verified:
+            self._line(
+                FAIL,
+                f"{target.name}: the archive copy does not hash to the reference, "
+                "but the local source is gone or no longer matches it, so this may "
+                "be the last surviving copy — kept for inspection, the next run "
+                "fails on it instead of removing it",
+            )
+            return False
         try:
             os.unlink(str(target))
         except OSError as exc:
             self._line(
                 FAIL,
                 f"{target.name}: could not remove the unverified archive copy "
-                f"({exc}) — it will be replaced on the next run",
+                f"({exc}) — it is replaced on the next run",
             )
-            return
-        self._detail(f"removed the unverified archive copy of {target.name}")
+            return False
+        # Only ever now: a broken target with a proven good source is repair
+        # material for the next run, and leaving it would park every later run in
+        # FAILED.
+        self._detail(
+            f"removed the unverified archive copy of {target.name} — the local "
+            "source still verifies, so nothing is lost"
+        )
+        return True
 
     def _copy_and_verify(self) -> tuple[list[Decision], list[str]]:
         """Copy what the plan says and verify every copy against its reference."""
@@ -830,12 +942,23 @@ class Backfill:
                 except (OSError, RuntimeError) as exc:
                     failures.append(reference.rel)
                     self._line(
-                        FAIL, f"{reference.rel}: copy failed ({exc}) — source kept"
+                        FAIL,
+                        f"{reference.rel}: copy failed ({exc}) — "
+                        + (
+                            "source kept"
+                            if is_regular_file(self._local_path(reference))
+                            else "the local source is gone"
+                        ),
                     )
                     # A partial file from a failed copy (ENOSPC, a kill) must not be
                     # left behind: the next run would classify it as a broken archive
-                    # copy forever.  The source is intact, so dropping it is safe.
-                    self._discard_unverified(target)
+                    # copy forever.  Dropping it is only safe when the target is
+                    # provably not the reference bytes *and* the local source still
+                    # is — and after a failed copy the target may instead hold the
+                    # only good copy (the archiver moved the source out from under
+                    # this run), which is why the decision is measured, not assumed
+                    # (issue #157).
+                    self._discard_unverified(reference, target)
                     continue
             # Verify the copy against the REFERENCE digest, not against itself.
             actual = self._digest(target)
@@ -847,7 +970,7 @@ class Backfill:
                     f"{actual[:16] or '(unreadable)'}… but the reference records "
                     f"{reference.sha256[:16]}… — source kept",
                 )
-                self._discard_unverified(target)
+                self._discard_unverified(reference, target)
                 continue
             verified.append(decision)
             # Registered only here, and only now: this is the proof the manifest needs.
@@ -1132,7 +1255,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--lock-file",
         type=pathlib.Path,
         default=None,
-        help=f"single-instance lock file (default: <archive>/{LOCK_NAME})",
+        help=(
+            "lock file (default: "
+            f"<archive>/{LOCK_NAME} — the archiver's own, taken by both tools so "
+            "the two never mutate the media set at the same time)"
+        ),
     )
     parser.add_argument(
         "--copier",

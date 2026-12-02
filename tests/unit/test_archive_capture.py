@@ -2301,6 +2301,174 @@ def test_backfill_never_deletes_when_a_local_segment_is_unreadable(sandbox: Sand
     ).read_text(encoding="utf-8") or made["req-old_1.png"].is_file()
 
 
+# ── The discard guard and the shared lock (issue #157) ─────────────────
+#
+# `_discard_unverified` unlinked the archive target unconditionally, while its own
+# docstring promised to remove only a file "that does not hash to its reference".
+# They disagree exactly when the target holds a *good* copy and the copy *attempt*
+# failed for an unrelated reason, and the reported sequence makes that concrete:
+# the backfill plans a MOVE, the hourly archiver copies the same media file into
+# `<archive>/media/`, verifies it and deletes the local source, the backfill's copy
+# then fails because its source is gone — and the old code deleted the archive copy
+# that had just become the only one.  The four tests below pin the three facts the
+# unlink now needs, the end-to-end scenario, and the lock that keeps the two tools
+# from being there at the same time in the first place.
+
+
+@pytest.mark.parametrize(
+    ("target_bytes", "source_bytes", "removed"),
+    [
+        pytest.param(None, b"good", False, id="target-absent"),
+        pytest.param(b"good", b"good", False, id="good-target-good-source"),
+        pytest.param(b"good", None, False, id="good-target-source-gone"),
+        pytest.param(b"broken", b"good", True, id="bad-target-good-source"),
+        pytest.param(b"broken", None, False, id="bad-target-source-gone"),
+        pytest.param(b"broken", b"changed", False, id="bad-target-source-changed"),
+    ],
+)
+def test_discard_unverified_removes_only_proof_of_garbage(
+    sandbox: Sandbox,
+    target_bytes: bytes | None,
+    source_bytes: bytes | None,
+    removed: bool,
+) -> None:
+    """A remove needs a proven-bad target **and** a proven-good source. Nothing else.
+
+    ``id="good-target-source-gone"`` is the data loss itself: the target is the
+    reference bytes and nothing else exists, so it must survive.  ``id="bad-target-
+    source-gone"`` is the conservative half of the same rule — a broken target may
+    still be the last surviving bytes, so it is kept and reported instead of
+    "cleaned up" into nothing.
+    """
+    reference = _reference(hashlib.sha256(b"good").hexdigest())
+    tool = sandbox.backfill()
+    local = tool._local_path(reference)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    if source_bytes is not None:
+        local.write_bytes(source_bytes)
+    target = tool._archive_path(reference)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target_bytes is not None:
+        target.write_bytes(target_bytes)
+
+    assert tool._discard_unverified(reference, target) is removed
+
+    if target_bytes is None:
+        assert not target.exists(), "an absent target stays absent"
+    elif removed:
+        assert not target.exists(), "only the proven-bad target goes"
+        assert target_bytes != b"good"
+    else:
+        assert target.read_bytes() == target_bytes, "kept bytes are not rewritten"
+    assert local.exists() is (source_bytes is not None), "the source is never touched"
+
+
+def test_backfill_failed_copy_keeps_the_only_copy_when_the_source_vanished(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Acceptance: target holds a good copy, the local source vanishes mid-run.
+
+    The race is between the plan and the copy: when the plan runs, neither the
+    archive copy nor the archiver's delete has happened yet, so the decision is a
+    MOVE with ``copy=True``.  The monkeypatched copy then plays the archiver's side
+    exactly as it happens — a verified copy appears under the target and the local
+    source disappears — before failing the way a copy with no source does.
+    """
+    made = backfill_fixture(sandbox)
+    name, raw = "req-old_1.png", b"\x89PNG-old"
+    digest = hashlib.sha256(raw).hexdigest()
+    target = sandbox.dest / archive.MEDIA_SUBDIR / name
+    original = backfill.Backfill._copy_one
+
+    def copy_loses_the_race_to_the_archiver(self, source, destination):
+        if pathlib.Path(source) == made[name]:
+            shadow = pathlib.Path(destination)
+            shadow.parent.mkdir(parents=True, exist_ok=True)
+            shadow.write_bytes(raw)  # the archiver's verified copy lands first ...
+            pathlib.Path(source).unlink()  # ... and it deletes the local source
+            raise OSError("source vanished mid-run (simulated archiver move)")
+        return original(self, source, destination)
+
+    monkeypatch.setattr(
+        backfill.Backfill, "_copy_one", copy_loses_the_race_to_the_archiver
+    )
+    tool = sandbox.backfill()
+    assert not target.exists(), "the plan ran before the archiver did: a MOVE"
+    code = tool.run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE, "the failed copy is reported, never hidden"
+    assert target.is_file(), "the only surviving copy must never be deleted"
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == digest
+    assert not made[name].exists(), "the simulated archiver did move it"
+    assert "copy failed" in output
+    assert "the local source is gone" in output
+    assert "it is the only copy" in output, "the run says the target is all that is left"
+    assert tool.outcome.media_moved == 0, "nothing was moved out of the capture tree"
+    assert "media/" + name not in sums_entries(sandbox), (
+        "this run did not verify a copy, so it registers nothing"
+    )
+
+    # And the archive is not left stuck: the next run classifies the target as
+    # PRESENT, verifies it against the reference and registers it.
+    monkeypatch.undo()
+    assert sandbox.backfill().run() == archive.EXIT_OK
+    assert sums_entries(sandbox)["media/" + name] == digest
+    assert sha256sum_check(sandbox.dest).returncode == 0
+
+
+def test_the_archiver_and_the_backfill_share_one_lock(sandbox: Sandbox) -> None:
+    """Acceptance 3: one lock file for the media set, taken by both tools."""
+    assert backfill.LOCK_NAME == archive.LOCK_NAME, (
+        "the backfill takes the archiver's lock; a second name is the bug"
+    )
+    assert sandbox.backfill().lock_path == sandbox.archiver().lock_path
+    assert sandbox.backfill().lock_path.name == archive.LOCK_NAME
+
+
+def test_backfill_refuses_while_the_archiver_holds_the_lock(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    made = backfill_fixture(sandbox)
+    holder = archive.InstanceLock(sandbox.dest / archive.LOCK_NAME)
+    assert holder.acquire() is True
+    try:
+        code = sandbox.backfill().run()
+    finally:
+        holder.release()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_REFUSED, (
+        "an operator's one-off refuses; it must not report success for doing nothing"
+    )
+    assert "another capture-archive run holds the lock" in output
+    assert made["req-old_1.png"].is_file(), "nothing was moved out of the capture tree"
+    assert archived_media(sandbox) == {}, "nothing was copied into the archive"
+    assert not (sandbox.dest / backfill.BACKFILL_LOG).exists(), "nothing was logged"
+    assert not (sandbox.dest / archive.SUMS_NAME).exists()
+
+
+def test_archiver_skips_while_the_backfill_holds_the_lock(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    made = populate(sandbox)
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    holder = backfill.InstanceLock(sandbox.dest / backfill.LOCK_NAME)
+    assert holder.acquire() is True
+    try:
+        code = sandbox.archiver().run()
+    finally:
+        holder.release()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_OK, "an hourly timer skips a transient busy lock"
+    assert "already running" in output
+    assert made["a"].is_file(), "the skipped run archived nothing"
+    assert not audit_lines(sandbox), "the skipped run logged nothing"
+
+
 # ── The manifest may only contain what verification proved ────────────
 #
 # Regression (review finding on #154): `_record_run` built the manifest lines from
