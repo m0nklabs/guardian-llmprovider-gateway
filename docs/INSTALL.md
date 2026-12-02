@@ -215,6 +215,18 @@ never copies, rewrites or deletes a segment, and it has nothing to do once the
 backlog is gone (the archiver handles media from now on). Measured expectation:
 `data/capture` drops from 16 GB to about 11.5 GB.
 
+**One lock, and it never deletes its own working copy.** Both tools copy into
+`<archive>/media/` and delete the local originals, so both take **one** lock file,
+`<archive>/.archive.lock`: while either is running the other stays out of the media
+set — the archiver skips that hourly iteration (exit `0`, the timer retries), the
+backfill refuses (exit `2`, "another capture-archive run is mutating this
+archive"). And after a failed copy or a failed verification, an archive file is
+removed **only** when it is a regular file whose own SHA-256 is not the digest its
+reference records *and* the local source is still present and still hashes to that
+digest. A target that verifies is kept — the archiver moving the local source
+mid-run is exactly the case where that copy is the only one left, and the run says
+so instead of reporting a clean-looking loss.
+
 What a run guarantees, in order:
 
 * **A mount check before anything is written.** `--dest` must sit on a
