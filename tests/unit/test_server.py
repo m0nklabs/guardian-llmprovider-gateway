@@ -1944,6 +1944,13 @@ async def test_v1_post_cloud_model_without_api_key_returns_503():
     with (
         patch.object(server.provider_registry, "is_cloud_model", return_value=True),
         patch.object(server.provider_registry, "get_provider_for_model", return_value=fake_provider),
+        # Hermetic: without this patch the dynamic catalog resolves the bare
+        # name to the REAL openrouter provider from the deployment config —
+        # which is configured (API key from .env) whenever any module loading
+        # .env was imported earlier in the suite (e.g. app.main via the
+        # admission-bounds tests), so the no-key 503 branch was never reached
+        # and the test depended on import order and local .env state.
+        patch.object(server._cloud_routing._cloud_catalog, "resolve_cloud_target", return_value=None),
         patch.object(server._gw_routing, "_set_request_usage_metadata", lambda *a, **k: None),
         patch.object(server._cloud_forwarding, "_start_live_request_usage", lambda *a, **k: None),
         patch.object(server._cloud_forwarding, "_finish_live_request_usage", lambda *a, **k: None),
