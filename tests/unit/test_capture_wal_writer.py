@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pytest
 
 from app.capture.config import CaptureConfig
+from app.capture.schema import RECORD_AUTH_SECRET_ENV
 from app.capture.sink import CaptureEvent, CaptureSink
 from app.capture.wal_writer import (
     ACTIVE_FILENAME,
@@ -945,8 +946,15 @@ class TestWALWriterRetention:
         assert not old_plain.exists()
         await writer.stop()
 
+    @pytest.mark.parametrize(
+        "record_auth",
+        [
+            pytest.param(False, id="plain-records"),
+            pytest.param(True, id="record-auth"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_byte_quota_enforced(self, config, sink, tmp_capture_root):
+    async def test_byte_quota_enforced(self, config, sink, tmp_capture_root, monkeypatch, record_auth):
         """Rotated segments are deleted when the byte quota is exceeded.
 
         The quota is asserted on the completed files retention owns — the
@@ -960,7 +968,49 @@ class TestWALWriterRetention:
         backlog rather than retention — ``assert 6735 <= 1500`` on
         ``origin/main`` (issue #155), where 6735 B is exactly the byte length
         of the first 95 records of this payload.
+
+        **The batch is not one segment (measured, 2026-12-03).** This test
+        never asserted a fixed layout, but it used to *depend* on one: the
+        batch is cut by an explicit ``rotate()``, and that only holds while a
+        batch stays under ``max_file_bytes``.  The record size is not a
+        constant of this test — ``compute_record_auth`` appends a
+        ``record_auth`` object (~137 B) to every record whenever
+        ``GUARDIAN_CAPTURE_RECORD_AUTH_SECRET`` is in the environment, and
+        ``app.main`` calls ``load_dotenv(.env)`` at import, i.e. during pytest
+        collection of the full suite (``tests/unit/test_service_ports.py``
+        imports it at module scope).  On a host with that secret in ``.env``
+        the records here are 207–208 B, so a 10-record batch is 2070–2080 B —
+        over ``max_file_bytes=1024`` — and the writer's own size rotation
+        fires after records 5 *and* 10.  The 10th lands on the batch boundary:
+        the writer rotates the last record away and the explicit ``rotate()``
+        then reports ``None`` ("nothing to rotate") although the segment
+        exists.  Observed on ``origin/main``: either
+        ``AssertionError: batch 4 produced no completed segment`` or a
+        10-segment layout failing the "5 rotated segments" precondition, in
+        the same full-suite runs that failed the pre-restart gate.
+
+        So both shapes are exercised here — ``record_auth`` off gives the
+        5-segment layout (700–710 B per batch), on gives the writer-rotated
+        10-segment layout — and the assertions are written against what is
+        actually true in both: the batch is in a completed segment once the
+        active WAL is drained, no record is lost, and the sweep must prune the
+        completed bytes back under the quota.
+
+        That also fixes the second half of the same assumption: the
+        pre-rotation synchronisation used to hunt the batch's last record in
+        the ACTIVE file, which never succeeds once the writer has already
+        rotated it away (measured: the active file is gone,
+        ``_active_file_size`` is 0, and the record exists only inside a
+        completed segment — the wait then burned its full 10 s bound).
         """
+        # Pin the ambient record-auth secret instead of inheriting it, so the
+        # record size is decided by the parameter and not by whether some
+        # module happened to load .env into os.environ first.
+        if record_auth:
+            monkeypatch.setenv(RECORD_AUTH_SECRET_ENV, "quota-test-record-auth")
+        else:
+            monkeypatch.delenv(RECORD_AUTH_SECRET_ENV, raising=False)
+
         # Set a small max_capture_bytes
         small_config = replace(config,
             max_capture_bytes=500,  # Very small
@@ -971,34 +1021,95 @@ class TestWALWriterRetention:
 
         root = Path(config.capture_root)
         active = root / ACTIVE_FILENAME
-        # Cut the segments through the real writer API (wait for the batch to
-        # be fsynced, then rotate) so both the number and the payload of the
-        # completed files are fixed by this test.  A batch of 10 records stays
-        # under max_file_bytes=1024, so the writer's own size-rotation cannot
-        # fire and split one batch across two segments.
+        # Same bound as ``_wait_until``: long enough for a loaded runner to
+        # finish a rotation, short enough to fail a genuinely stuck writer.
+        drain_timeout_seconds = 10.0
+
+        from app.capture.gzip_reader import iter_records
+
+        def completed_segments() -> list[Path]:
+            """Rotated data files — the units retention accounts for."""
+            return sorted(root.glob("guardian_capture_*.jsonl.gz"))
+
+        def active_is_drained() -> bool:
+            """True once the active WAL holds no bytes.
+
+            After a rotation the writer either re-opened an empty active file
+            (explicit ``rotate()``) or left none behind (its own size
+            rotation), so both shapes read as "drained".
+            """
+            try:
+                return active.stat().st_size == 0
+            except OSError:
+                return True
+
+        def durable_records() -> int:
+            """Records readable from the active WAL plus the completed segments.
+
+            A batch's last record may already sit in a completed segment when
+            the writer rotated the batch boundary itself, so looking for it in
+            the active file only (as ``_wait_for_records`` does) would wait for
+            a record that is safely on disk.
+            """
+            total = 0
+            try:
+                total += len(list(iter_records(active)))
+            except OSError:
+                pass  # rotated away and not re-opened yet
+            for segment in completed_segments():
+                total += len(list(iter_records(segment)))
+            return total
+
+        async def drain_into_segment(batch: int) -> None:
+            """Get the batch's bytes out of the active WAL into a segment.
+
+            The explicit ``rotate()`` is retried, never asserted on: it returns
+            ``None`` both when the writer has just rotated the batch boundary
+            itself and when the size accounting has not caught up yet, and
+            neither is an error.  The loop waits on the observable state
+            instead — an empty active WAL.
+            """
+            deadline = time.monotonic() + drain_timeout_seconds
+            while not active_is_drained():
+                writer.rotate()
+                if active_is_drained():
+                    return
+                assert time.monotonic() < deadline, (
+                    f"batch {batch} did not drain out of the active WAL: "
+                    f"{writer._active_file_size} B still in flight after "
+                    f"{drain_timeout_seconds:g}s"
+                )
+                await asyncio.sleep(0.01)
+
+        # Cut the segments through the real writer API: wait until the batch is
+        # durable and accounted, ask for the rotation, then wait for the
+        # observable result — the batch's bytes are in a completed segment and
+        # the active WAL is empty.
         batch_size = 10
         batches = 5
+        records_written = 0
         for batch in range(batches):
             first_seq = batch * batch_size
             last_seq = first_seq + batch_size - 1
+            segments_at_batch_start = len(completed_segments())
             for seq in range(first_seq, last_seq + 1):
                 sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 50}))
-            await _wait_for_records(
-                writer,
-                active,
-                f'"seq":{last_seq}',
-                message=f"batch {batch} to be fsynced and accounted before rotating",
+            records_written += batch_size
+            await _wait_until(
+                lambda: durable_records() >= records_written,
+                message=f"batch {batch} ({records_written} records) to be durable",
             )
-            assert writer.rotate() is not None, f"batch {batch} produced no completed segment"
+            await drain_into_segment(batch)
+            assert len(completed_segments()) > segments_at_batch_start, (
+                f"batch {batch} produced no completed segment "
+                f"({writer._active_file_size} B left in the active WAL, "
+                f"{len(completed_segments())} segment(s) on disk)"
+            )
 
         # Stop before sweeping: retention runs INSIDE the writer loop in
         # production (never concurrently with rotation), so the manual sweep
         # must not race an in-flight rotation either.
         await writer.stop()
-
-        def completed_segments() -> list[Path]:
-            """Rotated data files — the units retention accounts for."""
-            return sorted(root.glob("guardian_capture_*.jsonl.gz"))
 
         def completed_bytes() -> int:
             """Bytes retention counts: each segment plus its sidecar.
@@ -1013,11 +1124,27 @@ class TestWALWriterRetention:
                 if f.is_file()
             )
 
+        def completed_records() -> int:
+            """Records readable back out of the completed segments."""
+            from app.capture.gzip_reader import iter_records
+
+            return sum(len(list(iter_records(segment))) for segment in completed_segments())
+
         segments_before = completed_segments()
         bytes_before = completed_bytes()
-        assert len(segments_before) == batches, (
-            f"precondition: {batches} rotated segments expected, "
+        # Lower bound, not equality: the writer may add segments of its own
+        # when a batch crosses max_file_bytes (see the docstring).
+        assert len(segments_before) >= batches, (
+            f"precondition: at least {batches} rotated segments expected "
+            f"({records_written} records in {batches} batches), "
             f"found {[f.name for f in segments_before]}"
+        )
+        # Nothing may be lost or stranded in the active WAL on the way there.
+        records_in_segments = completed_records()
+        assert records_in_segments == records_written, (
+            f"every record must end up in a completed segment: "
+            f"{records_in_segments} of {records_written} are in "
+            f"{len(segments_before)} segment(s)"
         )
         assert bytes_before > small_config.max_capture_bytes, (
             f"precondition: rotated segments ({bytes_before} B) must exceed the "
