@@ -4,6 +4,7 @@ import base64
 import contextlib
 import hashlib
 import os
+import signal
 import stat
 import string
 import struct
@@ -72,6 +73,41 @@ def _message_with_image(raw: bytes, *, text_first: bool = False) -> list[dict]:
 def _media_name(request_id: str, idx: int, raw: bytes, mime: str = "image/png") -> str:
     """The file name the writer must use for *raw* under ``(request_id, idx)``."""
     return media_file_name(request_id, idx, hashlib.sha256(raw).hexdigest(), mime)
+
+
+class HungOpen(AssertionError):
+    """A test blocked longer than its guard allows (an ``OSError``-shaped signal
+    would be indistinguishable from the failure path under test)."""
+
+
+@contextlib.contextmanager
+def no_hang(seconds: float = 5.0):
+    """Fail this test if it blocks longer than *seconds* (#169, round 3).
+
+    A blocking ``os.open`` on a FIFO never returns — no reader or writer ever
+    arrives — so a regression there would hang the whole suite instead of
+    producing a result.  ``SIGALRM`` interrupts the blocked syscall and turns the
+    hang into a failure.  POSIX and main-thread only, which is where pytest runs
+    tests.
+    """
+    if not hasattr(signal, "SIGALRM"):  # pragma: no cover - non-POSIX only
+        yield
+        return
+
+    def handler(signum, frame):
+        # Deliberately *not* a ``TimeoutError``: it subclasses ``OSError``, and
+        # ``capture`` treats every ``OSError`` as a fail-open write failure, so a
+        # guard that raises one would be swallowed by the code under test and the
+        # test would go green while blocking.
+        raise HungOpen(f"blocked for more than {seconds}s - a blocking open?")
+
+    previous = signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _mode(path) -> int:
@@ -425,6 +461,114 @@ class TestUniqueMediaPathPerPayload:
         assert reference["path"] != "media/req-legacy_0.png"
         assert legacy.read_bytes() == b"an older payload, from before #169"
         assert (tmp_path / reference["path"]).read_bytes() == _png_bytes()
+
+
+class TestNonRegularTargets:
+    """A single open site, and it refuses a non-regular target by *returning*.
+
+    The shared primitive adds ``O_NONBLOCK`` for a structural reason: a FIFO at
+    the path blocks inside the ``open`` itself, so without it the ``fstat``
+    validation never gets its turn and capture hangs instead of failing open.
+    Every test here is bounded by :func:`no_hang`, so a regression fails rather
+    than wedging the suite.
+    """
+
+    def test_the_open_helper_refuses_a_fifo_for_every_flag_set(self, tmp_path):
+        """``O_RDONLY`` waits for a writer, ``O_WRONLY`` for a reader: both hang."""
+        import app.capture.media as media_module
+
+        fifo = tmp_path / "media" / "fifo"
+        fifo.parent.mkdir()
+        os.mkfifo(fifo)
+
+        for flags in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
+            with no_hang(5):
+                with pytest.raises(OSError):
+                    media_module._open_regular_file(fifo, flags)
+            assert stat.S_ISFIFO(os.lstat(fifo).st_mode), "the FIFO is left alone"
+
+    def test_a_fifo_at_the_target_is_refused_and_left_alone(self, tmp_path):
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-fifo", 0, raw)
+        target.parent.mkdir()
+        os.mkfifo(target)
+
+        with no_hang(5):
+            out = extract_media_from_messages(
+                _image_message(), tmp_path, "req-fifo", _config()
+            )
+
+        assert out[0]["content"][0]["image_media"] == {"error": "write_failed"}
+        assert stat.S_ISFIFO(os.lstat(target).st_mode)
+        assert [path.name for path in target.parent.iterdir()] == [target.name]
+
+    def test_a_fifo_planted_between_the_create_and_the_open_is_refused(
+        self, tmp_path, monkeypatch
+    ):
+        """The window the review named: a byte-identical target turns into a FIFO.
+
+        The exclusive create raises ``EEXIST`` (the file exists), and before the
+        follow-up open the path is replaced by a FIFO — the old
+        ``O_WRONLY``-after-a-check shape hung there forever.
+        """
+        import app.capture.media as media_module
+
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-swap-fifo", 0, raw)
+        target.parent.mkdir()
+        target.write_bytes(raw)  # byte-identical: the reuse case, not a conflict
+        real_open = media_module.os.open
+        state = {"planted": False}
+
+        def planting_open(path, flags, *args, **kwargs):
+            try:
+                return real_open(path, flags, *args, **kwargs)
+            except FileExistsError:
+                if not state["planted"] and str(path) == str(target):
+                    state["planted"] = True
+                    os.unlink(path)  # "another process replaces the target"
+                    os.mkfifo(path)
+                raise
+
+        monkeypatch.setattr(media_module.os, "open", planting_open)
+
+        with no_hang(5):
+            out = extract_media_from_messages(
+                _image_message(), tmp_path, "req-swap-fifo", _config()
+            )
+
+        assert state["planted"] is True, "the swap really happened mid-write"
+        assert out[0]["content"][0]["image_media"] == {"error": "write_failed"}
+        assert stat.S_ISFIFO(os.lstat(target).st_mode)
+
+    def test_a_directory_at_the_target_is_refused(self, tmp_path):
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-dir", 0, raw)
+        target.mkdir(parents=True)
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-dir", _config())
+
+        assert out[0]["content"][0]["image_media"] == {"error": "write_failed"}
+        assert target.is_dir()
+
+    def test_reuse_keeps_the_inode_and_repairs_the_mode(self, tmp_path):
+        """The dedupe still works on the single descriptor, mode included."""
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-reuse", 0, raw)
+        target.parent.mkdir()
+        with umask(0o077):
+            target.write_bytes(raw)
+        assert _mode(target) == 0o600
+        inode = target.stat().st_ino
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-reuse", _config())
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference["path"] == f"media/{target.name}"
+        assert reference["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert target.stat().st_ino == inode, "the stored file is reused, not replaced"
+        assert _mode(target) == _config().file_mode
+        assert target.read_bytes() == raw
 
 
 class TestMediaPermissions:

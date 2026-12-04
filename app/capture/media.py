@@ -54,6 +54,19 @@ Permission invariant (issue #49):
   payload byte is written: no window in which media exists with umask-derived
   permissions, no pathname race on the mode change, and a pre-existing looser
   file is tightened on rewrite.
+
+Descriptor invariant (issue #169):
+- Every path this module opens for a payload goes through
+  :func:`_open_regular_file`: a single ``os.open`` with ``O_NOFOLLOW`` and
+  ``O_NONBLOCK``, then ``fstat`` demanding a regular file.  A symlink, FIFO,
+  device or directory is refused by *returning* a fail-open error reference —
+  never by hanging (a FIFO makes a blocking ``open`` wait for a peer, so
+  ``O_NONBLOCK`` is what lets the ``fstat`` check run at all) and never by
+  writing through it.
+- The decision — reuse byte-identical content, complete an interrupted write, or
+  refuse a different payload — and the write itself happen on that **one**
+  descriptor.  Validation and use are therefore the same object; a path cannot
+  be swapped between two syscalls to redirect either of them.
 """
 
 from __future__ import annotations
@@ -127,80 +140,111 @@ def media_file_name(request_id: str, idx: int, digest: str, mime_type: str) -> s
     return f"{request_id}_{idx}_{digest}{_extension_for(mime_type)}"
 
 
-def _classify_existing_payload(target: Path, raw: bytes) -> str:
-    """What is already stored at *target*: ``"absent"``, ``"same"`` or ``"prefix"``.
+def _open_regular_file(target: Path, flags: int, *, mode: int = 0o600) -> int:
+    """Open *target* and return a descriptor that is a **regular** file.
 
-    The path is opened **once** with ``O_NOFOLLOW`` and everything happens on
-    that descriptor.  An ``lstat``-then-``open`` pair would leave a window in
-    which anything able to write the media directory swaps the regular file for
-    a symlink: the check would pass and the read would follow the link (a link
-    to an endless device being the worst case).  Here the open itself refuses a
-    link, ``fstat`` validates the inode that was actually opened, and only a
-    **regular** file is read — a symlink, a FIFO or a directory raises
-    ``OSError`` and the caller records the fail-open reference, exactly as a
-    refused ``O_NOFOLLOW`` open on the write path does.
+    Always adds two flags, for two different reasons:
 
-    The comparison is a stream against the payload this writer already holds, so
-    the memory it can cost is one fixed-size chunk no matter what is on disk: a
-    file larger than the payload is refused from ``fstat`` without being read,
-    and one that grows while it is read is refused at the byte where it stops
-    being a prefix.  ``"same"`` means the stored bytes *are* ``raw`` (the file is
-    then reused, never rewritten); ``"prefix"`` means an interrupted write of
-    this very payload (crash, ENOSPC, kill), to be completed.  Anything else
-    raises :class:`MediaPayloadConflict`.
+    * ``O_NOFOLLOW`` — a symlink at the path is refused by the open itself
+      (``ELOOP``), so the target of a link is never opened, read or written
+      through;
+    * ``O_NONBLOCK`` — a FIFO (or another non-regular file) planted at the path
+      makes the *open* block, not the operation that follows: ``O_WRONLY`` on a
+      FIFO waits for a reader and ``O_RDONLY`` for a writer.  A blocking open
+      never returns, so the ``fstat`` validation below would never get its turn
+      and capture would hang instead of failing open.  With ``O_NONBLOCK`` the
+      open returns (``O_WRONLY`` on a reader-less FIFO raises ``ENXIO``) or
+      succeeds, and ``fstat`` then refuses what is not a regular file.
+
+    Order is the whole point: **open first, validate the descriptor**.  A check
+    on the path before the open (``lstat``, ``Path.exists``, a size lookup) can
+    be invalidated by anything able to write the directory, and the two syscalls
+    then disagree — the descriptor cannot be swapped once it exists.  A
+    descriptor that is not a regular file is closed and refused as ``OSError``,
+    which every caller turns into the fail-open error reference: never an
+    exception into inference, never a hang.
     """
+    fd = os.open(str(target), flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
     try:
-        # ``O_NOFOLLOW`` refuses a symlink at the target (ELOOP) and
-        # ``O_NONBLOCK`` keeps a planted FIFO from blocking the open; neither
-        # affects reading a regular file.  Both refusals surface as ``OSError``,
-        # which the caller records as ``write_failed``.
-        fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return "absent"
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{target} exists and is not a regular file")
-        if info.st_size > len(raw):
-            raise MediaPayloadConflict(
-                f"{target} holds {info.st_size} byte(s), more than this "
-                f"{len(raw)}-byte payload"
-            )
-        expected = memoryview(raw)
-        offset = 0
-        while True:
-            chunk = os.read(fd, PAYLOAD_COMPARE_CHUNK)
-            if not chunk:
-                break
-            end = offset + len(chunk)
-            if end > len(raw):
-                raise MediaPayloadConflict(
-                    f"{target} grew past this {len(raw)}-byte payload while it "
-                    "was being read"
-                )
-            if chunk != expected[offset:end]:
-                raise MediaPayloadConflict(
-                    f"{target} holds bytes that are not this payload"
-                )
-            offset = end
-        return "same" if offset == len(raw) else "prefix"
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    return fd
 
 
-def _apply_file_mode(target: Path, config: CaptureConfig) -> None:
-    """Apply the configured mode to an existing regular file via its descriptor.
+def _classify_open_payload(fd: int, raw: bytes) -> str:
+    """Compare an already-open target with *raw*: ``"same"`` or ``"prefix"``.
 
-    Used when the payload is already stored byte for byte — there is nothing to
-    write, but issue #49 makes the configured mode authoritative, so a file that
-    drifted is repaired.  ``fchmod`` on the descriptor cannot be redirected by a
-    symlink swapped in after the open, and ``O_NOFOLLOW`` refuses one outright.
+    ``"same"`` is the payload stored byte for byte (a retry, a replay, or the
+    same image twice under one ``(request_id, idx)``): the file is reused and
+    never rewritten.  ``"prefix"`` is a strict prefix of it — an interrupted
+    write of this very payload (crash, ENOSPC, kill between truncate and the
+    last byte) — which the caller completes.
+
+    The comparison streams the descriptor in ``PAYLOAD_COMPARE_CHUNK`` chunks
+    against a view of *raw*, so it costs one fixed-size buffer no matter what is
+    on disk: a file larger than the payload is refused from ``fstat`` without
+    being read, and one that grows while it is read is refused at the byte where
+    it stops being a prefix.  Anything else raises
+    :class:`MediaPayloadConflict`.
     """
-    fd = os.open(str(target), os.O_WRONLY | os.O_NOFOLLOW)
+    size = os.fstat(fd).st_size
+    if size > len(raw):
+        raise MediaPayloadConflict(
+            f"the stored file holds {size} byte(s), more than this "
+            f"{len(raw)}-byte payload"
+        )
+    os.lseek(fd, 0, os.SEEK_SET)
+    expected = memoryview(raw)
+    offset = 0
+    while True:
+        chunk = os.read(fd, PAYLOAD_COMPARE_CHUNK)
+        if not chunk:
+            break
+        end = offset + len(chunk)
+        if end > len(raw):
+            raise MediaPayloadConflict(
+                f"the stored file grew past this {len(raw)}-byte payload while "
+                "it was being read"
+            )
+        if chunk != expected[offset:end]:
+            raise MediaPayloadConflict("the stored file does not hold this payload")
+        offset = end
+    return "same" if offset == len(raw) else "prefix"
+
+
+def _open_payload_target(
+    target: Path, raw: bytes, config: CaptureConfig
+) -> tuple[int, str]:
+    """Open *target* for this payload; returns ``(fd, state)``.
+
+    ``state`` is ``"new"`` (this call created the file exclusively),
+    ``"prefix"`` (an interrupted write of this payload, to be completed) or
+    ``"same"`` (it already holds this payload byte for byte).  One descriptor
+    carries every later step — the comparison, the truncate of a prefix and the
+    write — so no path between two syscalls can be swapped underneath the
+    decision.
+
+    Creation is exclusive (``O_CREAT|O_EXCL``), so a file this writer did not
+    create is never truncated blind: if the name is taken, the existing file is
+    opened and compared first.
+    """
     try:
-        os.fchmod(fd, config.file_mode)
-    finally:
+        return (
+            _open_regular_file(
+                target, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=config.file_mode
+            ),
+            "new",
+        )
+    except FileExistsError:
+        fd = _open_regular_file(target, os.O_RDWR)
+    try:
+        return fd, _classify_open_payload(fd, raw)
+    except BaseException:
         os.close(fd)
+        raise
 
 
 def _ensure_media_dir(media_root: Path, config: CaptureConfig) -> None:
@@ -244,67 +288,51 @@ def _write_media_file(
     """Write one media payload; returns (relative_path, sha256).
 
     The file mode comes from configuration (``config.file_mode``), not from the
-    umask: the descriptor is created with that mode and ``os.fchmod`` applies it
-    to *that descriptor* before any payload byte is written.  ``O_CREAT``'s mode
-    is umask-masked (it can only come out stricter) and ``fchmod`` cannot be
-    redirected by a symlink swapped in after the open, so neither the create
-    window nor a pre-existing looser file can leave wider permissions behind.
-    ``O_NOFOLLOW`` refuses a symlinked target outright; the caller records a
-    fail-open error reference instead of writing through it.
+    umask: ``os.fchmod`` applies it to the descriptor that receives the payload
+    *before* any payload byte is written, so neither a umask-masked create nor a
+    pre-existing looser file can leave wider permissions behind.  A
+    pathname-based ``chmod`` would let anything able to write ``media/`` swap the
+    path for a symlink between the open and the mode change; the descriptor
+    cannot be swapped once it exists.
 
-    The name is a content address (:func:`media_file_name`), which is what makes
-    the ``O_TRUNC`` below safe — it can only ever truncate *this* payload's own
-    file.  The one case a second write reaches an existing target is therefore
-    handled by content, not by hope:
+    One descriptor decides the whole write (see :func:`_open_regular_file` and
+    :func:`_open_payload_target`), so there is no window between "look" and
+    "act" for a non-regular file to appear in:
 
-    * the payload is already stored byte for byte (a retry, a replay, or the same
-      image twice under one ``(request_id, idx)``) — the file is left alone, only
-      the configured mode is re-applied, and no byte is rewritten;
-    * the file is a strict prefix of the payload — an interrupted write of this
-      payload (crash, ENOSPC, kill between truncate and the last byte), which is
-      repaired by finishing the write;
-    * the file holds anything else — bytes this record does not describe.  That
-      needs a SHA-256 collision to arise from two payloads, but the check does
-      not rely on the assumption: it raises :class:`MediaPayloadConflict` and the
-      caller records ``write_conflict`` instead of destroying the file.
-
-    The existence check is not atomic with the ``os.open`` that follows it.
-    Guardian has exactly one writer for a capture tree, and a concurrent second
-    writer of the *same* name could only be writing the same payload (the name
-    carries the digest), so the window changes no bytes; bytes written by
-    something other than this writer are outside the contract and are what the
-    check detects.
+    * ``"new"`` — this call created the file exclusively (``O_CREAT|O_EXCL``):
+      nothing else's bytes were ever at that name, so writing is unconditional;
+    * ``"prefix"`` — the file is a strict prefix of this payload, i.e. an
+      interrupted write of it; it is truncated and rewritten on the same
+      descriptor;
+    * ``"same"`` — it already holds this payload byte for byte, so the bytes are
+      left alone (a needless rewrite of a good copy can only introduce a partial
+      one) and only the mode is re-applied;
+    * anything else is a payload this record does not describe: a
+      :class:`MediaPayloadConflict`, and the caller records ``write_conflict``
+      instead of destroying the file.  A symlink, FIFO, device or directory at
+      the name is refused as ``OSError`` (``write_failed``) — and, because the
+      open is non-blocking, refused by *returning*, never by hanging.
     """
     sha = hashlib.sha256(raw).hexdigest()
     filename = media_file_name(request_id, idx, sha, mime_type)
     rel = f"{MEDIA_SUBDIR}/{filename}"
     target = media_root / filename
     _ensure_media_dir(target.parent, config)
-    existing = _classify_existing_payload(target, raw)
-    if existing == "same":
-        # Already stored exactly as this record describes it.  Leave the bytes
-        # alone (a needless rewrite of a good copy can only introduce a partial
-        # one) and enforce the configured mode.  Failing to tighten the mode is
-        # logged, not recorded as a dropped payload: the reference resolves,
-        # which is what the record promises.
-        try:
-            _apply_file_mode(target, config)
-        except OSError as exc:
-            logger.warning("Could not apply the media file mode: %s", exc)
-        return rel, sha
-    # "prefix" is this payload's own interrupted write — the fall-through below
-    # completes it.  "absent" is the ordinary first write.
-    fd = os.open(
-        str(target),
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        config.file_mode,
-    )
+    fd, state = _open_payload_target(target, raw, config)
     try:
-        # Apply the mode to the descriptor that receives the payload: a
-        # pathname-based chmod would let a group-writable directory swap the
-        # path for a symlink between open() and the mode change, granting
-        # access to an unrelated file instead.
+        if state == "same":
+            try:
+                os.fchmod(fd, config.file_mode)
+            except OSError as exc:
+                # The reference resolves (that is what the record promises), so a
+                # mode that could not be repaired is logged, not recorded as a
+                # dropped payload.
+                logger.warning("Could not apply the media file mode: %s", exc)
+            return rel, sha
         os.fchmod(fd, config.file_mode)
+        if state == "prefix":
+            os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
         view = memoryview(raw)
         while view:
             written = os.write(fd, view)

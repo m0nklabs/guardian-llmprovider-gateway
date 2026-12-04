@@ -77,6 +77,12 @@ single implementation, and it is the writer's contract that:
   describe, and the write is refused with `{"error": "write_conflict"}` instead
   of destroying the file. The record then says "this payload was dropped", not
   "two payloads were stored".
+- **a non-regular file at the target is refused, and refused *quickly*.** The
+  decision and the write happen on one descriptor opened with `O_NOFOLLOW` and
+  `O_NONBLOCK` and validated with `fstat`, so a symlink, FIFO, device or
+  directory yields a fail-open error reference (`write_failed`) instead of being
+  written through — and a FIFO cannot hang capture, which a blocking `open`
+  would.
 
 `idx` is the content-block index **within one message**, so it is not unique on
 its own: before #169 two images at the same block index of different messages of
