@@ -1083,13 +1083,24 @@ def cmd_permissions(args: argparse.Namespace) -> None:
 
 
 def cmd_rotate(args: argparse.Namespace) -> None:
-    """Force rotation of the active capture file."""
+    """Force rotation of the active capture file.
+
+    The endpoint distinguishes "nothing to rotate" from "rotation failed"
+    (issue #168): a no-op carries ``rotated: false`` plus a ``reason``, a real
+    rotation carries the segment path, and a failure answers non-2xx, which
+    ``_api_request`` turns into a non-zero exit.
+    """
     result = _api_request("POST", "/api/capture/rotate")
-    print(f"✅ {result.get('message', 'Rotation triggered')}")
-    if "rotated_file" in result:
+    if result.get("rotated"):
+        print("✅ Rotation complete")
         print(f"   Rotated: {result['rotated_file']}")
-    if "active_file" in result:
-        print(f"   Active:  {result['active_file']}")
+        if result.get("active_file"):
+            print(f"   Active:  {result['active_file']}")
+        return
+
+    # Not rotated, and not an error: the endpoint says why.
+    reason = result.get("reason") or "unknown"
+    print(f"ℹ️  Nothing rotated ({reason}): {result.get('message', '')}".rstrip(": "))
 
 
 def cmd_enable(args: argparse.Namespace) -> None:

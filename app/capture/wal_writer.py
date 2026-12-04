@@ -49,6 +49,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -262,6 +263,74 @@ class WALWriterMetrics:
     #: kept in place (issue #156).  Counted in addition to ``files_rotated``:
     #: the file was produced, but its contents are not readable.
     segments_corrupt: int = 0
+
+
+class RotationStatus(str, Enum):
+    """Outcome of one rotation attempt (issue #168).
+
+    ``rotate()`` used to signal every outcome with ``None``, so a caller could
+    not tell "there was nothing to rotate" from "the rotation failed" — both
+    looked like success.  Each caller now receives exactly one of these.
+    """
+
+    #: A completed ``.jsonl.gz`` segment was produced; ``RotationResult.path``
+    #: names it.
+    ROTATED = "rotated"
+    #: The active file is open but holds no bytes — the ordinary no-op.
+    EMPTY = "empty"
+    #: No active file is open: the writer never opened one, or the last open
+    #: failed.  Nothing was attempted, so nothing failed.
+    NOT_OPEN = "not_open"
+    #: The rotation was attempted and raised; ``RotationResult.error`` says why.
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class RotationResult:
+    """What :meth:`CaptureWALWriter.rotate` did (issue #168).
+
+    The invariants are enforced at construction, so an impossible result
+    cannot be built and ``rotated: true`` in the API can never mean "there is
+    no rotated file":
+
+    - ``ROTATED`` carries a real ``path`` and no ``error``;
+    - ``FAILED`` carries an ``error`` and no ``path``;
+    - ``EMPTY`` and ``NOT_OPEN`` carry neither.
+
+    A segment that was produced but failed verification is ``ROTATED``: the
+    file exists and is kept (with its corrupt marker), which is what the path
+    reports.  ``FAILED`` therefore never hides a file the caller can use — see
+    :meth:`CaptureWALWriter._rotate_file_sync`.
+    """
+
+    status: RotationStatus
+    #: Completed segment path; set only for ``ROTATED``.
+    path: str | None = None
+    #: The ``OSError`` text; set only for ``FAILED``.
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status is RotationStatus.ROTATED:
+            if not self.path:
+                raise ValueError("a rotated segment must report its path")
+            if self.error is not None:
+                raise ValueError("a rotated segment must not report an error")
+            return
+        if self.status is RotationStatus.FAILED:
+            if not self.error:
+                raise ValueError("a failed rotation must report an error")
+            if self.path is not None:
+                raise ValueError("a failed rotation must not report a path")
+            return
+        if self.path is not None or self.error is not None:
+            raise ValueError(
+                f"{self.status.value} carries neither a path nor an error"
+            )
+
+    @property
+    def rotated(self) -> bool:
+        """True only when a completed segment path was produced."""
+        return self.status is RotationStatus.ROTATED
 
 
 class CaptureWALWriter:
@@ -689,25 +758,34 @@ class CaptureWALWriter:
         self._active_file_size = 0
         self._active_file_start = 0.0
 
-    def rotate(self) -> str | None:
+    def rotate(self) -> RotationResult:
         """Force rotation of the active file.
 
-        Returns the path of the rotated (.gz) file, or None if there was
-        nothing to rotate.
+        Returns a :class:`RotationResult` naming the rotated (.gz) file, or
+        why there is none.  The three situations the old ``str | None`` value
+        collapsed are separable by the caller (issue #168): nothing to rotate
+        (``EMPTY``), no active file at all (``NOT_OPEN``) and a rotation that
+        failed (``FAILED``).
 
         Also called from the manual rotation endpoint (``POST
         /api/capture/rotate`` → ``asyncio.to_thread(writer.rotate)``), i.e.
         from a worker thread the writer task does not control: the whole
         close/rename/compress/reopen sequence runs under ``_fs_lock`` so no
         write can slip into a segment that is being compressed (issue #156).
+
+        Never raises for a failed rotation: the failure is reported as
+        ``FAILED`` so the writer task (which calls
+        :meth:`_rotate_file_sync` directly) cannot be killed by one.
         """
         with self._fs_lock:
-            if self._active_file is None or self._active_file_size == 0:
-                return None
-            rotated = self._rotate_file_sync()
+            if self._active_file is None:
+                return RotationResult(RotationStatus.NOT_OPEN)
+            if self._active_file_size == 0:
+                return RotationResult(RotationStatus.EMPTY)
+            result = self._rotate_file_sync()
             # Re-open a new active file for subsequent writes
             self._open_active_file()
-            return rotated
+            return result
 
     def _needs_rotation(self) -> bool:
         """Check if the active file needs rotation (size or age limit)."""
@@ -919,16 +997,29 @@ class CaptureWALWriter:
             logger.error("Rotation failed and sidecar regeneration failed for %s: %s",
                          completed_path.name, exc)
 
-    def _rotate_file_sync(self) -> str | None:
+    def _rotate_file_sync(self) -> RotationResult:
         """Close the active plain file, rename it to its completed name,
         gzip-compress it atomically and verify the result.
 
-        Returns the path of the rotated (gzipped) file, or ``None`` if there
-        was nothing to rotate.
+        Returns a :class:`RotationResult`: ``ROTATED`` with the completed path,
+        ``NOT_OPEN`` when there is no active file, or ``FAILED`` with the
+        ``OSError`` text after :meth:`_recover_failed_rotation` ran.
+
+        A segment that fails verification is still ``ROTATED``: it is kept in
+        place with its corrupt marker and the path names it, because the
+        readable prefix is the only surviving record of those requests
+        (issue #156).  ``FAILED`` therefore never reports a file the caller
+        could have used — except the mid-flight case where recovery salvaged
+        a segment, which stays ``FAILED`` on purpose: the rotation did not
+        complete, so the caller must not count it as a clean rotation.  The
+        recovery path logs the kept file.
+
+        The writer task calls this directly (never through ``rotate()``) and
+        ignores the result, so a failed rotation leaves it running.
         """
         with self._fs_lock:
             if self._active_file is None:
-                return None
+                return RotationResult(RotationStatus.NOT_OPEN)
 
             # Save the path before closing — _close_active_file sets _active_file to None
             active_path = self._active_file
@@ -976,16 +1067,18 @@ class CaptureWALWriter:
                 if checksum is None:
                     # _seal_segment_sync already logged at ERROR, counted the
                     # segment and wrote the marker; the file stays where it is.
-                    return str(completed_path)
+                    return RotationResult(
+                        RotationStatus.ROTATED, path=str(completed_path)
+                    )
 
                 logger.info("Rotated capture file -> %s (checksum=%s)", completed_path.name, checksum[:16])
-                return str(completed_path)
+                return RotationResult(RotationStatus.ROTATED, path=str(completed_path))
 
             except OSError as exc:
                 logger.error("Failed to rotate capture file: %s", exc)
                 self._metrics.write_failures += 1
                 self._recover_failed_rotation(active_path, completed_path, plain_bytes)
-                return None
+                return RotationResult(RotationStatus.FAILED, error=str(exc))
 
     def _compute_file_checksum(self, path: Path) -> str:
         """Compute SHA-256 checksum of a file."""
@@ -1165,6 +1258,9 @@ class CaptureWALWriter:
                 # Check rotation
                 if self._needs_rotation():
                     # Gzip of up to 256MB takes seconds — MUST stay off the loop.
+                    # The result is deliberately ignored: a failed rotation is
+                    # reported as RotationStatus.FAILED, never raised, so it
+                    # cannot kill this writer task (issue #168).
                     await asyncio.to_thread(self._rotate_file_sync)
 
                 # Check retention periodically (every ~60s)
@@ -1199,6 +1295,7 @@ class CaptureWALWriter:
 
         # Final rotation
         if self._needs_rotation():
+            # Result ignored for the same reason as the in-loop rotation.
             await asyncio.to_thread(self._rotate_file_sync)
 
         logger.info("Capture WAL writer loop exited (wrote %d bytes, %d failures)",

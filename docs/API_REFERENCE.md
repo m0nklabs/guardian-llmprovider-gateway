@@ -1359,9 +1359,52 @@ message model).
 opt-in mode, retention, byte budget) plus the sink/writer metrics and disk usage
 — the `field_policies` block it reports are **Keanu defaults** for the offline
 redaction tool, not per-request Guardian filtering. `/api/capture/rotate` closes
-the active WAL file and opens a new one (returns the rotated + active paths). See
+the active WAL file and opens a new one. See
 `scripts/guardianctl.py` for the operator CLI mirroring these endpoints
 (`status`, `rotate`, `files`, plus the `export` replay/verify subcommand).
+
+#### `POST /api/capture/rotate` — response contract
+
+The endpoint reports what actually happened, because "rotation" has three
+outcomes that are not the same thing (issue #168):
+
+```json
+{"message": "Rotation complete", "rotated": true,
+ "rotated_file": "data/capture/guardian_capture_1796407256_1.jsonl.gz",
+ "active_file": "data/capture"}
+```
+
+Fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `rotated` | bool | `true` **only** when a completed segment was produced. |
+| `rotated_file` | string \| null | The segment path. Always a real path (and a file on disk) when `rotated` is `true`; always `null` when it is `false`. |
+| `reason` | string | Why nothing rotated. Present on every `rotated: false` answer, absent on success. |
+| `error` | string | The underlying `OSError` text. Present only for `reason: "rotation_failed"`. |
+| `active_file` | string | The capture root. Present on success and on the reason-coded no-ops. |
+| `message` | string | Human-readable summary; never the only signal. |
+
+Reason codes (stable — a script may match on them):
+
+| `reason` | HTTP | Meaning |
+| --- | --- | --- |
+| `nothing_to_rotate` | `200` | The active file is open but holds no bytes. The ordinary no-op. |
+| `writer_not_open` | `200` | No active file is open (never opened, or the last open failed). Nothing was attempted, so nothing failed. |
+| `capture_inactive` | `200` | Capture is disabled in config; there is no writer to rotate. |
+| `writer_not_initialized` | `200` | The capture controller has no writer instance. |
+| `rotation_failed` | `500` | The rotation was attempted and raised. `error` carries the cause; the records stay in (or return to) the active file. |
+
+So a consumer distinguishes the cases like this: `rotated: true` means a new
+segment exists at `rotated_file`; `rotated: false` with a 2xx means there was
+nothing to rotate and `reason` says which kind of nothing; a non-2xx means the
+rotation was tried and failed. Before issue #168 all three answered
+`{"rotated": true, "rotated_file": null}`, which was self-contradictory and
+wrong for the no-op and failed cases.
+
+The endpoint never raises for a failed rotation: `guardianctl rotate` exits
+non-zero on the `500`, and the writer task keeps running (its own rotation path
+reads the same outcome and continues).
 
 #### `POST /admin/load`
 

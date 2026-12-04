@@ -15,7 +15,9 @@ from typing import Any
 
 import httpx  # noqa: F401 — kept as a monkeypatch target (tests patch <module>.httpx.AsyncClient)
 from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
+from app.capture.wal_writer import RotationStatus
 from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
 from app.gateway.context_metadata import enrich_model_context_metadata
@@ -759,28 +761,90 @@ async def get_capture_status(client_id: str) -> Any:
 
 
 async def rotate_capture_file(client_id: str) -> Any:
+    """Force a rotation of the active capture file (issue #168).
+
+    The body distinguishes the outcomes instead of claiming success for all of
+    them:
+
+    - ``rotated: true`` — a completed segment exists and ``rotated_file`` is
+      its path (the only way ``rotated`` is true);
+    - ``rotated: false`` + ``reason`` — nothing was rotated, with
+      ``reason: "nothing_to_rotate"`` (empty active file), ``reason:
+      "writer_not_open"`` (no active file), ``reason: "capture_inactive"`` or
+      ``reason: "writer_not_initialized"``;
+    - ``rotated: false`` + ``reason: "rotation_failed"`` + ``error`` with
+      **HTTP 500** — the rotation was attempted and failed.
+
+    The failure is the one response that is not 2xx: a rotation an operator
+    asked for did not happen, and ``scripts/guardianctl.py rotate`` maps any
+    non-2xx to a non-zero exit.  The body keeps the same flat shape there, so
+    a consumer that reads the body still gets ``rotated``/``reason``/``error``
+    instead of an opaque ``detail``.
+    """
     controller = _get_capture_controller()
     if not controller.config.is_active:
-        return {"message": "Capture is not active", "rotated": False}
+        return {
+            "message": "Capture is not active",
+            "rotated": False,
+            "reason": "capture_inactive",
+            "rotated_file": None,
+        }
 
     writer = controller.writer
     if writer is None:
-        return {"message": "Capture writer is not initialized", "rotated": False}
+        return {
+            "message": "Capture writer is not initialized",
+            "rotated": False,
+            "reason": "writer_not_initialized",
+            "rotated_file": None,
+        }
 
-    rotated_path = None
-    active_path = None
     try:
-        rotated_path = await asyncio.to_thread(writer.rotate)
-        active_path = str(writer.get_write_path())
-    except Exception as e:
-        return {"message": f"Rotation failed: {e}", "rotated": False}
+        result = await asyncio.to_thread(writer.rotate)
+    except Exception as e:  # noqa: BLE001 — a rotation bug must not 500 opaquely
+        logger.warning("Capture rotation raised: %s", clean_log_value(str(e)))
+        return _rotation_failed_response(str(e))
 
+    active_path = str(writer.get_write_path())
+
+    if result.status is RotationStatus.ROTATED:
+        return {
+            "message": "Rotation complete",
+            "rotated": True,
+            "rotated_file": result.path,
+            "active_file": active_path,
+        }
+
+    if result.status is RotationStatus.FAILED:
+        return _rotation_failed_response(result.error or "unknown error")
+
+    # EMPTY / NOT_OPEN: nothing was rotated, and nothing went wrong.
+    empty = result.status is RotationStatus.EMPTY
     return {
-        "message": "Rotation complete",
-        "rotated": True,
-        "rotated_file": rotated_path,
+        "message": (
+            "Nothing to rotate: the active capture file is empty"
+            if empty
+            else "Nothing to rotate: no active capture file is open"
+        ),
+        "rotated": False,
+        "reason": "nothing_to_rotate" if empty else "writer_not_open",
+        "rotated_file": None,
         "active_file": active_path,
     }
+
+
+def _rotation_failed_response(error: str) -> JSONResponse:
+    """The one non-2xx rotation answer: the attempt ran and failed (#168)."""
+    return JSONResponse(
+        status_code=500,
+        content={
+            "message": f"Rotation failed: {error}",
+            "rotated": False,
+            "reason": "rotation_failed",
+            "rotated_file": None,
+            "error": error,
+        },
+    )
 
 
 

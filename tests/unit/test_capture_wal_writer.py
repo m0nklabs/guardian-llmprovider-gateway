@@ -33,6 +33,8 @@ from app.capture.wal_writer import (
     LEGACY_ACTIVE_FILENAME,
     STATE_FILENAME,
     CaptureWALWriter,
+    RotationResult,
+    RotationStatus,
     _verify_gzip_stream,
 )
 
@@ -54,6 +56,18 @@ def _active_contains(active: Path, needle: str) -> bool:
         return needle in _read_active_text(active)
     except OSError:
         return False
+
+
+def _rotated_path(result: RotationResult) -> Path:
+    """The path of the segment a ``rotate()`` call produced (issue #168).
+
+    Asserts the whole point of the result type: only a ``ROTATED`` outcome
+    carries a path, so a test that expects a segment cannot silently pass on
+    an empty or failed rotation.
+    """
+    assert result.status is RotationStatus.ROTATED, f"expected a rotation, got {result}"
+    assert result.path, "a ROTATED result must carry the segment path"
+    return Path(result.path)
 
 
 async def _wait_until(
@@ -695,9 +709,7 @@ class TestWALWriterRotation:
             message="the pre-rotation batch to be fsynced and accounted",
         )
 
-        rotated = writer.rotate()
-        assert rotated is not None
-        rotated_path = Path(rotated)
+        rotated_path = _rotated_path(writer.rotate())
         sidecar = rotated_path.with_suffix(".sha256")
         assert sidecar.exists()
         expected = hashlib.sha256(rotated_path.read_bytes()).hexdigest()
@@ -730,7 +742,7 @@ class TestWALWriterRotation:
         """Manual rotate() should return the path of the rotated .gz file."""
         # NB: use a roomy file limit so the automatic size-based rotation
         # never fires inside this test (10 events > 1024 bytes would rotate
-        # on their own and make the manual rotate() return None).
+        # on their own and make the manual rotate() report EMPTY).
         writer._config = replace(config, max_file_bytes=1 << 20)
         await writer.start()
         # Write some events to have content
@@ -743,19 +755,49 @@ class TestWALWriterRotation:
             message="the pre-rotation batch to be fsynced and accounted",
         )
 
-        rotated = writer.rotate()
-        assert rotated is not None
+        rotated = _rotated_path(writer.rotate())
         assert str(rotated).endswith(".gz")
 
         await writer.stop()
 
     @pytest.mark.asyncio
-    async def test_manual_rotate_on_empty_returns_none(self, writer, config):
-        """Rotate() on an empty/just-started writer should return None."""
+    async def test_rotate_before_the_first_write_reports_not_open(self, writer, config):
+        """No active file yet: NOT_OPEN, which is not the same as "nothing to
+        rotate" and not a failure (issue #168, case 1).
+
+        The writer opens its active file lazily on the first event, so a
+        freshly started writer has no file at all.
+        """
         await writer.start()
         # Don't write anything
-        rotated = writer.rotate()
-        assert rotated is None
+        result = writer.rotate()
+        assert result.status is RotationStatus.NOT_OPEN
+        assert result.path is None
+        assert result.error is None
+        assert result.rotated is False
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_manual_rotate_on_empty_reports_nothing_to_rotate(self, writer, sink, config):
+        """An open-but-empty active file reports EMPTY — the ordinary no-op.
+
+        Issue #168, case 2: after a rotation ``rotate()`` re-opens a fresh
+        active file, so a second call has nothing to rotate.  This used to be
+        ``None``, which the API turned into ``rotated: true`` with no file.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 0, "data": "x" * 50}))
+        await _wait_for_records(writer, active, '"seq":0', message="the seed record")
+
+        assert writer.rotate().status is RotationStatus.ROTATED
+        # The rotation re-opened a fresh, empty active file.
+        result = writer.rotate()
+        assert result.status is RotationStatus.EMPTY
+        assert result.path is None
+        assert result.error is None
+        assert result.rotated is False
         await writer.stop()
 
     @pytest.mark.asyncio
@@ -983,7 +1025,7 @@ class TestWALWriterRetention:
         over ``max_file_bytes=1024`` — and the writer's own size rotation
         fires after records 5 *and* 10.  The 10th lands on the batch boundary:
         the writer rotates the last record away and the explicit ``rotate()``
-        then reports ``None`` ("nothing to rotate") although the segment
+        then reports ``EMPTY`` ("nothing to rotate") although the segment
         exists.  Observed on ``origin/main``: either
         ``AssertionError: batch 4 produced no completed segment`` or a
         10-segment layout failing the "5 rotated segments" precondition, in
@@ -1063,8 +1105,8 @@ class TestWALWriterRetention:
         async def drain_into_segment(batch: int) -> None:
             """Get the batch's bytes out of the active WAL into a segment.
 
-            The explicit ``rotate()`` is retried, never asserted on: it returns
-            ``None`` both when the writer has just rotated the batch boundary
+            The explicit ``rotate()`` is retried, never asserted on: it reports
+            ``EMPTY`` both when the writer has just rotated the batch boundary
             itself and when the size accounting has not caught up yet, and
             neither is an error.  The loop waits on the observable state
             instead — an empty active WAL.
@@ -1459,7 +1501,7 @@ class TestWALWriterCrashRecovery:
         await writer.start()
         sink.try_put(CaptureEvent(data={"seq": 1, "event_type": "request_received"}))
         # Wait until the writer fsynced the record: rotate() would otherwise
-        # short-circuit on an empty active file and return None (the same
+        # short-circuit on an empty active file and report EMPTY (the same
         # timing race that failed test_manual_rotate_opens_new_active).
         await _wait_for_records(
             writer,
@@ -1468,8 +1510,7 @@ class TestWALWriterCrashRecovery:
             message="the first record to be fsynced and accounted before the first rotation",
         )
         # Force a rotation to increment rotation_seq
-        path = writer.rotate()
-        assert path is not None, "rotate() should return the rotated file path"
+        _rotated_path(writer.rotate())
         await writer.stop()
 
         # Restart — the writer should load the persisted rotation_seq
@@ -1488,7 +1529,7 @@ class TestWALWriterCrashRecovery:
             message="the post-restart record to be fsynced and accounted before the second rotation",
         )
         result = writer2.rotate()
-        assert result is not None
+        assert result.status is RotationStatus.ROTATED
         await writer2.stop()
 
         # The rotated filename should contain a higher sequence number
@@ -1793,14 +1834,13 @@ class TestWALWriterLegacyMigration:
             '"seq":1',
             message="the record to be fsynced and accounted before the manual rotation",
         )
-        rotated = writer.rotate()
+        rotated = _rotated_path(writer.rotate())
         await writer.stop()
 
-        assert rotated is not None
         migrated = [p for p in tmp_capture_root.glob("guardian_capture_*.jsonl.gz")
-                    if Path(rotated) != p]
+                    if rotated != p]
         assert migrated, "legacy file should be present under a completed name"
-        assert Path(rotated).name != migrated[0].name, "no name collision"
+        assert rotated.name != migrated[0].name, "no name collision"
 
     @pytest.mark.asyncio
     async def test_stale_mtime_plain_active_still_active(self, config, tmp_capture_root):
@@ -2014,10 +2054,11 @@ class TestRotationVerifiesItsOutput:
 
         with caplog.at_level(logging.ERROR):
             with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
-                rotated = writer.rotate()
+                result = writer.rotate()
 
-        assert rotated is not None, "the rotation itself still produced a segment"
-        segment = Path(rotated)
+        # A segment that was produced but does not verify is still ROTATED: the
+        # file exists and is kept, and its path reports exactly that (#168).
+        segment = _rotated_path(result)
         assert segment.exists(), "the corrupt segment must be kept"
         assert segment.read_bytes() == corrupt, "the segment bytes must be untouched"
         assert not segment.with_suffix(".sha256").exists(), (
@@ -2060,7 +2101,7 @@ class TestRotationVerifiesItsOutput:
             dst_path.write_bytes(corrupt)
 
         with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
-            segment = Path(writer.rotate())
+            segment = _rotated_path(writer.rotate())
 
         await writer.stop()
         assert segment.exists() and segment.read_bytes() == corrupt, "stop() must not touch it"
@@ -2092,7 +2133,7 @@ class TestRotationVerifiesItsOutput:
             dst_path.write_bytes(gzip.compress(raw[: len(raw) // 2]))  # valid, truncated payload
 
         with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_half):
-            segment = Path(writer.rotate())
+            segment = _rotated_path(writer.rotate())
 
         assert _verify_gzip_stream(segment) is None, "the artifact is a valid gzip stream"
         marker = _corrupt_marker_for(segment)
@@ -2128,9 +2169,11 @@ class TestRotationVerifiesItsOutput:
 
         with caplog.at_level(logging.ERROR):
             with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_then_fail):
-                rotated = writer.rotate()
+                result = writer.rotate()
 
-        assert rotated is None, "a failed rotation reports no segment"
+        assert result.status is RotationStatus.FAILED, "a failed rotation reports FAILED"
+        assert result.path is None, "a failed rotation reports no segment"
+        assert "simulated compression failure" in (result.error or ""), result.error
         segments = list(Path(config.capture_root).glob(SEGMENT_GLOB))
         assert len(segments) == 1
         segment = segments[0]
@@ -2152,7 +2195,7 @@ class TestRotationVerifiesItsOutput:
             sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 100}))
         await _wait_for_records(writer, active, '"seq":2', message="the batch before the rotation")
 
-        segment = Path(writer.rotate())
+        segment = _rotated_path(writer.rotate())
         assert _verify_gzip_stream(segment) is None
         assert _records_in(segment) == [0, 1, 2]
         sidecar = segment.with_suffix(".sha256")
@@ -2209,7 +2252,7 @@ class TestRotationVerifiesItsOutput:
         )
         assert write_holder.get("result") is True, "the in-flight record must be written"
 
-        segment = Path(rotate_holder["result"])
+        segment = _rotated_path(rotate_holder["result"])
         assert _verify_gzip_stream(segment) is None
         assert _records_in(segment) == [1, 2], (
             "the record written during rotation was lost or torn out of the segment"
@@ -2230,7 +2273,7 @@ class TestRotationVerifiesItsOutput:
             dst_path.write_bytes(_truncated_gzip_bytes(b'{"seq": 1}\n'))
 
         with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_corruptly):
-            segment = Path(writer.rotate())
+            segment = _rotated_path(writer.rotate())
         marker = _corrupt_marker_for(segment)
         assert marker.exists()
 
@@ -2241,6 +2284,71 @@ class TestRotationVerifiesItsOutput:
 
         assert not segment.exists(), "retention still retires old segments"
         assert not marker.exists(), "the marker must not outlive its segment"
+        await writer.stop()
+
+
+class TestSchedulerRotationIsFailOpen:
+    """A failed rotation must never kill the writer task (issue #168).
+
+    The writer task rotates by calling ``_rotate_file_sync()`` directly and
+    ignores its result, so a failed rotation has to be *reported*, never
+    raised, or the capture stream would stop for the rest of the process.
+    """
+
+    @pytest.mark.asyncio
+    async def test_writer_task_survives_a_failed_rotation(self, writer, sink, config):
+        writer._config = replace(config, max_file_bytes=1024)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+
+        def _fail(src_path, dst_path):
+            raise OSError(errno.EIO, "simulated compression failure")
+
+        # Enough bytes to make the writer's own size threshold fire mid-run.
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_fail):
+            for seq in range(5):
+                sink.try_put(CaptureEvent(data={"seq": seq, "data": "x" * 200}))
+            await _wait_until(
+                lambda: writer.snapshot()["writer_metrics"]["write_failures"] >= 1,
+                message="the automatic rotation to fail once",
+            )
+
+            # The loop must still be alive: the next record lands on disk.
+            sink.try_put(CaptureEvent(data={"seq": 99, "data": "y" * 20}))
+            await _wait_for_records(
+                writer,
+                active,
+                '"seq":99',
+                message="a record written after the failed rotation",
+            )
+
+        assert not writer._task.done(), "the writer task must survive a failed rotation"
+        assert writer.snapshot()["writer_metrics"]["write_failures"] >= 1
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_failed_rotation_keeps_the_records(self, writer, sink, config):
+        """Fail-open means no data loss: the bytes come back to the active slot."""
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        def _fail(src_path, dst_path):
+            raise OSError(errno.EIO, "simulated compression failure")
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_fail):
+            result = writer.rotate()
+
+        assert result.status is RotationStatus.FAILED
+        assert result.path is None
+        assert "simulated compression failure" in (result.error or "")
+        assert active.exists(), "the failed rotation restored the active file"
+        assert '"seq":1' in _read_active_text(active), "no record may be lost"
+        assert not list(Path(config.capture_root).glob(SEGMENT_GLOB)), (
+            "a failed rotation must not leave a segment behind"
+        )
         await writer.stop()
 
 
