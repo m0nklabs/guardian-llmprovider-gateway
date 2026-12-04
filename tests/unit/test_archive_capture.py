@@ -1283,6 +1283,51 @@ def test_json_summary_keeps_moved_and_scanned_bytes_apart(
     assert summary["bytes_scanned"] == withheld.stat().st_size
 
 
+def test_audit_line_keeps_media_bytes_out_of_the_segment_fields(
+    sandbox: Sandbox,
+) -> None:
+    """``bytes=`` is the segment population; media is ``media_bytes=``, in ``freed=``.
+
+    The identity ``freed == bytes + media_bytes`` has to be pinned where the media
+    term is **non-zero**, or folding media into ``bytes=`` (a mixed population
+    again) would pass every other test.
+    """
+    image = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-cold-only")
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [media_block(sandbox.source, "req-a_1.png")],
+    )
+    segment_bytes = segment.stat().st_size
+    media_bytes = image.stat().st_size
+    assert media_bytes > 0
+
+    assert sandbox.archiver().run() == archive.EXIT_OK
+
+    fields = audit_fields(sandbox)
+    assert fields["files"] == "1"
+    assert fields["bytes"] == str(segment_bytes), (
+        "bytes= counts the segment, not the media that moved with it"
+    )
+    assert fields["media_bytes"] == str(media_bytes)
+    assert fields["freed"] == str(segment_bytes + media_bytes)
+    assert int(fields["freed"]) == int(fields["bytes"]) + int(fields["media_bytes"])
+
+
+def test_audit_line_field_order_is_pinned(sandbox: Sandbox) -> None:
+    """``scanned=`` sits between ``bytes=`` and ``freed=``.
+
+    The PR that changed these fields said so in its compatibility note: a
+    positional parser shifting by one token from ``freed=`` onward is the known
+    consequence.  Pin the order so a later reorder is a red test, not a silent
+    break for whoever reads the line by position.
+    """
+    assert sandbox.archiver().run() == archive.EXIT_OK
+
+    line = audit_lines(sandbox)[0]
+    assert line.index(" bytes=") < line.index(" scanned=") < line.index(" freed=")
+
+
 def test_dry_run_does_not_promise_withheld_bytes_would_move(
     sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
 ) -> None:

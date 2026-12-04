@@ -273,7 +273,10 @@ archive copy verified), `scanned=` is the whole frozen candidate list it looked
 at, and `freed=` is the local space it gave back — `bytes=` plus `media_bytes=`.
 A run that withholds candidates therefore reports `files=0 bytes=0` with a
 non-zero `scanned=`, and a run that moves one segment out of thirty-six reports
-that segment's bytes, not the backlog's.
+that segment's bytes, not the backlog's. Lines written **before** this change
+carry no `scanned=` and used `bytes=` for the scan total, so read an old
+`bytes=` as today's `scanned=` (issue #170); `bytes=/files=` is also not bytes
+per file, because `bytes=` counts a segment's sidecar too.
 
 Dry-run first — it prints every eligible segment with its age in days, the media
 files it would move and the ones it would keep, and it changes nothing (no copy,
