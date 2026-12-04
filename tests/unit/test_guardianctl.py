@@ -251,3 +251,60 @@ class TestStatusContract:
         assert captured["endpoint"] == "/api/capture/status"
         assert data["config"] == {"enabled": True}
         assert data["retention"] == {"retention_days": 7}
+
+
+# ── rotate: the CLI must report the endpoint's real outcome (#168) ────
+
+
+def _rotate_output(gctl, monkeypatch, payload) -> str:
+    """Run ``cmd_rotate`` against a canned endpoint answer and capture stdout."""
+    import contextlib
+    import io
+
+    monkeypatch.setattr(gctl, "_api_request", lambda method, endpoint, **kw: payload)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        gctl.cmd_rotate(argparse.Namespace())
+    return buf.getvalue()
+
+
+def test_rotate_success_prints_the_segment_path(gctl, monkeypatch):
+    out = _rotate_output(
+        gctl,
+        monkeypatch,
+        {
+            "message": "Rotation complete",
+            "rotated": True,
+            "rotated_file": "/capture/guardian_capture_1_0.jsonl.gz",
+            "active_file": "/capture",
+        },
+    )
+    assert "✅ Rotation complete" in out
+    assert "Rotated: /capture/guardian_capture_1_0.jsonl.gz" in out
+
+
+def test_rotate_no_op_reports_the_reason_and_never_a_null_path(gctl, monkeypatch):
+    """The empty case used to print "Rotated: None" (issue #168)."""
+    out = _rotate_output(
+        gctl,
+        monkeypatch,
+        {
+            "message": "Nothing to rotate: the active capture file is empty",
+            "rotated": False,
+            "reason": "nothing_to_rotate",
+            "rotated_file": None,
+        },
+    )
+    assert "Nothing rotated (nothing_to_rotate)" in out
+    assert "Rotated:" not in out, "a no-op must not print a rotated file"
+    assert "None" not in out
+
+
+def test_rotate_not_open_reports_its_own_reason(gctl, monkeypatch):
+    out = _rotate_output(
+        gctl,
+        monkeypatch,
+        {"message": "Nothing to rotate: no active capture file is open",
+         "rotated": False, "reason": "writer_not_open", "rotated_file": None},
+    )
+    assert "Nothing rotated (writer_not_open)" in out
