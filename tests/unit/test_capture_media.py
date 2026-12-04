@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import os
 import stat
+import string
+import struct
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from app.capture.media import (
     ensure_media_directory,
     extract_media_from_messages,
     is_media_reference,
+    media_file_name,
 )
 
 # A tiny 1x1 PNG (valid enough for base64 round-trip + dimension sniffing).
@@ -24,6 +27,16 @@ PNG_1PX = (
 
 def _png_bytes() -> bytes:
     return base64.b64decode(PNG_1PX)
+
+
+def _png_payload(width: int, height: int) -> bytes:
+    """A PNG-*shaped* payload with the given IHDR dimensions.
+
+    Distinct bytes from :func:`_png_bytes` (which matters for #169), and real
+    enough that the dimension sniffer records ``width``/``height`` for it.
+    """
+    ihdr = struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"IDAT"
 
 
 def _config(**overrides) -> CaptureConfig:
@@ -38,6 +51,27 @@ def _image_message() -> list[dict]:
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_1PX}"}},
         ],
     }]
+
+
+def _message_with_image(raw: bytes, *, text_first: bool = False) -> list[dict]:
+    """One user message carrying *raw* as a data-URL image.
+
+    With ``text_first`` the image sits at block index 1 instead of 0, which is
+    what pins the per-message index behaviour.
+    """
+    encoded = base64.b64encode(raw).decode("ascii")
+    blocks: list[dict] = []
+    if text_first:
+        blocks.append({"type": "text", "text": "look at this"})
+    blocks.append(
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
+    )
+    return [{"role": "user", "content": blocks}]
+
+
+def _media_name(request_id: str, idx: int, raw: bytes, mime: str = "image/png") -> str:
+    """The file name the writer must use for *raw* under ``(request_id, idx)``."""
+    return media_file_name(request_id, idx, hashlib.sha256(raw).hexdigest(), mime)
 
 
 def _mode(path) -> int:
@@ -72,7 +106,8 @@ class TestOpenAIImageExtraction:
         assert media["mime_type"] == "image/png"
         assert media["size_bytes"] == len(_png_bytes())
         assert "sha256" in media and len(media["sha256"]) == 64
-        assert media["path"].startswith("media/req-1_")
+        # #169: the name is a content address, not a reusable ``req-1_1`` slot.
+        assert media["path"] == f"media/{_media_name('req-1', 1, _png_bytes())}"
         # File exists with matching hash
         target = tmp_path / media["path"]
         assert target.exists()
@@ -144,6 +179,164 @@ class TestMediaReferenceHelper:
         assert not is_media_reference({"type": "image_media"})  # missing payload
 
 
+class TestMediaNamingContract:
+    """#169: a name is ``<request_id>_<idx>_<sha256><ext>`` — a content address."""
+
+    def test_the_name_carries_the_request_the_index_and_the_digest(self):
+        digest = hashlib.sha256(_png_bytes()).hexdigest()
+        assert media_file_name("req-1", 2, digest, "image/png") == f"req-1_2_{digest}.png"
+        assert media_file_name("req-1", 2, digest, "image/jpeg") == f"req-1_2_{digest}.jpg"
+        assert media_file_name("req-1", 2, digest, "image/tiff") == f"req-1_2_{digest}.bin"
+
+    def test_the_same_bytes_map_to_the_same_name(self):
+        digest = hashlib.sha256(_png_bytes()).hexdigest()
+        assert media_file_name("req-1", 0, digest, "image/png") == media_file_name(
+            "req-1", 0, digest, "image/png"
+        )
+
+    def test_different_bytes_map_to_different_names(self):
+        first = hashlib.sha256(_png_bytes()).hexdigest()
+        second = hashlib.sha256(_png_payload(2, 2)).hexdigest()
+        assert media_file_name("req-1", 0, first, "image/png") != media_file_name(
+            "req-1", 0, second, "image/png"
+        )
+
+    def test_the_name_is_a_plain_file_directly_under_media(self):
+        """The readers' structural contract: one component, narrow charset."""
+        digest = hashlib.sha256(_png_bytes()).hexdigest()
+        allowed = set(string.ascii_letters + string.digits + "._+-")
+        for request_id in ("req-1", "9f0b0f6e-1f4b-4a4e-8f0a-2e2f0f4b6c11"):
+            name = media_file_name(request_id, 12, digest, "image/png")
+            assert "/" not in name and "\\" not in name
+            assert not name.startswith(".")
+            assert set(name) <= allowed
+            assert len(name) <= 200
+
+
+class TestUniqueMediaPathPerPayload:
+    """#169: a repeat write must never destroy the earlier payload's bytes."""
+
+    def test_two_different_payloads_under_one_request_id_and_idx_both_resolve(
+        self, tmp_path
+    ):
+        first, second = _png_bytes(), _png_payload(2, 2)
+        out_first = extract_media_from_messages(
+            _message_with_image(first, text_first=True), tmp_path, "req-169", _config()
+        )
+        out_second = extract_media_from_messages(
+            _message_with_image(second, text_first=True), tmp_path, "req-169", _config()
+        )
+        ref_first = out_first[0]["content"][1]["image_media"]
+        ref_second = out_second[0]["content"][1]["image_media"]
+
+        assert ref_first["path"] != ref_second["path"], (
+            "one (request_id, idx) must not be one file for two payloads"
+        )
+        for reference, payload in ((ref_first, first), (ref_second, second)):
+            stored = tmp_path / reference["path"]
+            assert stored.read_bytes() == payload
+            assert reference["sha256"] == hashlib.sha256(payload).hexdigest()
+            assert reference["size_bytes"] == len(payload)
+        assert sorted(path.name for path in (tmp_path / "media").iterdir()) == sorted(
+            [Path(ref_first["path"]).name, Path(ref_second["path"]).name]
+        )
+
+    def test_two_images_at_the_same_block_index_in_one_request_both_resolve(
+        self, tmp_path
+    ):
+        """``idx`` restarts per message, so this collided *within* one request."""
+        first, second = _png_bytes(), _png_payload(2, 2)
+        messages = _message_with_image(first) + _message_with_image(second)
+        out = extract_media_from_messages(messages, tmp_path, "req-169-b", _config())
+        refs = [message["content"][0]["image_media"] for message in out]
+
+        assert refs[0]["path"] != refs[1]["path"]
+        assert (tmp_path / refs[0]["path"]).read_bytes() == first
+        assert (tmp_path / refs[1]["path"]).read_bytes() == second
+
+    def test_identical_bytes_twice_reuse_one_file_without_rewriting_it(self, tmp_path):
+        first = extract_media_from_messages(_image_message(), tmp_path, "req-same", _config())
+        ref = first[0]["content"][0]["image_media"]
+        target = tmp_path / ref["path"]
+        before = (target.stat().st_ino, target.stat().st_mtime_ns)
+
+        again = extract_media_from_messages(_image_message(), tmp_path, "req-same", _config())
+        ref_again = again[0]["content"][0]["image_media"]
+
+        assert ref_again["path"] == ref["path"]
+        assert ref_again["sha256"] == ref["sha256"]
+        assert target.read_bytes() == _png_bytes()
+        assert (target.stat().st_ino, target.stat().st_mtime_ns) == before, (
+            "a duplicate payload must reuse the stored file, not rewrite it"
+        )
+        assert [path.name for path in (tmp_path / "media").iterdir()] == [target.name]
+
+    def test_a_foreign_file_at_the_target_is_refused_not_truncated(self, tmp_path):
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-foreign", 0, raw)
+        target.parent.mkdir()
+        foreign = b"\x89PNG\r\n\x1a\nsomeone else's payload"
+        target.write_bytes(foreign)
+
+        out = extract_media_from_messages(
+            _image_message(), tmp_path, "req-foreign", _config()
+        )
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference == {"error": "write_conflict"}
+        assert "sha256" not in reference and "path" not in reference
+        assert target.read_bytes() == foreign, "the stored bytes must survive"
+        assert [path.name for path in target.parent.iterdir()] == [target.name]
+
+    def test_an_oversized_foreign_file_is_refused_from_its_size(self, tmp_path):
+        """A file larger than the payload cannot be it: refused, not sampled.
+
+        The writer decides this from ``lstat`` alone, so a foreign file of any
+        size costs it no memory.
+        """
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-big", 0, raw)
+        target.parent.mkdir()
+        foreign = b"\x89PNG\r\n\x1a\n" + b"x" * (len(raw) * 4)
+        target.write_bytes(foreign)
+
+        out = extract_media_from_messages(
+            _image_message(), tmp_path, "req-big", _config()
+        )
+
+        assert out[0]["content"][0]["image_media"] == {"error": "write_conflict"}
+        assert target.read_bytes() == foreign
+        assert [path.name for path in target.parent.iterdir()] == [target.name]
+
+    def test_an_interrupted_write_of_the_same_payload_is_repaired(self, tmp_path):
+        """A crash between truncate and the last byte must not wedge the name."""
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-crash", 0, raw)
+        target.parent.mkdir()
+        target.write_bytes(raw[: len(raw) // 2])  # what a killed write leaves
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-crash", _config())
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference["path"] == f"media/{target.name}"
+        assert target.read_bytes() == raw
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == reference["sha256"]
+
+    def test_a_preexisting_file_under_an_old_name_is_untouched(self, tmp_path):
+        """The pre-#169 name is a different file: a write must not reuse it."""
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        legacy = media_dir / "req-legacy_0.png"
+        legacy.write_bytes(b"an older payload, from before #169")
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-legacy", _config())
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference["path"] != "media/req-legacy_0.png"
+        assert legacy.read_bytes() == b"an older payload, from before #169"
+        assert (tmp_path / reference["path"]).read_bytes() == _png_bytes()
+
+
 class TestMediaPermissions:
     """Issue #49: media modes come from config, never from the process umask."""
 
@@ -206,22 +399,23 @@ class TestMediaPermissions:
         assert _mode(tmp_path / ref["path"]) == cfg.file_mode
 
     def test_existing_looser_file_is_tightened(self, tmp_path):
-        """A rewrite tightens an existing file instead of leaving it alone.
+        """A target this payload owns is tightened instead of left alone.
 
         Chosen behaviour: the configured mode is authoritative for Guardian's
-        own capture artefacts, so a repeated ``<request_id>_<idx>`` path (retry,
-        replay) repairs a file that predates the explicit-mode fix instead of
-        preserving world-readable permissions — exactly the state issue #49
-        reports for the 305 historical files.
+        own capture artefacts, so a path that is written again (retry, replay,
+        the same image twice) repairs a file that predates the explicit-mode fix
+        instead of preserving world-readable permissions — exactly the state
+        issue #49 reports for the 305 historical files.  The bytes are already
+        this payload's, so #169 leaves them alone and only the mode changes.
         """
         media_dir = tmp_path / "media"
         # Drift created the way it actually happened: default creation modes
         # under a permissive umask (a 0022 shell), no explicit chmod.
         with umask(0o022):
             media_dir.mkdir()
-        existing = media_dir / "req-tighten_0.png"
+        existing = media_dir / _media_name("req-tighten", 0, _png_bytes())
         with umask(0o022):
-            existing.write_bytes(b"stale drift")
+            existing.write_bytes(_png_bytes())
         assert _mode(media_dir) == 0o755
         assert _mode(existing) == 0o644
 
@@ -232,7 +426,7 @@ class TestMediaPermissions:
             )
 
         ref = out[0]["content"][0]["image_media"]
-        assert ref["path"] == "media/req-tighten_0.png"
+        assert ref["path"] == f"media/{existing.name}"
         assert _mode(existing) == cfg.file_mode
         assert _mode(media_dir) == cfg.directory_mode
         assert existing.read_bytes() == _png_bytes()
@@ -246,15 +440,15 @@ class TestMediaPermissions:
         """
         media_dir = tmp_path / "media"
         media_dir.mkdir()
-        existing = media_dir / "req-relax_0.png"
+        existing = media_dir / _media_name("req-relax", 0, _png_bytes())
         with umask(0o077):
-            existing.write_bytes(b"old")
+            existing.write_bytes(_png_bytes())
         assert _mode(existing) == 0o600
 
         cfg = _config()
         out = extract_media_from_messages(_image_message(), tmp_path, "req-relax", cfg)
         ref = out[0]["content"][0]["image_media"]
-        assert ref["path"] == "media/req-relax_0.png"
+        assert ref["path"] == f"media/{existing.name}"
         assert _mode(existing) == cfg.file_mode
 
     def test_symlinked_target_is_refused_and_never_followed(self, tmp_path):
@@ -263,7 +457,7 @@ class TestMediaPermissions:
         media_dir.mkdir()
         outside = tmp_path / "outside.bin"
         outside.write_bytes(b"must not change")
-        (media_dir / "req-sym_0.png").symlink_to(outside)
+        (media_dir / _media_name("req-sym", 0, _png_bytes())).symlink_to(outside)
 
         out = extract_media_from_messages(
             _image_message(), tmp_path, "req-sym", _config()

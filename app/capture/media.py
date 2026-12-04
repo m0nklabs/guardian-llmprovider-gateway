@@ -9,7 +9,7 @@ from request messages, written as individual files beneath the capture root
 .. code-block:: json
 
     {"type": "image_media", "image_media": {
-        "path": "media/<request_id>_<idx>.<ext>",
+        "path": "media/<request_id>_<idx>_<sha256><ext>",
         "sha256": "<hex>", "mime_type": "image/png", "size_bytes": 123,
         "width": 800, "height": 600
     }}
@@ -17,6 +17,23 @@ from request messages, written as individual files beneath the capture root
 The ``path`` is relative to the capture root, so Keanu resolves it against
 the same root that holds the WAL files.  This keeps the WAL compact while
 remaining fully replayable — the reference carries the integrity hash.
+
+Naming invariant (issue #169):
+- A media file name is a **content address**: ``<request_id>_<idx>_<sha256>``
+  (see :func:`media_file_name`).  The digest the reference records is the
+  digest the name carries, so two different payloads can never share a path and
+  the same bytes always map to the same file.  Before #169 the name was only
+  ``<request_id>_<idx>``, which silently truncated an earlier payload — the WAL
+  kept a ``sha256`` that could never resolve again — whenever a request id was
+  replayed or one request carried two images at the same block index.
+- An existing target is never truncated blindly: byte-identical payloads are
+  reused as stored, an interrupted write of *this* payload is completed, and a
+  file with other bytes is refused with a ``write_conflict`` error reference.
+  The record says "a payload was dropped" rather than pretending both were
+  stored.
+- Readers validate a name structurally (one component under ``media/``, charset
+  ``A-Za-z0-9._+-``), never by shape, so the pre-#169 names in the archive keep
+  resolving.
 
 Fail-open invariants:
 - Base64 image bytes are NEVER written into the WAL.
@@ -45,6 +62,7 @@ import base64
 import hashlib
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -65,8 +83,84 @@ _MIME_EXT = {
 MEDIA_SUBDIR = "media"
 
 
+class MediaPayloadConflict(OSError):
+    """A *different* payload already occupies the path this payload owns.
+
+    Raised instead of truncating the file.  The caller records a
+    ``write_conflict`` error reference, which says "this payload was dropped"
+    rather than leaving two payloads to fight over one record.
+    """
+
+
 def _extension_for(mime_type: str) -> str:
     return _MIME_EXT.get((mime_type or "").lower(), ".bin")
+
+
+def media_file_name(request_id: str, idx: int, digest: str, mime_type: str) -> str:
+    """The content-addressed file name for one payload (the naming contract).
+
+    ``<request_id>_<idx>_<sha256><ext>``, where *digest* is the hex SHA-256 of
+    the payload's bytes — the same digest the reference records.  Because the
+    digest is part of the name:
+
+    * the same bytes under the same ``(request_id, idx)`` always map to the same
+      name, so a retry, a replay, or the same image twice in one request reuses
+      the stored file instead of duplicating it (and never truncates it);
+    * different bytes map to different names, so a second payload cannot take
+      the first one's file and strand its record's ``sha256``.
+
+    ``<ext>`` is the MIME-derived extension (``.png``, ``.jpg``, ``.gif``,
+    ``.webp``, else ``.bin``), so it is ``.png`` — not ``.<ext>`` — in a real
+    name.
+
+    ``request_id`` is a server-minted UUID and the digest is lowercase hex, so
+    the name stays inside the readers' contract (``scripts/archive_capture.py``
+    ``safe_media_name``: one component directly under ``media/``, characters
+    ``A-Za-z0-9._+-``, no leading dot, well under 200 characters).
+    """
+    return f"{request_id}_{idx}_{digest}{_extension_for(mime_type)}"
+
+
+def _read_existing_payload(target: Path, limit: int) -> bytes | None:
+    """Read the payload already stored at *target*; ``None`` when there is none.
+
+    ``lstat`` first and read only a **regular** file: a symlink or a directory at
+    the target is something this writer must not touch, so ``OSError`` is raised
+    and the caller records the fail-open reference — the same refusal
+    ``O_NOFOLLOW`` gives the create path, and never a write through a link.
+
+    *limit* is the size of the payload being written.  A larger file cannot be
+    that payload (nor a prefix of it), so it is refused from its size alone and
+    never buffered: the memory this can use is bounded by the payload the caller
+    already holds.
+    """
+    try:
+        info = os.lstat(str(target))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"{target} exists and is not a regular file")
+    if info.st_size > limit:
+        raise MediaPayloadConflict(
+            f"{target} holds {info.st_size} byte(s), more than this {limit}-byte payload"
+        )
+    with open(str(target), "rb") as handle:
+        return handle.read()
+
+
+def _apply_file_mode(target: Path, config: CaptureConfig) -> None:
+    """Apply the configured mode to an existing regular file via its descriptor.
+
+    Used when the payload is already stored byte for byte — there is nothing to
+    write, but issue #49 makes the configured mode authoritative, so a file that
+    drifted is repaired.  ``fchmod`` on the descriptor cannot be redirected by a
+    symlink swapped in after the open, and ``O_NOFOLLOW`` refuses one outright.
+    """
+    fd = os.open(str(target), os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, config.file_mode)
+    finally:
+        os.close(fd)
 
 
 def _ensure_media_dir(media_root: Path, config: CaptureConfig) -> None:
@@ -117,13 +211,54 @@ def _write_media_file(
     window nor a pre-existing looser file can leave wider permissions behind.
     ``O_NOFOLLOW`` refuses a symlinked target outright; the caller records a
     fail-open error reference instead of writing through it.
+
+    The name is a content address (:func:`media_file_name`), which is what makes
+    the ``O_TRUNC`` below safe — it can only ever truncate *this* payload's own
+    file.  The one case a second write reaches an existing target is therefore
+    handled by content, not by hope:
+
+    * the payload is already stored byte for byte (a retry, a replay, or the same
+      image twice under one ``(request_id, idx)``) — the file is left alone, only
+      the configured mode is re-applied, and no byte is rewritten;
+    * the file is a strict prefix of the payload — an interrupted write of this
+      payload (crash, ENOSPC, kill between truncate and the last byte), which is
+      repaired by finishing the write;
+    * the file holds anything else — bytes this record does not describe.  That
+      needs a SHA-256 collision to arise from two payloads, but the check does
+      not rely on the assumption: it raises :class:`MediaPayloadConflict` and the
+      caller records ``write_conflict`` instead of destroying the file.
+
+    The existence check is not atomic with the ``os.open`` that follows it.
+    Guardian has exactly one writer for a capture tree, and a concurrent second
+    writer of the *same* name could only be writing the same payload (the name
+    carries the digest), so the window changes no bytes; bytes written by
+    something other than this writer are outside the contract and are what the
+    check detects.
     """
-    ext = _extension_for(mime_type)
-    filename = f"{request_id}_{idx}{ext}"
+    sha = hashlib.sha256(raw).hexdigest()
+    filename = media_file_name(request_id, idx, sha, mime_type)
     rel = f"{MEDIA_SUBDIR}/{filename}"
     target = media_root / filename
     _ensure_media_dir(target.parent, config)
-    sha = hashlib.sha256(raw).hexdigest()
+    existing = _read_existing_payload(target, len(raw))
+    if existing is not None:
+        if existing == raw:
+            # Already stored exactly as this record describes it.  Leave the
+            # bytes alone (a needless rewrite of a good copy can only introduce
+            # a partial one) and enforce the configured mode.  Failing to
+            # tighten the mode is logged, not recorded as a dropped payload:
+            # the reference resolves, which is what the record promises.
+            try:
+                _apply_file_mode(target, config)
+            except OSError as exc:
+                logger.warning("Could not apply the media file mode: %s", exc)
+            return rel, sha
+        if not raw.startswith(existing):
+            raise MediaPayloadConflict(
+                f"{rel} already holds {len(existing)} byte(s) that are not this "
+                f"payload (sha256 {sha[:16]}…)"
+            )
+        # else: our own interrupted write — fall through and complete it.
     fd = os.open(
         str(target),
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
@@ -158,6 +293,45 @@ def _image_metadata_for(
     return meta
 
 
+def _store_image(
+    raw: bytes,
+    media_root: Path,
+    request_id: str,
+    idx: int,
+    mime_type: str,
+    config: CaptureConfig,
+) -> dict[str, Any]:
+    """Store one decoded payload and build the content block that references it.
+
+    One place for the two producers (OpenAI ``image_url`` and Anthropic
+    ``image``) so they cannot drift, in particular about *why* a payload is
+    missing: every failure is fail-open and carries an ``error`` marker without a
+    ``path``, so no reader resolves it and no archiver moves anything on its
+    behalf.  ``write_conflict`` means a different payload already owns the
+    content-addressed name; ``write_failed`` covers every other I/O refusal.
+    """
+    try:
+        rel, sha = _write_media_file(
+            media_root, request_id, idx, raw, mime_type, config
+        )
+    except MediaPayloadConflict as exc:
+        logger.warning(
+            "Refusing to overwrite a different payload (fail-open): %s", exc
+        )
+        return {"type": "image_media", "image_media": {"error": "write_conflict"}}
+    except OSError as exc:
+        logger.warning("Failed to write media file (fail-open): %s", exc)
+        return {"type": "image_media", "image_media": {"error": "write_failed"}}
+    return {
+        "type": "image_media",
+        "image_media": {
+            "path": rel,
+            "sha256": sha,
+            **_image_metadata_for(raw, mime_type),
+        },
+    }
+
+
 def _handle_openai_image_url(
     block: dict[str, Any],
     media_root: Path,
@@ -182,23 +356,7 @@ def _handle_openai_image_url(
     except Exception:
         logger.debug("Failed to decode image base64 — error reference only")
         return {"type": "image_media", "image_media": {"error": "decode_failed"}}
-    try:
-        rel, sha = _write_media_file(
-            media_root, request_id, idx, raw, mime_type, config
-        )
-    except OSError as exc:
-        logger.warning("Failed to write media file (fail-open): %s", exc)
-        return {"type": "image_media", "image_media": {"error": "write_failed"}}
-    meta = _image_metadata_for(raw, mime_type)
-    ref = {
-        "type": "image_media",
-        "image_media": {
-            "path": rel,
-            "sha256": sha,
-            **meta,
-        },
-    }
-    return ref
+    return _store_image(raw, media_root, request_id, idx, mime_type, config)
 
 
 def _handle_anthropic_image(
@@ -222,22 +380,7 @@ def _handle_anthropic_image(
     except Exception:
         logger.debug("Failed to decode Anthropic image base64 — error reference only")
         return {"type": "image_media", "image_media": {"error": "decode_failed"}}
-    try:
-        rel, sha = _write_media_file(
-            media_root, request_id, idx, raw, mime_type, config
-        )
-    except OSError as exc:
-        logger.warning("Failed to write media file (fail-open): %s", exc)
-        return {"type": "image_media", "image_media": {"error": "write_failed"}}
-    meta = _image_metadata_for(raw, mime_type)
-    return {
-        "type": "image_media",
-        "image_media": {
-            "path": rel,
-            "sha256": sha,
-            **meta,
-        },
-    }
+    return _store_image(raw, media_root, request_id, idx, mime_type, config)
 
 
 def extract_media_from_messages(

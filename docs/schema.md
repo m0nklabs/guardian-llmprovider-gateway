@@ -44,6 +44,80 @@ Retention is **infinite by operator decision** (2026-08-26): `retention_days: -1
 timer. `guardianctl status` shows the configured retention and the
 oldest/newest rotated file.
 
+## Media files — the path contract (#169)
+
+Binary image payloads are extracted out of the request messages into `media/`
+and replaced by a reference block; the event never carries the bytes:
+
+```json
+{"type": "image_media", "image_media": {
+    "path": "media/<request_id>_<idx>_<sha256><ext>",
+    "sha256": "<hex>", "mime_type": "image/png", "size_bytes": 123,
+    "width": 800, "height": 600
+}}
+```
+
+`path` is relative to the capture root, so it resolves against the same root that
+holds the JSONL files, and it moves with its segment into the archive.
+
+**The name is a content address** — `app/capture/media.py:media_file_name` is the
+single implementation, and it is the writer's contract that:
+
+- **the same payload always maps to the same name.** A retry, a replayed request
+  id, or the same image twice in one request reuses the stored file; the file is
+  **not** rewritten, so no spurious duplicate and no truncation is involved.
+- **two different payloads can never map to one name.** The name carries the
+  SHA-256 of the bytes it holds — the same digest the reference records — so a
+  second payload cannot take the first one's file and strand a `sha256` that can
+  never resolve again.
+- **an existing target is never truncated on faith.** If a file is already at the
+  target: byte-identical content is kept as stored (only the configured mode is
+  re-applied); a strict prefix of the payload — an interrupted write (crash,
+  ENOSPC, kill) — is completed; anything else is a payload this record does not
+  describe, and the write is refused with `{"error": "write_conflict"}` instead
+  of destroying the file. The record then says "this payload was dropped", not
+  "two payloads were stored".
+
+`idx` is the content-block index **within one message**, so it is not unique on
+its own: before #169 two images at the same block index of different messages of
+one request shared a file too, which the same content address now rules out.
+
+**Error references carry no `path`.** `write_conflict`, `write_failed`,
+`decode_failed` and `malformed_data_url` all describe a payload that is *not*
+stored; no reader resolves them and no archiver moves anything on their behalf.
+
+### Reader compatibility — old names keep resolving
+
+Names written before #169 (2026-08-26 → 2026-12-04) are
+`media/<request_id>_<idx><ext>` and are **not** migrated. Both consumers validate
+a name structurally, never by shape — exactly one component directly under
+`media/`, characters `A-Za-z0-9._+-`, no leading dot, at most 200 characters
+(`scripts/archive_capture.py:safe_media_name`) — so old and new names resolve
+identically, including in one segment that straddles the change:
+
+- `scripts/archive_capture.py` — copies, verifies (against the reference digest,
+  not the copy), lists in `SHA256SUMS` and deletes a media file together with its
+  segment.
+- `scripts/backfill_archived_media.py` — the one-off for media referenced only by
+  segments that are already archived.
+
+**Do not parse a media name.** It is an opaque key: treat it as a file name,
+never split it for a request id, index or digest.
+
+### The 5 171 files that can never be verified
+
+The pre-#169 writer reused `media/<request_id>_<idx><ext>`, so a second payload
+overwrote the first and the earlier record kept a `sha256` that no longer exists
+on disk. Measured on the 2026-12-03 dry run: **5 171 of 11 311**
+already-archived-reference media files (46 %) do not hash to the value their
+reference records. **Those bytes are gone and cannot be recovered** — the record
+survives, the payload does not. Neither tool moves or deletes them (that refusal
+is deliberate: see `docs/HANDOFF.md` and issue #169), so an archiver run that
+meets one still reports it and exits non-zero with `result=media-failed`; #169
+stops *new* files from joining that set, it does not repair the old ones. The
+archive therefore holds references that will never resolve, and must not be
+described as complete.
+
 ## Event types
 
 One inference request produces a small event sequence sharing one `request_id`:
@@ -253,6 +327,13 @@ Operational CLI: `scripts/guardianctl.py` (`status`, `files`, `rotate`,
 # provider-reported `upstream_model` (#127).
 ./venv/bin/python -m pytest tests/unit/ -k capture -q
 ```
+
+The media path contract (#169) is pinned in `tests/unit/test_capture_media.py`
+(the name shape, two payloads under one `(request_id, idx)` both resolving,
+identical bytes reusing one file, a foreign file refused instead of truncated,
+an interrupted write repaired) and in `tests/unit/test_archive_capture.py`
+(old and new names resolving through `read_segment_media`, and one segment
+carrying both shapes archived and backfilled end to end).
 
 The streaming error path is pinned end-to-end in
 `tests/unit/test_capture_stream_assembler.py` (error-only, error + `[DONE]`,

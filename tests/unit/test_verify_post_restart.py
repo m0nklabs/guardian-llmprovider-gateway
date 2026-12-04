@@ -210,8 +210,10 @@ def seed_media(
     _ensure_media_dir(media_dir, config)
     if not write_file:
         return media_dir
-    _write_media_file(media_dir, "probe", 1, b"payload", "image/png", config)
-    path = media_dir / "probe_1.png"
+    rel, _digest = _write_media_file(media_dir, "probe", 1, b"payload", "image/png", config)
+    # The writer names the file (#169: content-addressed), so take its name
+    # rather than assuming one; the fixture must not restate the naming scheme.
+    path = media_dir / Path(rel).name
     if mtime is not None:
         os.utime(path, (mtime, mtime))
     return path
