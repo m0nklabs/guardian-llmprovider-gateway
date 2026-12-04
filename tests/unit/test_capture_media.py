@@ -8,6 +8,7 @@ import signal
 import stat
 import string
 import struct
+import threading
 from pathlib import Path
 
 import pytest
@@ -569,6 +570,147 @@ class TestNonRegularTargets:
         assert target.stat().st_ino == inode, "the stored file is reused, not replaced"
         assert _mode(target) == _config().file_mode
         assert target.read_bytes() == raw
+
+
+class TestConcurrentWriters:
+    """Slot audit for #171 round 4: the interleavings of one content-addressed name.
+
+    Two payloads under one ``(request_id, idx)`` reach one file only when they are
+    byte-identical (the name is the digest), so every interleaving here is between
+    writers of *the same bytes*. That is what makes resuming at the verified
+    offset safe instead of needing a lock, and it is what these tests measure.
+    """
+
+    def test_two_writers_of_identical_bytes_converge_on_one_valid_file(self, tmp_path):
+        """Case 1: simultaneous writers of the same payload, same name."""
+        raw = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 64
+        digest = hashlib.sha256(raw).hexdigest()
+        config = _config()
+        references: list[dict] = []
+        failures: list[BaseException] = []
+        ready = threading.Barrier(2)
+
+        def writer():
+            try:
+                ready.wait(timeout=10)
+                out = extract_media_from_messages(
+                    _message_with_image(raw), tmp_path, "req-race", config
+                )
+                references.append(out[0]["content"][0]["image_media"])
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                failures.append(exc)
+
+        threads = [threading.Thread(target=writer) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        assert not any(thread.is_alive() for thread in threads), "a writer hung"
+        assert failures == []
+        assert len(references) == 2
+        assert references[0]["path"] == references[1]["path"]
+        assert references[0]["sha256"] == references[1]["sha256"] == digest
+        target = tmp_path / references[0]["path"]
+        assert target.read_bytes() == raw, "the interleaving left a complete payload"
+        assert [path.name for path in (tmp_path / "media").iterdir()] == [target.name]
+
+    def test_a_writer_completing_mid_race_is_never_truncated(self, tmp_path, monkeypatch):
+        """Case 2: A finishes the file while B is deciding, then B's write fails.
+
+        This is the harm the review described: with a truncate in B's path, A's
+        already-published bytes are discarded and the reference A returned stops
+        resolving.  B must resume (or fail) without ever shortening the file.
+        """
+        import app.capture.media as media_module
+
+        raw = b"\x89PNG\r\n\x1a\n" + b"tail-bytes" * 16
+        target = tmp_path / "media" / _media_name("req-mid", 0, raw)
+        target.parent.mkdir()
+        half = len(raw) // 2
+        target.write_bytes(raw[:half])  # A is midway through its own write
+        real_pwrite = media_module.os.pwrite
+        state = {"completed": False}
+
+        def completing_pwrite(fd, data, offset):
+            if not state["completed"]:
+                state["completed"] = True
+                # A finishes the payload exactly where B was about to write.
+                with open(str(target), "r+b") as handle:
+                    handle.seek(half)
+                    handle.write(raw[half:])
+                raise OSError("simulated write failure for B")
+            return real_pwrite(fd, data, offset)
+
+        monkeypatch.setattr(media_module.os, "pwrite", completing_pwrite)
+
+        with no_hang(5):
+            out = extract_media_from_messages(
+                _message_with_image(raw), tmp_path, "req-mid", _config()
+            )
+
+        assert state["completed"] is True, "the other writer really finished mid-race"
+        assert target.read_bytes() == raw, "B must not discard bytes A published"
+        assert out[0]["content"][0]["image_media"] == {"error": "write_failed"}
+
+    def test_a_crashed_writer_is_completed_not_merely_accepted(self, tmp_path):
+        """Case 3: A dies halfway; B must make the reference resolve again."""
+        raw = b"\x89PNG\r\n\x1a\n" + b"crashed" * 32
+        target = tmp_path / "media" / _media_name("req-crash2", 0, raw)
+        target.parent.mkdir()
+        target.write_bytes(raw[: len(raw) // 3])  # what a killed write leaves
+        with umask(0o077):
+            os.chmod(target, 0o600)  # and a mode that drifted
+
+        out = extract_media_from_messages(
+            _message_with_image(raw), tmp_path, "req-crash2", _config()
+        )
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference["path"] == f"media/{target.name}"
+        assert reference["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert target.read_bytes() == raw, "the tail was written, not accepted as is"
+        assert _mode(target) == _config().file_mode
+
+    def test_a_same_length_file_with_other_bytes_is_a_conflict(self, tmp_path):
+        """Case 4: different bytes cannot share the name, and a tampered file is caught."""
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-same-len", 0, raw)
+        target.parent.mkdir()
+        tampered = bytes([raw[0] ^ 0xFF]) + raw[1:]  # same length, one byte off
+        target.write_bytes(tampered)
+
+        out = extract_media_from_messages(
+            _image_message(), tmp_path, "req-same-len", _config()
+        )
+
+        assert out[0]["content"][0]["image_media"] == {"error": "write_conflict"}
+        assert target.read_bytes() == tampered
+
+    def test_reusing_a_complete_file_writes_nothing(self, tmp_path, monkeypatch):
+        """Case 5: the mode is repaired on the descriptor, the payload is not touched."""
+        import app.capture.media as media_module
+
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-nowrite", 0, raw)
+        target.parent.mkdir()
+        target.write_bytes(raw)
+        os.chmod(target, 0o600)
+        digest = hashlib.sha256(raw).hexdigest()
+
+        def forbidden_pwrite(fd, data, offset):
+            raise AssertionError("reuse must not write a payload byte")
+
+        monkeypatch.setattr(media_module.os, "pwrite", forbidden_pwrite)
+
+        out = extract_media_from_messages(
+            _image_message(), tmp_path, "req-nowrite", _config()
+        )
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference["sha256"] == digest
+        assert target.read_bytes() == raw
+        assert _mode(target) == _config().file_mode
 
 
 class TestMediaPermissions:

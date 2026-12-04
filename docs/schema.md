@@ -70,13 +70,18 @@ single implementation, and it is the writer's contract that:
   SHA-256 of the bytes it holds — the same digest the reference records — so a
   second payload cannot take the first one's file and strand a `sha256` that can
   never resolve again.
-- **an existing target is never truncated on faith.** If a file is already at the
-  target: byte-identical content is kept as stored (only the configured mode is
-  re-applied); a strict prefix of the payload — an interrupted write (crash,
-  ENOSPC, kill) — is completed; anything else is a payload this record does not
-  describe, and the write is refused with `{"error": "write_conflict"}` instead
-  of destroying the file. The record then says "this payload was dropped", not
-  "two payloads were stored".
+- **an existing target is never truncated on faith — and, since #171, never
+  truncated at all.** If a file is already at the target: byte-identical content
+  is kept as stored (only the configured mode is re-applied, never a payload
+  byte); a strict prefix of the payload — an interrupted write, or one still in
+  progress — is completed by writing the missing tail at that offset; anything
+  else is a payload this record does not describe, and the write is refused with
+  `{"error": "write_conflict"}` instead of destroying the file. The record then
+  says "this payload was dropped", not "two payloads were stored". Resuming
+  rather than truncating is what lets two simultaneous writers of the same
+  payload converge: they can only be writing the same bytes at the same offsets,
+  so their writes commute, while a truncate would discard bytes the other writer
+  may already have published under a reference it has returned.
 - **a non-regular file at the target is refused, and refused *quickly*.** The
   decision and the write happen on one descriptor opened with `O_NOFOLLOW` and
   `O_NONBLOCK` and validated with `fstat`, so a symlink, FIFO, device or

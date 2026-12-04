@@ -67,6 +67,11 @@ Descriptor invariant (issue #169):
   refuse a different payload — and the write itself happen on that **one**
   descriptor.  Validation and use are therefore the same object; a path cannot
   be swapped between two syscalls to redirect either of them.
+- **Nothing is ever truncated.** An existing file is resumed at the number of
+  payload bytes it verifiably holds.  Two writers can reach one name only when
+  they carry the same bytes (the name is the digest), so their writes commute and
+  a truncate could only discard bytes another writer had already published —
+  which would break a reference that writer had already returned.
 """
 
 from __future__ import annotations
@@ -174,21 +179,19 @@ def _open_regular_file(target: Path, flags: int, *, mode: int = 0o600) -> int:
     return fd
 
 
-def _classify_open_payload(fd: int, raw: bytes) -> str:
-    """Compare an already-open target with *raw*: ``"same"`` or ``"prefix"``.
+def _verified_prefix_length(fd: int, raw: bytes) -> int:
+    """How many leading bytes of *raw* the open file already holds (0..len(raw)).
 
-    ``"same"`` is the payload stored byte for byte (a retry, a replay, or the
-    same image twice under one ``(request_id, idx)``): the file is reused and
-    never rewritten.  ``"prefix"`` is a strict prefix of it — an interrupted
-    write of this very payload (crash, ENOSPC, kill between truncate and the
-    last byte) — which the caller completes.
+    ``len(raw)`` means the file *is* this payload, byte for byte.  A smaller
+    number means those bytes are this payload's own and the rest is missing — an
+    interrupted write, or one still in progress (see
+    :func:`_open_payload_target`).  Anything else raises
+    :class:`MediaPayloadConflict`: a different byte at any position, a file
+    longer than the payload, or one that grows while it is read.
 
     The comparison streams the descriptor in ``PAYLOAD_COMPARE_CHUNK`` chunks
     against a view of *raw*, so it costs one fixed-size buffer no matter what is
-    on disk: a file larger than the payload is refused from ``fstat`` without
-    being read, and one that grows while it is read is refused at the byte where
-    it stops being a prefix.  Anything else raises
-    :class:`MediaPayloadConflict`.
+    on disk: the length it reports is the length it actually verified.
     """
     size = os.fstat(fd).st_size
     if size > len(raw):
@@ -212,39 +215,61 @@ def _classify_open_payload(fd: int, raw: bytes) -> str:
         if chunk != expected[offset:end]:
             raise MediaPayloadConflict("the stored file does not hold this payload")
         offset = end
-    return "same" if offset == len(raw) else "prefix"
+    return offset
 
 
 def _open_payload_target(
     target: Path, raw: bytes, config: CaptureConfig
-) -> tuple[int, str]:
-    """Open *target* for this payload; returns ``(fd, state)``.
+) -> tuple[int, int]:
+    """Open *target* for this payload; returns ``(fd, verified)``.
 
-    ``state`` is ``"new"`` (this call created the file exclusively),
-    ``"prefix"`` (an interrupted write of this payload, to be completed) or
-    ``"same"`` (it already holds this payload byte for byte).  One descriptor
-    carries every later step — the comparison, the truncate of a prefix and the
-    write — so no path between two syscalls can be swapped underneath the
-    decision.
+    ``verified`` is the number of leading payload bytes the file already holds,
+    and it is what the caller must *resume from*:
 
-    Creation is exclusive (``O_CREAT|O_EXCL``), so a file this writer did not
-    create is never truncated blind: if the name is taken, the existing file is
-    opened and compared first.
+    * ``0`` — this call created the file exclusively (``O_CREAT|O_EXCL``), so
+      nothing of anyone else's was ever at that name;
+    * ``len(raw)`` — the file already held exactly this payload: reuse it and
+      touch no byte;
+    * anything in between — a strict prefix of this payload, i.e. an interrupted
+      write **or one still running** under the same name (two identical payloads
+      under one ``(request_id, idx)`` reach the same content-addressed name).
+
+    **Nothing is ever truncated here**, which is the whole point: a name is a
+    digest, so a concurrent writer of it can only be writing these same bytes at
+    these same offsets, and two writes of identical bytes commute.  Truncating
+    instead would discard bytes another writer may already have published — and
+    if this writer then failed, a reference another one had already returned
+    would stop resolving (issue #171 review, round 4).  The file only ever grows,
+    so resuming at the verified offset cannot leave a hole.
     """
     try:
-        return (
-            _open_regular_file(
-                target, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=config.file_mode
-            ),
-            "new",
+        fd = _open_regular_file(
+            target, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=config.file_mode
         )
+        return fd, 0
     except FileExistsError:
         fd = _open_regular_file(target, os.O_RDWR)
     try:
-        return fd, _classify_open_payload(fd, raw)
+        return fd, _verified_prefix_length(fd, raw)
     except BaseException:
         os.close(fd)
         raise
+
+
+def _write_payload_from(fd: int, raw: bytes, offset: int, target: Path) -> None:
+    """Write ``raw[offset:]`` at ``offset`` through *fd*; never truncate.
+
+    Positional writes rather than ``lseek``+``write``: the offset is the one that
+    was verified, so it cannot drift with the descriptor's own position, and a
+    concurrent writer of the same bytes writes the same values to the same places.
+    """
+    view = memoryview(raw)
+    position = offset
+    while position < len(raw):
+        written = os.pwrite(fd, view[position:], position)
+        if written <= 0:
+            raise OSError(f"short write to {target} at byte {position}")
+        position += written
 
 
 def _ensure_media_dir(media_root: Path, config: CaptureConfig) -> None:
@@ -297,16 +322,16 @@ def _write_media_file(
 
     One descriptor decides the whole write (see :func:`_open_regular_file` and
     :func:`_open_payload_target`), so there is no window between "look" and
-    "act" for a non-regular file to appear in:
+    "act" for a non-regular file to appear in, and **no truncation anywhere**:
+    the writer resumes at the number of payload bytes the file already verifiably
+    holds.  Bytes already in the file are this payload's own (the name is its
+    digest, so a concurrent writer writes the same bytes at the same offsets),
+    which makes resuming idempotent and makes discarding them pointless at best:
 
-    * ``"new"`` — this call created the file exclusively (``O_CREAT|O_EXCL``):
-      nothing else's bytes were ever at that name, so writing is unconditional;
-    * ``"prefix"`` — the file is a strict prefix of this payload, i.e. an
-      interrupted write of it; it is truncated and rewritten on the same
-      descriptor;
-    * ``"same"`` — it already holds this payload byte for byte, so the bytes are
-      left alone (a needless rewrite of a good copy can only introduce a partial
-      one) and only the mode is re-applied;
+    * ``verified == len(raw)`` — the file already holds this payload: reuse it,
+      re-apply only the configured mode, never a payload byte;
+    * ``verified < len(raw)`` — write the missing tail at that offset, whether
+      the gap is an interrupted write of this payload or one still in progress;
     * anything else is a payload this record does not describe: a
       :class:`MediaPayloadConflict`, and the caller records ``write_conflict``
       instead of destroying the file.  A symlink, FIFO, device or directory at
@@ -318,9 +343,9 @@ def _write_media_file(
     rel = f"{MEDIA_SUBDIR}/{filename}"
     target = media_root / filename
     _ensure_media_dir(target.parent, config)
-    fd, state = _open_payload_target(target, raw, config)
+    fd, verified = _open_payload_target(target, raw, config)
     try:
-        if state == "same":
+        if verified == len(raw):
             try:
                 os.fchmod(fd, config.file_mode)
             except OSError as exc:
@@ -330,15 +355,7 @@ def _write_media_file(
                 logger.warning("Could not apply the media file mode: %s", exc)
             return rel, sha
         os.fchmod(fd, config.file_mode)
-        if state == "prefix":
-            os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        view = memoryview(raw)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError(f"short write to {target}")
-            view = view[written:]
+        _write_payload_from(fd, raw, verified, target)
     finally:
         os.close(fd)
     return rel, sha
