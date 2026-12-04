@@ -1984,6 +1984,76 @@ def test_the_media_parser_matches_the_real_producer(sandbox: Sandbox) -> None:
     assert not (sandbox.source / "media" / produced_name).exists()
 
 
+def _content_addressed_name(request_id: str, idx: int, raw: bytes) -> str:
+    """The name the post-#169 producer writes for *raw* (from the real module)."""
+    from app.capture.media import media_file_name
+
+    return media_file_name(request_id, idx, hashlib.sha256(raw).hexdigest(), "image/png")
+
+
+def test_the_readers_accept_old_and_new_media_names_alike() -> None:
+    """#169 changed the writer's name shape; the readers must not care.
+
+    A name is validated *structurally* — exactly one component directly under
+    ``media/``, in a narrow charset — and never by its shape, so the pre-#169
+    ``<request_id>_<idx><ext>`` and the content-addressed
+    ``<request_id>_<idx>_<sha256><ext>`` both resolve.  That is the whole
+    compatibility argument: the archive already holds 1 691 segments whose media
+    is named the old way.
+    """
+    payload = b"\x89PNG-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    request_id = "9f0b0f6e-1f4b-4a4e-8f0a-2e2f0f4b6c11"
+    new_name = _content_addressed_name(request_id, 3, payload)
+    old_name = f"{request_id}_3.png"
+
+    assert new_name == f"{request_id}_3_{digest}.png"
+    assert archive.safe_media_name(f"media/{new_name}") == new_name
+    assert archive.safe_media_name(f"media/{old_name}") == old_name
+    assert archive.manifest_entry_name(f"media/{new_name}") == f"media/{new_name}"
+    assert archive.manifest_entry_name(f"media/{old_name}") == f"media/{old_name}"
+
+
+def test_one_segment_carrying_old_and_new_names_yields_both(sandbox: Sandbox) -> None:
+    """Coexistence, end to end: one segment, both shapes, copied and verified.
+
+    A rotation boundary can hold references written on either side of the #169
+    change, so the segment is the level where the two shapes meet.
+    """
+    old_raw, new_raw = b"\x89PNG-old-shape", b"\x89PNG-new-shape"
+    make_media(sandbox.source, "req-mixed_1.png", old_raw)
+    new_name = _content_addressed_name("req-mixed", 2, new_raw)
+    make_media(sandbox.source, new_name, new_raw)
+    segment = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1700000000_1.jsonl.gz",
+        [
+            media_block(sandbox.source, "req-mixed_1.png"),
+            media_block(sandbox.source, new_name),
+        ],
+    )
+
+    references, problems, error = archive.read_segment_media(segment)
+    assert error == "" and problems == ()
+    assert [reference.name for reference in references] == ["req-mixed_1.png", new_name]
+    assert [reference.sha256 for reference in references] == [
+        hashlib.sha256(old_raw).hexdigest(),
+        hashlib.sha256(new_raw).hexdigest(),
+    ]
+
+    archiver = sandbox.archiver()
+    assert archiver.run() == archive.EXIT_OK
+    assert archived_media(sandbox) == {
+        "req-mixed_1.png": hashlib.sha256(old_raw).hexdigest(),
+        new_name: hashlib.sha256(new_raw).hexdigest(),
+    }
+    assert sums_entries(sandbox)[f"media/{new_name}"] == hashlib.sha256(
+        new_raw
+    ).hexdigest()
+    assert not (sandbox.source / "media" / new_name).exists()
+    assert archiver.outcome.media_files == 2
+
+
 def test_segment_mentions_media_agrees_with_the_parser(sandbox: Sandbox) -> None:
     """The cheap probe must never claim "no references" for a segment that has one.
 
@@ -2179,6 +2249,29 @@ def test_backfill_moves_media_into_the_archive(sandbox: Sandbox) -> None:
         "no archived segment is copied, rewritten or deleted"
     )
     assert made["local"].is_file()
+
+
+def test_backfill_moves_content_addressed_media(sandbox: Sandbox) -> None:
+    """A post-#169 name moves through the backfill exactly like an old one."""
+    raw = b"\x89PNG-content-addressed"
+    digest = hashlib.sha256(raw).hexdigest()
+    name = _content_addressed_name("req-169", 0, raw)
+    make_media(sandbox.source, name, raw)
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        "guardian_capture_1787000000_1.jsonl.gz",
+        [media_block(sandbox.source, name)],
+        mtime=COLD,
+    )
+
+    tool = sandbox.backfill()
+    assert tool.run() == archive.EXIT_OK
+
+    assert not (sandbox.source / "media" / name).exists(), "verified backlog moves"
+    assert archived_media(sandbox)[name] == digest
+    assert sums_entries(sandbox)[f"media/{name}"] == digest
+    assert tool.outcome.media_moved == 1
 
 
 def test_backfill_keeps_a_file_a_local_segment_references(sandbox: Sandbox) -> None:

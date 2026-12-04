@@ -223,11 +223,15 @@ MEDIA_REF_MARKER = "image_media"
 #: a media file from deletion: rotated segments and the *active* WAL (which is
 #: uncompressed and also references media).
 LOCAL_REF_SUFFIXES = (SEGMENT_SUFFIX, ".jsonl")
-#: A media file name is ``<request_id>_<idx>.<ext>`` (request-scoped, never
-#: content-addressed).  The allowlist is deliberately narrow: a name ends up in
-#: a ``SHA256SUMS`` line and is joined to a directory path, so whitespace, a
-#: separator or a leading dot is refused rather than sanitised — a sanitised
-#: name could collide with a different real file.
+#: A media file name is ``<request_id>_<idx>_<sha256><ext>`` since issue #169 —
+#: a *content address*, so two different payloads can never share a path.  Names
+#: written before #169 are ``<request_id>_<idx><ext>`` and must keep resolving
+#: (the archive holds 1 691 such segments), so **nothing here parses the shape**:
+#: a name is validated structurally, as one component directly under ``media/``.
+#: The allowlist is deliberately narrow: a name ends up in a ``SHA256SUMS`` line
+#: and is joined to a directory path, so whitespace, a separator or a leading dot
+#: is refused rather than sanitised — a sanitised name could collide with a
+#: different real file.  Both formats fit it (a UUID, digits, ``_`` and hex).
 MEDIA_NAME_MAX_LEN = 200
 _MEDIA_NAME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyz"
@@ -730,7 +734,11 @@ class MediaReference:
 
     @property
     def name(self) -> str:
-        """The bare file name (``<request_id>_<idx>.<ext>``)."""
+        """The bare file name (``<request_id>_<idx>_<sha256><ext>``).
+
+        Pre-#169 names are ``<request_id>_<idx><ext>``; the name is opaque here
+        (it is keyed, joined and hashed, never parsed), so both keep working.
+        """
         return self.rel.split("/", 1)[1]
 
     @property

@@ -9,6 +9,7 @@ still happens.
 
 import asyncio
 import base64
+import hashlib
 import json
 import time
 
@@ -17,12 +18,20 @@ import pytest
 from app.capture.config import CaptureConfig
 from app.capture.gzip_reader import read_all_text
 from app.capture.integration import CaptureController
+from app.capture.media import media_file_name
 from app.capture.sink import CaptureSink
 from app.capture.wal_writer import CaptureWALWriter
 
 PNG_1PX = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+
+
+def _media_name(request_id: str, idx: int) -> str:
+    """The content-addressed media file name the writer must produce (#169)."""
+    raw = base64.b64decode(PNG_1PX)
+    return media_file_name(request_id, idx, hashlib.sha256(raw).hexdigest(), "image/png")
+
 
 #: Candidate ACTIVE WAL filenames, newest writer layout first.  The C3 writer
 #: keeps the active file as plain ``guardian_capture_current.jsonl`` (gzip
@@ -262,7 +271,9 @@ class TestRawPassthrough:
         assert PNG_1PX not in text
         event = json.loads(text.strip().splitlines()[0])
         media = event["request_messages"][0]["content"][1]["image_media"]
-        assert media["path"].startswith("media/req-raw-img_")
+        # #169: the name is a content address, so it is predictable from the
+        # payload — and a replayed request id cannot overwrite it.
+        assert media["path"] == f"media/{_media_name('req-raw-img', 1)}"
         target = root / media["path"]
         assert target.exists()
         assert target.read_bytes() == base64.b64decode(PNG_1PX)
@@ -304,13 +315,13 @@ class TestRawPassthrough:
                     ],
                 }],
             )
-            await _wait_for_path(tmp_path / "media" / "req-mode-cfg_0.png")
+            await _wait_for_path(tmp_path / "media" / _media_name("req-mode-cfg", 0))
         finally:
             os.umask(original_umask)
             await ctrl.stop_writer()
 
         media_dir = tmp_path / "media"
-        target = media_dir / "req-mode-cfg_0.png"
+        target = media_dir / _media_name("req-mode-cfg", 0)
         assert stat.S_IMODE(media_dir.stat().st_mode) == 0o700
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
         assert target.read_bytes() == base64.b64decode(PNG_1PX)
