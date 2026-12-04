@@ -834,15 +834,21 @@ async def rotate_capture_file(client_id: str) -> Any:
 
 
 def _rotation_failed_response(error: str) -> JSONResponse:
-    """The one non-2xx rotation answer: the attempt ran and failed (#168)."""
+    """The one non-2xx rotation answer: the attempt ran and failed (#168).
+
+    ``error`` is normalised because ``str(OSError())`` is ``""``: the body must
+    always name a cause, never present an empty ``error`` next to
+    ``rotated: false``.
+    """
+    detail = (error or "").strip() or "rotation failed with no detail"
     return JSONResponse(
         status_code=500,
         content={
-            "message": f"Rotation failed: {error}",
+            "message": f"Rotation failed: {detail}",
             "rotated": False,
             "reason": "rotation_failed",
             "rotated_file": None,
-            "error": error,
+            "error": detail,
         },
     )
 

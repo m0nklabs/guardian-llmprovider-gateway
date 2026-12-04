@@ -2299,7 +2299,6 @@ class TestSchedulerRotationIsFailOpen:
     async def test_writer_task_survives_a_failed_rotation(self, writer, sink, config):
         writer._config = replace(config, max_file_bytes=1024)
         await writer.start()
-        active = Path(config.capture_root) / ACTIVE_FILENAME
 
         def _fail(src_path, dst_path):
             raise OSError(errno.EIO, "simulated compression failure")
@@ -2313,22 +2312,37 @@ class TestSchedulerRotationIsFailOpen:
                 message="the automatic rotation to fail once",
             )
 
-            # The loop must still be alive: the next record lands on disk.
+            # The loop must still be alive: the next record is written and
+            # fsynced.  Asserted on the writer's own byte counter, not on the
+            # active file's contents: the size threshold is still armed, so a
+            # later write can rotate the record we just looked for into a
+            # segment (the same move that made #167 flaky).
+            written_before = writer.snapshot()["writer_metrics"]["bytes_written"]
             sink.try_put(CaptureEvent(data={"seq": 99, "data": "y" * 20}))
-            await _wait_for_records(
-                writer,
-                active,
-                '"seq":99',
-                message="a record written after the failed rotation",
+            await _wait_until(
+                lambda: writer.snapshot()["writer_metrics"]["bytes_written"] > written_before,
+                message="a record written and fsynced after the failed rotation",
             )
 
         assert not writer._task.done(), "the writer task must survive a failed rotation"
         assert writer.snapshot()["writer_metrics"]["write_failures"] >= 1
         await writer.stop()
 
+
+
+class TestFailedRotationRecoveryOutcomes:
+    """What a failed rotation leaves behind, both shapes (issue #168).
+
+    ``rotation_failed`` says the rotation did not complete — it is *not* a
+    promise that the records are back in the active file.  Recovery either
+    restores the plain file (nothing was compressed yet) or keeps the segment
+    where it is (the bytes already existed, so there is nothing to move back).
+    Both are documented in ``docs/API_REFERENCE.md``; both are pinned here.
+    """
+
     @pytest.mark.asyncio
     async def test_failed_rotation_keeps_the_records(self, writer, sink, config):
-        """Fail-open means no data loss: the bytes come back to the active slot."""
+        """Outcome 1: the plain file comes back to the active slot."""
         writer._config = replace(config, max_file_bytes=1 << 20)
         await writer.start()
         active = Path(config.capture_root) / ACTIVE_FILENAME
@@ -2349,6 +2363,75 @@ class TestSchedulerRotationIsFailOpen:
         assert not list(Path(config.capture_root).glob(SEGMENT_GLOB)), (
             "a failed rotation must not leave a segment behind"
         )
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_failure_after_compression_keeps_a_verified_segment(
+        self, writer, sink, config
+    ):
+        """Outcome 2: the segment bytes exist, so recovery keeps and seals it.
+
+        Compression writes a valid gzip and *then* a later step raises.  The
+        plain source is gone, so nothing can be restored to the active slot:
+        the records live in the segment.  This is why ``rotation_failed`` must
+        not be read as "the records are back in the active file".
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        def _compress_then_fail(src_path, dst_path):
+            dst_path.write_bytes(gzip.compress(src_path.read_bytes()))
+            raise OSError(errno.EIO, "post-compression stage failed")
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_compress_then_fail):
+            result = writer.rotate()
+
+        assert result.status is RotationStatus.FAILED
+        assert result.path is None, "the rotation did not complete"
+        assert "post-compression stage failed" in (result.error or "")
+
+        segments = list(Path(config.capture_root).glob(SEGMENT_GLOB))
+        assert len(segments) == 1, "the produced segment is kept, never deleted"
+        segment = segments[0]
+        assert _verify_gzip_stream(segment) is None
+        assert _records_in(segment) == [1], "the records are in the segment"
+        assert segment.with_suffix(".sha256").exists(), (
+            "recovery sealed the segment it could read"
+        )
+        assert not _corrupt_marker_for(segment).exists()
+        assert not _active_contains(active, '"seq":1'), (
+            "the records were NOT restored to the active file — that is the "
+            "second recovery outcome, not a bug"
+        )
+        await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_rotate_never_raises_on_a_message_less_oserror(self, writer, sink, config):
+        """``OSError()`` has an empty ``str()``; the contract still holds.
+
+        The result type must never turn a message-less failure into a
+        ``ValueError`` on the failure path — that would break ``rotate()``'s
+        never-raise promise exactly where the writer task depends on it.
+        """
+        writer._config = replace(config, max_file_bytes=1 << 20)
+        await writer.start()
+        active = Path(config.capture_root) / ACTIVE_FILENAME
+        sink.try_put(CaptureEvent(data={"seq": 1, "data": "x" * 100}))
+        await _wait_for_records(writer, active, '"seq":1', message="seq 1 before the rotation")
+
+        def _fail_silently(src_path, dst_path):
+            raise OSError()
+
+        with patch.object(writer, "_compress_atomically_sync", side_effect=_fail_silently):
+            result = writer.rotate()  # must not raise
+
+        assert result.status is RotationStatus.FAILED
+        assert result.error, "an empty exception message is normalised"
+        assert "OSError" in result.error
+        assert '"seq":1' in _read_active_text(active), "no record may be lost"
         await writer.stop()
 
 

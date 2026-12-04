@@ -1393,7 +1393,7 @@ Reason codes (stable — a script may match on them):
 | `writer_not_open` | `200` | No active file is open (never opened, or the last open failed). Nothing was attempted, so nothing failed. |
 | `capture_inactive` | `200` | Capture is disabled in config; there is no writer to rotate. |
 | `writer_not_initialized` | `200` | The capture controller has no writer instance. |
-| `rotation_failed` | `500` | The rotation was attempted and raised. `error` carries the cause; the records stay in (or return to) the active file. |
+| `rotation_failed` | `500` | The rotation was attempted and raised. `error` names the cause; **where the records ended up depends on how far it got** — see below. |
 
 So a consumer distinguishes the cases like this: `rotated: true` means a new
 segment exists at `rotated_file`; `rotated: false` with a 2xx means there was
@@ -1405,6 +1405,26 @@ wrong for the no-op and failed cases.
 The endpoint never raises for a failed rotation: `guardianctl rotate` exits
 non-zero on the `500`, and the writer task keeps running (its own rotation path
 reads the same outcome and continues).
+
+**What a failed rotation leaves behind.** `rotation_failed` says the rotation did
+not complete. It does *not* promise that the records are back in the active
+file — recovery takes one of two shapes depending on how far the rotation got:
+
+- **It failed before a compressed segment existed at its completed name.**
+  Either nothing was renamed, or the plain file was renamed and then moved back
+  to `guardian_capture_current.jsonl`. The records are in the active WAL and the
+  next rotation attempt has them again.
+- **It failed after the segment bytes were written.** Compression can succeed
+  and a later step still raise (`chmod`, the checksum sidecar). The plain source
+  no longer exists, so there is nothing to move back: the segment stays under
+  its `guardian_capture_<ts>_<seq>.jsonl.gz` name — verified and sealed with a
+  `.sha256` sidecar when it reads back cleanly, or kept with a
+  `.jsonl.corrupt` marker when it does not (issue #156).
+
+Either way no record is deleted, and the answer is the same `500` with the same
+reason code. A caller that needs to know *which* shape occurred must look at the
+capture root (`guardianctl files` reads it directly — there is no files
+endpoint) instead of assuming the records were restored to the active file.
 
 #### `POST /admin/load`
 

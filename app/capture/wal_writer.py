@@ -39,6 +39,7 @@ Key invariants:
 from __future__ import annotations
 
 import asyncio
+import errno
 import gzip
 import hashlib
 import json
@@ -139,6 +140,29 @@ def _decompress_capped(
             chunk = b""
             continue
         return
+
+
+def _describe_oserror(exc: OSError) -> str:
+    """A *usable* description of ``exc`` for a :class:`RotationResult`.
+
+    Three real shapes stringify to nothing useful: ``OSError()`` -> ``""``,
+    ``OSError("")`` -> ``""``, and ``OSError(errno.EIO)`` -> ``"5"``.  A failed
+    rotation must name a cause (the API reports this as ``error``), so those
+    become the class name plus the errno name rather than an empty string, a
+    bare number, or a constructor that refuses to build.
+    """
+    text = str(exc).strip()
+    err_no = getattr(exc, "errno", None)
+    if err_no is None and exc.args and isinstance(exc.args[0], int):
+        # ``OSError(5)`` keeps the number in ``args`` and leaves ``errno`` None.
+        err_no = exc.args[0]
+    if text and not (err_no is not None and text.isdigit()):
+        return text
+    if err_no is not None:
+        name = errno.errorcode.get(err_no)
+        suffix = f" {name}" if name else ""
+        return f"{type(exc).__name__} (errno {err_no}{suffix}, no message)"
+    return f"{type(exc).__name__} (no message)"
 
 
 def _count_complete_lines(piece: bytes, *, continuing_line: bool) -> tuple[int, bool]:
@@ -294,7 +318,9 @@ class RotationResult:
     no rotated file":
 
     - ``ROTATED`` carries a real ``path`` and no ``error``;
-    - ``FAILED`` carries an ``error`` and no ``path``;
+    - ``FAILED`` carries an ``error`` and no ``path`` — an empty message is
+      normalised into a usable one rather than rejected, because the failure
+      path must never raise (see ``__post_init__``);
     - ``EMPTY`` and ``NOT_OPEN`` carry neither.
 
     A segment that was produced but failed verification is ``ROTATED``: the
@@ -317,10 +343,17 @@ class RotationResult:
                 raise ValueError("a rotated segment must not report an error")
             return
         if self.status is RotationStatus.FAILED:
-            if not self.error:
-                raise ValueError("a failed rotation must report an error")
             if self.path is not None:
                 raise ValueError("a failed rotation must not report a path")
+            # Normalise here, never demand: ``OSError()`` and ``OSError("")``
+            # are real, and ``str()`` of them is empty.  Raising from the
+            # failure path would make ``rotate()`` violate its "never raises
+            # for a failed rotation" contract exactly where the writer task
+            # relies on it, so an empty message becomes a usable one instead
+            # of a ``ValueError``.  ``_rotate_file_sync`` passes the better
+            # class-name fallback; this is the backstop.
+            if not (self.error or "").strip():
+                object.__setattr__(self, "error", "rotation failed (no message)")
             return
         if self.path is not None or self.error is not None:
             raise ValueError(
@@ -1078,7 +1111,9 @@ class CaptureWALWriter:
                 logger.error("Failed to rotate capture file: %s", exc)
                 self._metrics.write_failures += 1
                 self._recover_failed_rotation(active_path, completed_path, plain_bytes)
-                return RotationResult(RotationStatus.FAILED, error=str(exc))
+                return RotationResult(
+                    RotationStatus.FAILED, error=_describe_oserror(exc)
+                )
 
     def _compute_file_checksum(self, path: Path) -> str:
         """Compute SHA-256 checksum of a file."""

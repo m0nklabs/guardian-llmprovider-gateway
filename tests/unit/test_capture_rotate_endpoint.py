@@ -150,6 +150,35 @@ def test_failed_rotation_is_non_2xx_with_the_error(client, monkeypatch):
     assert "detail" not in body
 
 
+def test_a_failed_result_with_an_empty_message_still_names_a_cause(client, monkeypatch):
+    """A FAILED result carrying no text must not produce an empty ``error``."""
+    writer = _ScriptedWriter(RotationResult(RotationStatus.FAILED))
+    monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
+
+    response = _post(client)
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["reason"] == "rotation_failed"
+    assert body["error"].strip(), "the body must name a cause"
+    assert body["message"] != "Rotation failed: "
+
+
+def test_a_message_less_oserror_still_reports_a_cause(client, monkeypatch):
+    """``OSError()`` has an empty ``str()``; the answer must still say why."""
+    writer = _ScriptedWriter(raises=OSError())
+    monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
+
+    response = _post(client)
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["rotated"] is False
+    assert body["reason"] == "rotation_failed"
+    assert body["error"].strip(), "an empty OSError message must be normalised"
+    assert "no detail" in body["error"]
+
+
 def test_a_raising_rotate_is_reported_as_a_failed_rotation(client, monkeypatch):
     """Defensive branch: a bug in ``rotate()`` still answers in the contract."""
     writer = _ScriptedWriter(raises=OSError("disk on fire"))
@@ -280,9 +309,21 @@ def test_a_rotation_cannot_be_constructed_without_a_path():
         RotationResult(RotationStatus.ROTATED, path="")
 
 
-def test_a_failed_rotation_must_carry_an_error():
-    with pytest.raises(ValueError):
-        RotationResult(RotationStatus.FAILED)
+def test_a_failed_rotation_always_ends_up_with_a_message():
+    """An empty message is normalised, never rejected (review round 2).
+
+    ``OSError()`` and ``OSError("")`` are real and their ``str()`` is empty.
+    The constructor must not raise on the failure path: ``rotate()`` promises
+    not to raise there, and the writer task relies on that promise.
+    """
+    for empty in (None, "", "   "):
+        result = RotationResult(RotationStatus.FAILED, error=empty)
+        assert isinstance(result.error, str)
+        assert result.error.strip(), "a FAILED result must carry usable text"
+        assert result.rotated is False
+
+
+def test_a_failed_rotation_must_not_report_a_path():
     with pytest.raises(ValueError):
         RotationResult(RotationStatus.FAILED, path="/some/segment.jsonl.gz")
 
