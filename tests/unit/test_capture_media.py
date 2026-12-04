@@ -308,6 +308,96 @@ class TestUniqueMediaPathPerPayload:
         assert target.read_bytes() == foreign
         assert [path.name for path in target.parent.iterdir()] == [target.name]
 
+    def test_a_symlink_swapped_in_after_the_check_is_never_read(self, tmp_path, monkeypatch):
+        """The existence read validates the *descriptor*, not a stale ``lstat``.
+
+        The window: something able to write ``media/`` replaces the regular file
+        at the target with a symlink between the check and the open.  Simulated
+        deterministically by making ``os.lstat`` describe the file that used to
+        be there (a regular file that *would* be accepted) while the path itself
+        is a symlink to other bytes.  An ``lstat``-then-``open`` read follows the
+        link; opening once with ``O_NOFOLLOW`` cannot.
+        """
+        import app.capture.media as media_module
+
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-swap", 0, raw)
+        target.parent.mkdir()
+        decoy = tmp_path / "decoy.bin"  # what the stale lstat claims is at target
+        decoy.write_bytes(raw)
+        victim = tmp_path / "victim.bin"  # what the symlink actually points at
+        victim.write_bytes(b"\x89PNG" + b"v" * (len(raw) * 4))
+        target.symlink_to(victim)
+
+        real_lstat = os.lstat
+
+        def stale_lstat(path):
+            if str(path) == str(target):
+                return real_lstat(str(decoy))
+            return real_lstat(path)
+
+        monkeypatch.setattr(media_module.os, "lstat", stale_lstat)
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-swap", _config())
+
+        reference = out[0]["content"][0]["image_media"]
+        assert reference == {"error": "write_failed"}, (
+            "a symlink at the target must be refused by the open, not resolved"
+        )
+        assert victim.read_bytes() == b"\x89PNG" + b"v" * (len(raw) * 4)
+        # ``Path.is_symlink`` goes through the patched ``lstat``; ask the real one.
+        assert stat.S_ISLNK(real_lstat(str(target)).st_mode)
+
+    def test_a_large_payload_is_reused_after_a_chunked_comparison(self, tmp_path):
+        """The dedupe compares in fixed-size chunks; equality still holds."""
+        from app.capture.media import PAYLOAD_COMPARE_CHUNK
+
+        raw = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * (PAYLOAD_COMPARE_CHUNK // 128)
+        assert len(raw) > 2 * PAYLOAD_COMPARE_CHUNK, "must span three chunks"
+        first = extract_media_from_messages(_message_with_image(raw), tmp_path, "req-big-ok", _config())
+        ref = first[0]["content"][0]["image_media"]
+        target = tmp_path / ref["path"]
+        before = (target.stat().st_ino, target.stat().st_mtime_ns)
+
+        again = extract_media_from_messages(_message_with_image(raw), tmp_path, "req-big-ok", _config())
+        assert again[0]["content"][0]["image_media"]["path"] == ref["path"]
+        assert (target.stat().st_ino, target.stat().st_mtime_ns) == before
+        assert target.stat().st_size == len(raw)
+
+    def test_a_file_that_grows_while_it_is_read_is_refused(self, tmp_path, monkeypatch):
+        """Growth past the payload is refused at the byte it stops matching.
+
+        The comparison streams in fixed chunks against the payload already in
+        memory, so the read cannot be made to allocate without bound: it stops
+        one chunk past the payload and records a conflict.
+        """
+        import app.capture.media as media_module
+
+        raw = _png_bytes()
+        target = tmp_path / "media" / _media_name("req-grow", 0, raw)
+        target.parent.mkdir()
+        target.write_bytes(raw[: len(raw) // 2])  # a legitimate prefix at open
+        real_read = media_module.os.read
+        state = {"grown": False}
+
+        def growing_read(fd, size):
+            chunk = real_read(fd, size)
+            if chunk and not state["grown"]:
+                state["grown"] = True
+                with open(str(target), "ab") as handle:  # grows mid-read
+                    handle.write(b"Z" * (len(raw) * 2))
+            return chunk
+
+        monkeypatch.setattr(media_module.os, "read", growing_read)
+
+        out = extract_media_from_messages(_image_message(), tmp_path, "req-grow", _config())
+
+        assert out[0]["content"][0]["image_media"] == {"error": "write_conflict"}
+        assert state["grown"] is True, "the read really saw the grown file"
+        assert target.read_bytes().endswith(b"Z" * (len(raw) * 2)), (
+            "the file is left exactly as it was found, never truncated"
+        )
+
     def test_an_interrupted_write_of_the_same_payload_is_repaired(self, tmp_path):
         """A crash between truncate and the last byte must not wedge the name."""
         raw = _png_bytes()

@@ -82,6 +82,12 @@ _MIME_EXT = {
 
 MEDIA_SUBDIR = "media"
 
+#: Bytes per ``read`` when an existing target is compared with the payload that
+#: is about to be written (#169).  Fixed, so a hostile or merely huge file at a
+#: content-addressed path can never make the writer allocate more than this on
+#: top of the payload it already holds.
+PAYLOAD_COMPARE_CHUNK = 1 << 20
+
 
 class MediaPayloadConflict(OSError):
     """A *different* payload already occupies the path this payload owns.
@@ -121,31 +127,65 @@ def media_file_name(request_id: str, idx: int, digest: str, mime_type: str) -> s
     return f"{request_id}_{idx}_{digest}{_extension_for(mime_type)}"
 
 
-def _read_existing_payload(target: Path, limit: int) -> bytes | None:
-    """Read the payload already stored at *target*; ``None`` when there is none.
+def _classify_existing_payload(target: Path, raw: bytes) -> str:
+    """What is already stored at *target*: ``"absent"``, ``"same"`` or ``"prefix"``.
 
-    ``lstat`` first and read only a **regular** file: a symlink or a directory at
-    the target is something this writer must not touch, so ``OSError`` is raised
-    and the caller records the fail-open reference — the same refusal
-    ``O_NOFOLLOW`` gives the create path, and never a write through a link.
+    The path is opened **once** with ``O_NOFOLLOW`` and everything happens on
+    that descriptor.  An ``lstat``-then-``open`` pair would leave a window in
+    which anything able to write the media directory swaps the regular file for
+    a symlink: the check would pass and the read would follow the link (a link
+    to an endless device being the worst case).  Here the open itself refuses a
+    link, ``fstat`` validates the inode that was actually opened, and only a
+    **regular** file is read — a symlink, a FIFO or a directory raises
+    ``OSError`` and the caller records the fail-open reference, exactly as a
+    refused ``O_NOFOLLOW`` open on the write path does.
 
-    *limit* is the size of the payload being written.  A larger file cannot be
-    that payload (nor a prefix of it), so it is refused from its size alone and
-    never buffered: the memory this can use is bounded by the payload the caller
-    already holds.
+    The comparison is a stream against the payload this writer already holds, so
+    the memory it can cost is one fixed-size chunk no matter what is on disk: a
+    file larger than the payload is refused from ``fstat`` without being read,
+    and one that grows while it is read is refused at the byte where it stops
+    being a prefix.  ``"same"`` means the stored bytes *are* ``raw`` (the file is
+    then reused, never rewritten); ``"prefix"`` means an interrupted write of
+    this very payload (crash, ENOSPC, kill), to be completed.  Anything else
+    raises :class:`MediaPayloadConflict`.
     """
     try:
-        info = os.lstat(str(target))
+        # ``O_NOFOLLOW`` refuses a symlink at the target (ELOOP) and
+        # ``O_NONBLOCK`` keeps a planted FIFO from blocking the open; neither
+        # affects reading a regular file.  Both refusals surface as ``OSError``,
+        # which the caller records as ``write_failed``.
+        fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(f"{target} exists and is not a regular file")
-    if info.st_size > limit:
-        raise MediaPayloadConflict(
-            f"{target} holds {info.st_size} byte(s), more than this {limit}-byte payload"
-        )
-    with open(str(target), "rb") as handle:
-        return handle.read()
+        return "absent"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{target} exists and is not a regular file")
+        if info.st_size > len(raw):
+            raise MediaPayloadConflict(
+                f"{target} holds {info.st_size} byte(s), more than this "
+                f"{len(raw)}-byte payload"
+            )
+        expected = memoryview(raw)
+        offset = 0
+        while True:
+            chunk = os.read(fd, PAYLOAD_COMPARE_CHUNK)
+            if not chunk:
+                break
+            end = offset + len(chunk)
+            if end > len(raw):
+                raise MediaPayloadConflict(
+                    f"{target} grew past this {len(raw)}-byte payload while it "
+                    "was being read"
+                )
+            if chunk != expected[offset:end]:
+                raise MediaPayloadConflict(
+                    f"{target} holds bytes that are not this payload"
+                )
+            offset = end
+        return "same" if offset == len(raw) else "prefix"
+    finally:
+        os.close(fd)
 
 
 def _apply_file_mode(target: Path, config: CaptureConfig) -> None:
@@ -240,25 +280,20 @@ def _write_media_file(
     rel = f"{MEDIA_SUBDIR}/{filename}"
     target = media_root / filename
     _ensure_media_dir(target.parent, config)
-    existing = _read_existing_payload(target, len(raw))
-    if existing is not None:
-        if existing == raw:
-            # Already stored exactly as this record describes it.  Leave the
-            # bytes alone (a needless rewrite of a good copy can only introduce
-            # a partial one) and enforce the configured mode.  Failing to
-            # tighten the mode is logged, not recorded as a dropped payload:
-            # the reference resolves, which is what the record promises.
-            try:
-                _apply_file_mode(target, config)
-            except OSError as exc:
-                logger.warning("Could not apply the media file mode: %s", exc)
-            return rel, sha
-        if not raw.startswith(existing):
-            raise MediaPayloadConflict(
-                f"{rel} already holds {len(existing)} byte(s) that are not this "
-                f"payload (sha256 {sha[:16]}…)"
-            )
-        # else: our own interrupted write — fall through and complete it.
+    existing = _classify_existing_payload(target, raw)
+    if existing == "same":
+        # Already stored exactly as this record describes it.  Leave the bytes
+        # alone (a needless rewrite of a good copy can only introduce a partial
+        # one) and enforce the configured mode.  Failing to tighten the mode is
+        # logged, not recorded as a dropped payload: the reference resolves,
+        # which is what the record promises.
+        try:
+            _apply_file_mode(target, config)
+        except OSError as exc:
+            logger.warning("Could not apply the media file mode: %s", exc)
+        return rel, sha
+    # "prefix" is this payload's own interrupted write — the fall-through below
+    # completes it.  "absent" is the ordinary first write.
     fd = os.open(
         str(target),
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
