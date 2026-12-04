@@ -266,6 +266,16 @@ def audit_lines(sandbox: Sandbox) -> list[str]:
     return [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def audit_fields(sandbox: Sandbox, index: int = -1) -> dict[str, str]:
+    """One ``ARCHIVE.log`` line as a ``key=value`` mapping (timestamp excluded)."""
+    fields: dict[str, str] = {}
+    for token in audit_lines(sandbox)[index].split():
+        key, _, value = token.partition("=")
+        if value:
+            fields[key] = value
+    return fields
+
+
 def sums_entries(sandbox: Sandbox) -> dict[str, str]:
     manifest = sandbox.dest / archive.SUMS_NAME
     if not manifest.is_file():
@@ -1186,6 +1196,117 @@ def test_json_summary_reports_the_run(sandbox: Sandbox, capsys: pytest.CaptureFi
     assert summary["min_age_days"] == pytest.approx(7.0)
     assert summary["steps"]["target-mount"] == archive.PASS
     assert "── 1/9 target mount" in captured.err, "progress moves to stderr under --json"
+
+
+# ── The audit line's byte fields (issue #170) ──────────────────────────
+#
+# ``files=`` and ``freed=`` came from the deletions while ``bytes=`` was the
+# *frozen-candidate scan total*, so the line mixed two populations: one moved
+# 1.5 MB segment logged ``files=1 bytes=1778985863 freed=4809460``, and the live
+# shape of 2026-12-04 (36 frozen candidates, 35 withheld) logged
+# ``files=0 bytes=1898574300 freed=0``.  These tests pin the populations apart:
+# ``bytes=`` is what really moved, ``scanned=`` is the whole frozen list, and
+# ``freed == bytes + media_bytes`` in every shape.
+
+
+def withheld_segment(sandbox: Sandbox, name: str, image: str) -> pathlib.Path:
+    """A cold segment whose media reference does not hash, so it stays local."""
+    make_media(sandbox.source, image, f"\x89PNG-{image}".encode())
+    return make_media_segment(
+        sandbox.source,
+        name,
+        [media_block(sandbox.source, image, digest="0" * 64)],
+    )
+
+
+def test_audit_line_reports_moved_bytes_not_the_scan_total(sandbox: Sandbox) -> None:
+    """One of two frozen segments moves: ``bytes=`` may only count that one."""
+    movable = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    sidecar = make_sidecar(movable)
+    withheld = withheld_segment(
+        sandbox, "guardian_capture_1700003600_2.jsonl.gz", "req-held_1.png"
+    )
+    moved_bytes = movable.stat().st_size + sidecar.stat().st_size
+    scanned_bytes = moved_bytes + withheld.stat().st_size
+    assert moved_bytes != scanned_bytes, "the two populations must really differ"
+
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+
+    fields = audit_fields(sandbox)
+    assert fields["files"] == "1"
+    assert fields["bytes"] == str(moved_bytes), (
+        "bytes= is the segment that moved, never the frozen-candidate scan total"
+    )
+    assert fields["scanned"] == str(scanned_bytes)
+    assert fields["media_bytes"] == "0"
+    assert fields["freed"] == str(int(fields["bytes"]) + int(fields["media_bytes"]))
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+    assert withheld.is_file(), "the withheld segment is still local"
+
+
+def test_audit_line_is_self_consistent_when_every_candidate_is_withheld(
+    sandbox: Sandbox,
+) -> None:
+    """The live production shape: candidates frozen, every one withheld.
+
+    The line used to report gigabytes "moved" while every byte stayed put; a run
+    that moves nothing must say exactly that and carry the backlog in ``scanned=``.
+    """
+    withheld = withheld_segment(
+        sandbox, "guardian_capture_1700000000_1.jsonl.gz", "req-held_1.png"
+    )
+
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+
+    fields = audit_fields(sandbox)
+    assert fields["files"] == "0"
+    assert fields["bytes"] == "0", "nothing moved, so nothing may be reported as moved"
+    assert fields["freed"] == "0"
+    assert fields["scanned"] == str(withheld.stat().st_size)
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_json_summary_keeps_moved_and_scanned_bytes_apart(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    withheld = withheld_segment(
+        sandbox, "guardian_capture_1700000000_1.jsonl.gz", "req-held_1.png"
+    )
+
+    assert sandbox.archiver(json_output=True).run() == archive.EXIT_FAILURE
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["bytes_moved"] == 0
+    assert summary["bytes_freed"] == 0
+    assert summary["bytes_scanned"] == withheld.stat().st_size
+
+
+def test_dry_run_does_not_promise_withheld_bytes_would_move(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry run reports the same two populations the audit line reports."""
+    movable = make_segment(
+        sandbox.source, "guardian_capture_1700000000_1.jsonl.gz", mtime=COLD
+    )
+    sidecar = make_sidecar(movable)
+    withheld = withheld_segment(
+        sandbox, "guardian_capture_1700003600_2.jsonl.gz", "req-held_1.png"
+    )
+    moved_bytes = movable.stat().st_size + sidecar.stat().st_size
+
+    archiver = sandbox.archiver(dry_run=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert f"{moved_bytes} byte(s) would move of 2 frozen segment(s)" in output
+    assert "1 withheld" in output
+    assert archiver.outcome.bytes_moved == moved_bytes
+    assert archiver.outcome.bytes_scanned == moved_bytes + withheld.stat().st_size
+    assert archiver.outcome.bytes_freed == (
+        archiver.outcome.bytes_moved + archiver.outcome.media_bytes
+    )
 
 
 # ── The single-instance lock ───────────────────────────────────────────

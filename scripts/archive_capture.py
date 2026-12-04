@@ -77,6 +77,13 @@ cannot be proven:
 9. **Record** the run in ``<dest>/ARCHIVE.log`` and fold this run's hashes into
    ``<dest>/SHA256SUMS`` (kept sorted and pruned of entries whose file is gone).
 
+   The audit line never mixes populations: ``files=``/``bytes=`` are what this
+   run actually moved (segments and their sidecars, deleted after the archive
+   copy verified), ``scanned=`` is the whole frozen candidate list it looked at,
+   and ``freed=`` is ``bytes=`` plus ``media_bytes=``.  A run that withholds
+   candidates therefore reports ``bytes=0`` with a non-zero ``scanned=`` — the
+   scan total was reported as "moved" until issue #170.
+
 **Media travels with its segment (operator decision, 2026-11-30).**  A capture
 segment is not self-contained: image payloads live in ``media/`` and the event
 carries a reference (``{"type": "image_media", "image_media": {"path":
@@ -1028,7 +1035,19 @@ class RunOutcome:
     files_frozen: int = 0
     files_moved: int = 0
     files_skipped: int = 0
+    #: Bytes this run actually moved: the segment and sidecar bytes it deleted from
+    #: the source after the archive copy verified.  A dry run reports what it would
+    #: move.  It is deliberately **not** :attr:`bytes_scanned`: on a partial run the
+    #: two describe different populations, and reporting the scan total as "moved"
+    #: is what made one 1.5 MB segment read as 1.78 GB moved (issue #170).
     bytes_moved: int = 0
+    #: Every frozen candidate the run looked at (segments plus sidecars), moved or
+    #: withheld.  This is the backlog the retention gate produced, not the work the
+    #: run did; it is the number the audit line used to report as ``bytes=``.
+    bytes_scanned: int = 0
+    #: Bytes this run freed on the local filesystem: :attr:`bytes_moved` plus the
+    #: media it deleted (:attr:`media_bytes`).  The three numbers are related by
+    #: ``bytes_freed == bytes_moved + media_bytes``.
     bytes_freed: int = 0
     stale_sidecars: int = 0
     #: Distinct media files this run took responsibility for.
@@ -1241,6 +1260,9 @@ class Archiver:
         )
         self._frozen = scan.candidates
         self.outcome.files_frozen = len(scan.candidates)
+        # The scan total is recorded here, once, so no later step can mistake it
+        # for the bytes this run moved (issue #170).
+        self.outcome.bytes_scanned = scan.total_bytes
         threshold_seconds = age_threshold_seconds(self.min_age_days, self.grace_minutes)
         self._line(
             PASS,
@@ -1441,7 +1463,6 @@ class Archiver:
                         f"would delete {media.archive_name} from the source"
                     )
             freed = self._freed_if_deleted()
-            to_copy, already, pending = self._plan_totals()
             media_freed = sum(
                 media.size
                 for media in self._media_transfers
@@ -1468,16 +1489,25 @@ class Archiver:
             )
             self._record("delete", SKIP)
             self.outcome.files_moved = len(self._transfers)
-            self.outcome.bytes_moved = pending
-            self.outcome.bytes_freed = freed
+            # "Would move" is the same population as "would delete": the frozen
+            # candidates that survive the media plan, not the whole scan (issue #170).
+            self.outcome.bytes_moved = freed
             self._fill_dry_run_media_totals()
+            self.outcome.bytes_freed = freed + self.outcome.media_bytes
             self._step("9/9 record")
             self._line(SKIP, f"dry-run: would append to {self.dest / LOG_NAME}")
             self._record("record", SKIP)
+            withheld = len(scan.candidates) - len(self._transfers)
             return self._finish(
                 EXIT_OK,
                 f"✅ DRY RUN complete — {len(self._transfers)} segment(s), "
-                f"{scan.total_bytes} byte(s) would move"
+                f"{self.outcome.bytes_moved} byte(s) would move"
+                + (
+                    f" of {len(scan.candidates)} frozen segment(s) / "
+                    f"{self.outcome.bytes_scanned} byte(s); {withheld} withheld"
+                    if withheld
+                    else ""
+                )
                 + (
                     f"; {self.outcome.media_files} media file(s) / "
                     f"{self.outcome.media_bytes} byte(s) would move, "
@@ -1490,7 +1520,9 @@ class Archiver:
 
         delete_failures, freed, deleted = self._delete_all()
         self.outcome.files_moved = deleted
-        self.outcome.bytes_moved = scan.total_bytes
+        # What `_delete_all` really unlinked — never the frozen-candidate scan total,
+        # which is what made a partial run report 1.78 GB moved (issue #170).
+        self.outcome.bytes_moved = freed
         self.outcome.bytes_freed = freed
         media_failures, media_freed, media_deleted = self._delete_media()
         self.outcome.bytes_freed += media_freed
@@ -2281,7 +2313,9 @@ class Archiver:
 
         line = (
             f"{utc_stamp()} files={self.outcome.files_moved} "
-            f"bytes={self.outcome.bytes_moved} freed={self.outcome.bytes_freed} "
+            f"bytes={self.outcome.bytes_moved} "
+            f"scanned={self.outcome.bytes_scanned} "
+            f"freed={self.outcome.bytes_freed} "
             f"skipped={self.outcome.files_skipped} "
             f"stale_sidecar={self.outcome.stale_sidecars} "
             f"media_files={self.outcome.media_files} "
@@ -2395,6 +2429,7 @@ class Archiver:
             "files_skipped": self.outcome.files_skipped,
             "stale_sidecars": self.outcome.stale_sidecars,
             "bytes_moved": self.outcome.bytes_moved,
+            "bytes_scanned": self.outcome.bytes_scanned,
             "bytes_freed": self.outcome.bytes_freed,
             "media_references": self.outcome.media_references,
             "media_files": self.outcome.media_files,

@@ -267,6 +267,14 @@ because a local segment still references them), `media_skipped=` (nothing on dis
 to move), `media_withheld=` (deletes withheld because a reference set could not
 be read).
 
+Its segment fields describe two populations on purpose: `files=`/`bytes=` are
+what this run **actually moved** (segments and their sidecars, deleted after the
+archive copy verified), `scanned=` is the whole frozen candidate list it looked
+at, and `freed=` is the local space it gave back — `bytes=` plus `media_bytes=`.
+A run that withholds candidates therefore reports `files=0 bytes=0` with a
+non-zero `scanned=`, and a run that moves one segment out of thirty-six reports
+that segment's bytes, not the backlog's.
+
 Dry-run first — it prints every eligible segment with its age in days, the media
 files it would move and the ones it would keep, and it changes nothing (no copy,
 no delete, no directory, no log line, no lock file):
