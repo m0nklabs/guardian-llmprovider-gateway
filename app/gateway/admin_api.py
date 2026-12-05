@@ -15,7 +15,9 @@ from typing import Any
 
 import httpx  # noqa: F401 — kept as a monkeypatch target (tests patch <module>.httpx.AsyncClient)
 from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
+from app.capture.wal_writer import RotationStatus
 from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
 from app.gateway.context_metadata import enrich_model_context_metadata
@@ -759,28 +761,134 @@ async def get_capture_status(client_id: str) -> Any:
 
 
 async def rotate_capture_file(client_id: str) -> Any:
+    """Force a rotation of the active capture file (issue #168).
+
+    The body distinguishes the outcomes instead of claiming success for all of
+    them:
+
+    - ``rotated: true`` — a completed segment exists and ``rotated_file`` is
+      its path (the only way ``rotated`` is true);
+    - ``rotated: false`` + ``reason`` — nothing was rotated, with
+      ``reason: "nothing_to_rotate"`` (empty active file), ``reason:
+      "writer_not_open"`` (no active file), ``reason: "capture_inactive"`` or
+      ``reason: "writer_not_initialized"``;
+    - ``rotated: false`` + ``reason: "rotation_failed"`` with **HTTP 500** —
+      the rotation was attempted and failed.
+
+    The failure is the one response that is not 2xx: a rotation an operator
+    asked for did not happen, and ``scripts/guardianctl.py rotate`` maps any
+    non-2xx to a non-zero exit.  The body keeps the same flat shape there, so
+    a consumer that reads it still gets ``rotated``/``reason`` instead of an
+    opaque ``detail``.
+
+    The failure body deliberately carries **no exception text**: an
+    ``OSError`` message names filesystem paths and internal detail, and it
+    reaches an authenticated client (CodeQL ``py/stack-trace-exposure``,
+    alerts #191/#192).  ``reason: "rotation_failed"`` is the machine-readable
+    signal; the cause is logged server-side here and by the writer itself, so
+    debugging does not get worse (issue #168, review round 3).
+    """
     controller = _get_capture_controller()
     if not controller.config.is_active:
-        return {"message": "Capture is not active", "rotated": False}
+        return {
+            "message": "Capture is not active",
+            "rotated": False,
+            "reason": "capture_inactive",
+            "rotated_file": None,
+        }
 
     writer = controller.writer
     if writer is None:
-        return {"message": "Capture writer is not initialized", "rotated": False}
+        return {
+            "message": "Capture writer is not initialized",
+            "rotated": False,
+            "reason": "writer_not_initialized",
+            "rotated_file": None,
+        }
 
-    rotated_path = None
-    active_path = None
     try:
-        rotated_path = await asyncio.to_thread(writer.rotate)
-        active_path = str(writer.get_write_path())
-    except Exception as e:
-        return {"message": f"Rotation failed: {e}", "rotated": False}
+        result = await asyncio.to_thread(writer.rotate)
+    except Exception:  # noqa: BLE001 — a rotation bug must not 500 opaquely
+        # Defensive only: with RotationResult a rotation failure arrives as
+        # FAILED below.  A bug still gets the contract answer, and the full
+        # traceback goes to the log instead of the response (issue #168 r3).
+        logger.exception(
+            "Capture rotation raised for client=%s", clean_log_value(str(client_id))
+        )
+        return _rotation_failed_response()
 
+    active_path = _capture_root_safely(writer)
+
+    if result.status is RotationStatus.ROTATED:
+        return {
+            "message": "Rotation complete",
+            "rotated": True,
+            "rotated_file": result.path,
+            "active_file": active_path,
+        }
+
+    if result.status is RotationStatus.FAILED:
+        # The writer logged the OSError already; record who asked for it, with
+        # the capture root, so an operator can find both halves of the story.
+        logger.error(
+            "Capture rotation failed for client=%s (root %s): %s",
+            clean_log_value(str(client_id)),
+            clean_log_value(active_path),
+            clean_log_value(result.error or "unknown error"),
+        )
+        return _rotation_failed_response()
+
+    # EMPTY / NOT_OPEN: nothing was rotated, and nothing went wrong.
+    empty = result.status is RotationStatus.EMPTY
     return {
-        "message": "Rotation complete",
-        "rotated": True,
-        "rotated_file": rotated_path,
+        "message": (
+            "Nothing to rotate: the active capture file is empty"
+            if empty
+            else "Nothing to rotate: no active capture file is open"
+        ),
+        "rotated": False,
+        "reason": "nothing_to_rotate" if empty else "writer_not_open",
+        "rotated_file": None,
         "active_file": active_path,
     }
+
+
+#: The fixed text of the one failure answer.  Deliberately non-informative:
+#: the cause carries paths and internal detail, and it is a client that asked
+#: for the rotation (issue #168, review round 3 / CodeQL alerts #191, #192).
+_ROTATION_FAILED_MESSAGE = "Rotation failed; see the server log for the cause"
+
+
+def _rotation_failed_response() -> JSONResponse:
+    """The one non-2xx rotation answer: the attempt ran and failed (#168).
+
+    Carries no exception text at all — not a scrubbed or truncated version of
+    it, none.  ``reason: "rotation_failed"`` is the stable signal a client
+    branches on; the cause is in the server log, written by the caller here and
+    by :meth:`CaptureWALWriter._rotate_file_sync` before it returns ``FAILED``.
+    """
+    return JSONResponse(
+        status_code=500,
+        content={
+            "message": _ROTATION_FAILED_MESSAGE,
+            "rotated": False,
+            "reason": "rotation_failed",
+            "rotated_file": None,
+        },
+    )
+
+
+def _capture_root_safely(writer: Any) -> str:
+    """The capture root as text, or ``""`` when it cannot be resolved.
+
+    ``get_write_path()`` resolves a path and can raise ``OSError`` on a broken
+    mount.  Losing the rotation answer over a diagnostic field would break the
+    contract this handler exists to keep, so the root is best-effort.
+    """
+    try:
+        return str(writer.get_write_path())
+    except OSError:
+        return ""
 
 
 

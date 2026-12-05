@@ -40,7 +40,7 @@ from app.capture.schema import (
 )
 from app.capture.sink import CaptureEvent, CaptureSink
 from app.capture.stream_assembler import StreamResponseAssembler
-from app.capture.wal_writer import CaptureWALWriter
+from app.capture.wal_writer import CaptureWALWriter, RotationResult, RotationStatus
 
 __all__ = [
     "SCHEMA_NAME",
@@ -52,6 +52,8 @@ __all__ = [
     "CaptureSink",
     "CaptureWALWriter",
     "PolicyResult",
+    "RotationResult",
+    "RotationStatus",
     "StreamResponseAssembler",
     "anthropic_messages_to_openai",
     "build_request_cancelled_event",
