@@ -226,9 +226,11 @@ its segment stay local exactly as before. With it, a file is removed only when
 Anything else keeps the file and its segment local and prints why. A file whose
 bytes match *some* archived reference is never removed: a backfill can still move
 those bytes into the archive, and deleting them is the #157 loss class. The
-removal happens only after the segments that reference the file verified in the
-archive, so a segment the file blocked archives in the **same** run; a failed
-`unlink` leaves the file and keeps its segments local.
+removal happens only after the segments that reference the file verified **and**
+were deleted, so a segment the file blocked archives in the **same** run, and a
+segment whose own `unlink` failed is still on disk and protects its media again.
+A failed orphan `unlink` leaves the bytes in place and appends a second record
+line saying the removal did not happen.
 
 Every removal is one line, appended and `fsync`ed **before** the `unlink`, to
 `<archive>/ORPHAN-MEDIA.log` (and printed, so the journal has it):
@@ -240,8 +242,9 @@ orphan-media-removed name=req_7_1_<sha256>.png measured=<sha256> expected=<sha25
 `measured=` is what was on disk, `expected=` the digest(s) the frozen segment(s)
 named in `segments=` recorded for that name (the reason it blocked), `archived=`
 every digest the archive records for it (`none` when it records none —
-`measured` is never among them, that is condition 2), `size=` the bytes freed. `--dry-run` prints the same list with
-`orphan-media-would-remove` and writes nothing. `ARCHIVE.log` counts them
+`measured` is never among them, that is condition 2), `size=` the bytes freed.
+`--dry-run` prints the same list with `orphan-media-would-remove` and writes
+nothing. `ARCHIVE.log` counts them
 (`orphans_removed=`, `orphan_bytes=`, `orphans_kept=`) and so does `--json`;
 `freed=` includes them, so with the flag
 `freed == bytes + media_bytes + orphan_bytes`. **The removed bytes are
