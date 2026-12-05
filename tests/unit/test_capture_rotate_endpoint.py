@@ -17,6 +17,7 @@ is how the endpoint reports each of them.
 """
 
 import asyncio
+import logging
 from pathlib import Path
 
 import pytest
@@ -131,52 +132,95 @@ def test_no_active_file_is_a_distinct_reason_code(client, monkeypatch):
     assert body["reason"] == "writer_not_open"
 
 
-def test_failed_rotation_is_non_2xx_with_the_error(client, monkeypatch):
+def test_failed_rotation_is_non_2xx_without_the_cause(client, monkeypatch, caplog):
     """A rotation that was attempted and failed must not read as success."""
     writer = _ScriptedWriter(
         RotationResult(RotationStatus.FAILED, error="simulated compression failure")
     )
     monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
 
-    response = _post(client)
+    with caplog.at_level(logging.ERROR):
+        response = _post(client)
 
     assert response.status_code == 500
     body = response.json()
     assert body["rotated"] is False
     assert body["rotated_file"] is None
     assert body["reason"] == "rotation_failed"
-    assert "simulated compression failure" in body["error"]
     # The body stays flat: no opaque {"detail": ...} envelope.
     assert "detail" not in body
+    assert "error" not in body, "the cause is logged, not returned"
 
 
-def test_a_failed_result_with_an_empty_message_still_names_a_cause(client, monkeypatch):
-    """A FAILED result carrying no text must not produce an empty ``error``."""
+def test_the_exception_text_never_reaches_the_response(client, monkeypatch, caplog):
+    """CodeQL #191/#192: stack-trace text must not be exposed to the client.
+
+    The cause has to survive *somewhere* or debugging gets worse: it goes to
+    the server log, with the requester and the capture root, and nowhere else.
+    """
+    marker = "geheim-pad-marker"
+    writer = _ScriptedWriter(raises=OSError(marker))
+    monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
+
+    with caplog.at_level(logging.ERROR):
+        response = _post(client)
+
+    assert response.status_code == 500
+    assert marker not in response.text, "the exception text is exposed to the client"
+    body = response.json()
+    assert body["reason"] == "rotation_failed"
+    assert body["message"] == "Rotation failed; see the server log for the cause"
+    assert marker in caplog.text, "the cause must be logged server-side"
+
+
+def test_a_failed_result_keeps_the_cause_out_of_the_body_too(client, monkeypatch, caplog):
+    """The normal failure path leaks as little as the defensive one."""
+    marker = "geheim-pad-marker"
+    writer = _ScriptedWriter(
+        RotationResult(RotationStatus.FAILED, error=f"[Errno 5] {marker}")
+    )
+    monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
+
+    with caplog.at_level(logging.ERROR):
+        response = _post(client)
+
+    assert response.status_code == 500
+    assert marker not in response.text
+    assert "error" not in response.json()
+    assert marker in caplog.text, "the writer's cause must still be recorded"
+
+
+def test_a_failed_result_with_an_empty_message_still_answers_in_contract(
+    client, monkeypatch, caplog
+):
+    """A message-less FAILED result is answered, not crashed."""
     writer = _ScriptedWriter(RotationResult(RotationStatus.FAILED))
     monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
 
-    response = _post(client)
+    with caplog.at_level(logging.ERROR):
+        response = _post(client)
 
     assert response.status_code == 500
     body = response.json()
     assert body["reason"] == "rotation_failed"
-    assert body["error"].strip(), "the body must name a cause"
-    assert body["message"] != "Rotation failed: "
+    assert body["message"] == "Rotation failed; see the server log for the cause"
+    assert "error" not in body
+    assert caplog.text.strip(), "the failure must still be logged"
 
 
-def test_a_message_less_oserror_still_reports_a_cause(client, monkeypatch):
-    """``OSError()`` has an empty ``str()``; the answer must still say why."""
+def test_a_message_less_oserror_still_answers_in_contract(client, monkeypatch, caplog):
+    """``OSError()`` has an empty ``str()``; that must not break the answer."""
     writer = _ScriptedWriter(raises=OSError())
     monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController(writer))
 
-    response = _post(client)
+    with caplog.at_level(logging.ERROR):
+        response = _post(client)
 
     assert response.status_code == 500
     body = response.json()
     assert body["rotated"] is False
     assert body["reason"] == "rotation_failed"
-    assert body["error"].strip(), "an empty OSError message must be normalised"
-    assert "no detail" in body["error"]
+    assert "error" not in body
 
 
 def test_a_raising_rotate_is_reported_as_a_failed_rotation(client, monkeypatch):
@@ -190,7 +234,7 @@ def test_a_raising_rotate_is_reported_as_a_failed_rotation(client, monkeypatch):
     body = response.json()
     assert body["rotated"] is False
     assert body["reason"] == "rotation_failed"
-    assert "disk on fire" in body["error"]
+    assert "disk on fire" not in response.text
 
 
 def test_capture_inactive_keeps_its_reason_code(client, monkeypatch):

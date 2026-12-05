@@ -1381,7 +1381,6 @@ Fields:
 | `rotated` | bool | `true` **only** when a completed segment was produced. |
 | `rotated_file` | string \| null | The segment path. Always a real path (and a file on disk) when `rotated` is `true`; always `null` when it is `false`. |
 | `reason` | string | Why nothing rotated. Present on every `rotated: false` answer, absent on success. |
-| `error` | string | The underlying `OSError` text. Present only for `reason: "rotation_failed"`. |
 | `active_file` | string | The capture root. Present on success and on the reason-coded no-ops. |
 | `message` | string | Human-readable summary; never the only signal. |
 
@@ -1393,7 +1392,7 @@ Reason codes (stable — a script may match on them):
 | `writer_not_open` | `200` | No active file is open (never opened, or the last open failed). Nothing was attempted, so nothing failed. |
 | `capture_inactive` | `200` | Capture is disabled in config; there is no writer to rotate. |
 | `writer_not_initialized` | `200` | The capture controller has no writer instance. |
-| `rotation_failed` | `500` | The rotation was attempted and raised. `error` names the cause; **where the records ended up depends on how far it got** — see below. |
+| `rotation_failed` | `500` | The rotation was attempted and raised. The cause is in the server log, never in the body; **where the records ended up depends on how far it got** — see below. |
 
 So a consumer distinguishes the cases like this: `rotated: true` means a new
 segment exists at `rotated_file`; `rotated: false` with a 2xx means there was
@@ -1401,6 +1400,14 @@ nothing to rotate and `reason` says which kind of nothing; a non-2xx means the
 rotation was tried and failed. Before issue #168 all three answered
 `{"rotated": true, "rotated_file": null}`, which was self-contradictory and
 wrong for the no-op and failed cases.
+
+The failure answer carries **no exception text**. An `OSError` message names
+filesystem paths and internal detail, and the caller here is an authenticated
+client (CodeQL `py/stack-trace-exposure`), so the 500 body is a fixed message
+plus `reason: "rotation_failed"`; a client branches on `reason`, never on prose.
+The cause is logged server-side with the requesting key and the capture root,
+and the writer logs it before returning `FAILED`, so nothing is lost for an
+operator — it is only kept out of the response.
 
 The endpoint never raises for a failed rotation: `guardianctl rotate` exits
 non-zero on the `500`, and the writer task keeps running (its own rotation path
