@@ -46,6 +46,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -2848,3 +2849,731 @@ def test_backfill_successful_run_registers_every_verified_file(sandbox: Sandbox)
         encoding="utf-8"
     )
     assert made["local"].is_file()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Orphaned media: the opt-in, recorded removal (issue #175)
+#
+# Retention was stalled at zero: a segment whose media file does not hash to the
+# reference stays local, and every local segment older than the retention gate
+# referenced at least one file from the pre-#169 overwritten set.  Measured
+# 2026-12-04/05: 5 171 of 12 530 archived names have a local file whose digest no
+# archived reference records, 6 140 match some reference, and no archived name is
+# referenced by a local segment.  Operator decision 2026-12-04: remove the 5 171,
+# as a recorded tool behaviour behind an explicit, off-by-default opt-in.
+#
+# The tests below pin every acceptance criterion:
+#   * off by default — a mismatching file and its segment stay local, no record,
+#     no index, the audit line's orphan counts are zero;
+#   * all three conditions hold → removed, recorded one line per file, counted in
+#     ARCHIVE.log and --json, and the segment it blocked archives in the same run;
+#   * a file a staying local segment references is **never** removed;
+#   * a file whose bytes some archived reference records is **never** removed
+#     (that is the #157 loss class: a backfill can still move those bytes);
+#   * --dry-run prints the same list and writes nothing;
+#   * doubt (an unreadable archived segment, an unavailable archive record) keeps
+#     everything and says why;
+#   * the archive reference index is built once, reused, and rebuilt if corrupt.
+# ══════════════════════════════════════════════════════════════════════
+
+ORPHAN_NAME = "req-orphan_1.png"
+SECOND_ORPHAN = "req-orphan-b_1.png"
+FROZEN_NAME = "guardian_capture_1700000000_1.jsonl.gz"
+SECOND_FROZEN = "guardian_capture_1700003600_2.jsonl.gz"
+ARCHIVED_NAME = "guardian_capture_1600000000_1.jsonl.gz"
+#: The bytes the pre-#169 overwrite destroyed: no copy of them exists anywhere.
+OVERWRITTEN = b"\x89PNG-the-bytes-that-were-overwritten"
+
+
+def reference_block(rel: str, digest: str, size: int = len(OVERWRITTEN)) -> dict:
+    """A bare ``image_media`` block, for a segment built without a local file."""
+    return {
+        "type": "image_media",
+        "image_media": {
+            "path": rel,
+            "sha256": digest,
+            "mime_type": "image/png",
+            "size_bytes": size,
+        },
+    }
+
+
+def orphan_fixture(
+    sandbox: Sandbox,
+    *,
+    name: str = ORPHAN_NAME,
+    frozen_name: str = FROZEN_NAME,
+    archived: bool = True,
+) -> tuple[pathlib.Path, pathlib.Path, str, str]:
+    """A frozen segment whose media file was overwritten before the #169 fix.
+
+    ``measured`` is what is on disk now; ``expected`` is what the frozen segment
+    *and* the archived segment record — the overwritten bytes nobody has.  That is
+    exactly the live shape: the file fails its reference, and no archived record
+    describes the bytes it actually holds.
+    """
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    local = make_media(sandbox.source, name, b"\x89PNG-overwritten-later")
+    measured = hashlib.sha256(local.read_bytes()).hexdigest()
+    expected = hashlib.sha256(OVERWRITTEN + name.encode()).hexdigest()
+    segment = make_media_segment(
+        sandbox.source,
+        frozen_name,
+        [media_block(sandbox.source, name, digest=expected)],
+    )
+    if archived:
+        make_media_segment(
+            sandbox.dest,
+            ARCHIVED_NAME,
+            [reference_block(f"media/{name}", expected)],
+            mtime=COLD,
+        )
+    return local, segment, measured, expected
+
+
+CORRUPT_NAME = "guardian_capture_1500000000_1.jsonl.gz"
+
+
+def make_corrupt_segment(
+    sandbox: Sandbox, name: str = CORRUPT_NAME
+) -> pathlib.Path:
+    """An archived segment whose gzip body cannot be read (zlib invalid block)."""
+    payload = json.dumps({"type": "text", "text": "x" * 4096}).encode() + b"\n"
+    path = sandbox.dest / name
+    body = bytearray(gzip.compress(payload, mtime=0))
+    body[40:48] = b"\x00" * 8
+    path.write_bytes(bytes(body))
+    os.utime(path, (COLD, COLD))
+    return path
+
+
+def orphan_lines(sandbox: Sandbox, status: str = archive.ORPHAN_REMOVED) -> list[str]:
+    log = sandbox.dest / archive.ORPHAN_LOG_NAME
+    if not log.is_file():
+        return []
+    return [
+        line
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip() and status in line
+    ]
+
+
+def reference_index(sandbox: Sandbox) -> dict:
+    path = sandbox.dest / archive.MEDIA_REF_INDEX_NAME
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_orphan_media_removal_is_off_by_default(sandbox: Sandbox) -> None:
+    """Without the flag, behaviour is exactly today's: keep, report, no record."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+
+    assert sandbox.archiver().run() == archive.EXIT_FAILURE
+
+    assert image.is_file(), "a mismatching file is never touched without the opt-in"
+    assert segment.is_file(), "and the segment that names it stays local"
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists(), "nothing to record"
+    assert not (sandbox.dest / archive.MEDIA_REF_INDEX_NAME).exists(), (
+        "the archive index is part of the opt-in: a default run never writes it"
+    )
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphan_bytes"] == "0"
+    assert fields["orphans_kept"] == "0"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_the_orphan_file_is_removed_recorded_and_unblocks_its_segment(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The whole point: the file nobody describes is removed, with a record, and
+    the segment it blocked archives in the *same* run."""
+    image, segment, measured, expected = orphan_fixture(sandbox)
+    size = image.stat().st_size
+
+    archiver = sandbox.archiver(remove_orphan_media=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert not image.exists(), "the orphaned bytes are gone for good"
+    assert not segment.exists(), "and the segment they blocked archives in this run"
+    assert (sandbox.dest / segment.name).is_file(), "only after its archive copy verified"
+    assert not (sandbox.dest / "media" / ORPHAN_NAME).exists(), (
+        "nothing that disagrees with a reference is ever copied into the archive"
+    )
+
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 1, "one line per removal, and this run removed one file"
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ orphan-media-removed "
+        + rf"name={re.escape(ORPHAN_NAME)} measured={measured} "
+        + rf"expected={expected} archived={expected} "
+        + rf"segments={re.escape(segment.name)} size={size}",
+        lines[0],
+    ), lines[0]
+    assert lines[0] in output, "the record is also printed, so the journal has it"
+
+    fields = audit_fields(sandbox)
+    assert fields["files"] == "1"
+    assert fields["orphans_removed"] == "1"
+    assert fields["orphan_bytes"] == str(size)
+    assert fields["orphans_kept"] == "0"
+    assert fields["result"] == archive.RESULT_OK
+    assert int(fields["freed"]) == (
+        int(fields["bytes"]) + int(fields["media_bytes"]) + int(fields["orphan_bytes"])
+    )
+    assert archiver.outcome.orphans_removed == 1
+    assert archiver.outcome.orphan_bytes == size
+
+    index = reference_index(sandbox)
+    assert index["references"][ORPHAN_NAME] == [expected]
+    assert set(index["segments"]) == {ARCHIVED_NAME, segment.name}, (
+        "the index describes the archive: the old segment and this run's"
+    )
+
+
+def test_the_json_summary_carries_the_removal_and_its_evidence(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image, segment, measured, expected = orphan_fixture(sandbox)
+    size = image.stat().st_size
+
+    assert sandbox.archiver(remove_orphan_media=True, json_output=True).run() == (
+        archive.EXIT_OK
+    )
+    summary = json.loads(capsys.readouterr().out)
+
+    assert summary["remove_orphan_media"] is True
+    assert summary["orphans_removed"] == 1
+    assert summary["orphan_bytes"] == size
+    assert summary["orphans_kept"] == 0
+    assert summary["orphans"] == [
+        {
+            "name": ORPHAN_NAME,
+            "measured": measured,
+            "expected": [expected],
+            "archived": [expected],
+            "segments": [segment.name],
+            "size": size,
+        }
+    ]
+
+
+def test_a_file_a_local_segment_still_references_is_never_removed(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Condition 3: the digest matches nothing, but a staying segment needs the name."""
+    image, segment, measured, _expected = orphan_fixture(sandbox)
+    young = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1795000000_9.jsonl.gz",
+        [media_block(sandbox.source, ORPHAN_NAME, digest=measured)],
+        mtime=WARM,
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "a file a staying local segment references is never removed"
+    assert segment.is_file(), "so the frozen segment stays local with it"
+    assert young.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert "a segment that stays local references it" in output
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_a_file_whose_bytes_match_an_archived_reference_is_never_removed(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Condition 2, the #157 class: these bytes are evidence a backfill can move."""
+    image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    archived = make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME)],
+        mtime=COLD,
+    )
+    assert archived.is_file()
+    assert hashlib.sha256(image.read_bytes()).hexdigest() == measured
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the bytes match an archived reference: never removed"
+    assert segment.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert "the archive records these bytes under this name" in output
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_a_frozen_segment_recording_these_bytes_keeps_the_file(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A later reference in the same segment describes the bytes on disk.
+
+    The copy path keeps only the first reference per name (it copies one file), so
+    the removal decision has to look at **every** digest the segment records, or a
+    fragment of evidence would be destroyed.
+    """
+    image = make_media(sandbox.source, ORPHAN_NAME, b"\x89PNG-still-recorded")
+    measured = hashlib.sha256(image.read_bytes()).hexdigest()
+    gone = hashlib.sha256(b"gone-first").hexdigest()
+    assert measured != gone
+    events = [
+        json.dumps(
+            {
+                "event_type": "request_started",
+                "messages": [
+                    {"role": "user", "content": [reference_block(f"media/{ORPHAN_NAME}", digest)]}
+                ],
+            }
+        )
+        for digest in (gone, measured)
+    ]
+    segment = make_segment(
+        sandbox.source,
+        FROZEN_NAME,
+        mtime=COLD,
+        payload=("\n".join(events) + "\n").encode(),
+    )
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the second reference in the segment describes these bytes"
+    assert segment.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert "a frozen segment records these bytes for this name" in output
+
+
+def test_the_removal_record_names_every_expected_digest(
+    sandbox: Sandbox,
+) -> None:
+    """``expected=`` is the evidence that was failed — all of it, not just the first."""
+    image = make_media(sandbox.source, ORPHAN_NAME, b"\x89PNG-two-expectations")
+    measured = hashlib.sha256(image.read_bytes()).hexdigest()
+    first = hashlib.sha256(b"gone-one").hexdigest()
+    second = hashlib.sha256(b"gone-two").hexdigest()
+    assert measured not in (first, second)
+    events = [
+        json.dumps(
+            {
+                "event_type": "request_started",
+                "messages": [
+                    {"role": "user", "content": [reference_block(f"media/{ORPHAN_NAME}", digest)]}
+                ],
+            }
+        )
+        for digest in (first, second)
+    ]
+    segment = make_segment(
+        sandbox.source,
+        FROZEN_NAME,
+        mtime=COLD,
+        payload=("\n".join(events) + "\n").encode(),
+    )
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [reference_block(f"media/{ORPHAN_NAME}", first)],
+        mtime=COLD,
+    )
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 1
+    assert f"expected={min(first, second)},{max(first, second)}" in lines[0], (
+        "both recorded digests are in the record"
+    )
+    assert f"segments={segment.name}" in lines[0]
+    assert not image.exists()
+
+
+def test_two_orphans_get_one_line_each_and_the_counts_add_up(sandbox: Sandbox) -> None:
+    """One frozen segment blocking on two files: two records, two counts, one run."""
+    first = make_media(sandbox.source, ORPHAN_NAME, b"\x89PNG-one")
+    second = make_media(sandbox.source, SECOND_ORPHAN, b"\x89PNG-two")
+    first_size, second_size = first.stat().st_size, second.stat().st_size
+    gone_one = hashlib.sha256(b"gone-1").hexdigest()
+    gone_two = hashlib.sha256(b"gone-2").hexdigest()
+    segment = make_media_segment(
+        sandbox.source,
+        FROZEN_NAME,
+        [
+            media_block(sandbox.source, ORPHAN_NAME, digest=gone_one),
+            media_block(sandbox.source, SECOND_ORPHAN, digest=gone_two),
+        ],
+    )
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [
+            reference_block(f"media/{ORPHAN_NAME}", gone_one),
+            reference_block(f"media/{SECOND_ORPHAN}", gone_two),
+        ],
+        mtime=COLD,
+    )
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 2
+    ordered = sorted((ORPHAN_NAME, SECOND_ORPHAN))
+    assert f"name={ordered[0]} " in lines[0], "records are sorted by name"
+    assert f"name={ordered[1]} " in lines[1]
+    assert not first.exists() and not second.exists()
+    assert not segment.exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "2"
+    assert fields["orphan_bytes"] == str(first_size + second_size)
+    assert int(fields["freed"]) == (
+        int(fields["bytes"]) + int(fields["media_bytes"]) + int(fields["orphan_bytes"])
+    )
+
+
+def test_dry_run_orphan_removal_reports_the_same_list_and_changes_nothing(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image, segment, measured, expected = orphan_fixture(sandbox)
+    before = snapshot(sandbox.root)
+    size = image.stat().st_size
+
+    archiver = sandbox.archiver(remove_orphan_media=True, dry_run=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert (
+        f"orphan-media-would-remove name={ORPHAN_NAME} measured={measured} "
+        f"expected={expected} archived={expected} "
+        f"segments={segment.name} size={size}"
+    ) in output
+    assert audit_lines(sandbox) == [], "a dry run appends no audit line"
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert not (sandbox.dest / archive.MEDIA_REF_INDEX_NAME).exists(), (
+        "a dry run writes no index, even though it reads the archive for the answer"
+    )
+    assert image.is_file() and segment.is_file()
+    assert snapshot(sandbox.root) == before, "nothing changed at all"
+    assert archiver.outcome.orphans_removed == 1
+    assert archiver.outcome.orphan_bytes == size
+
+
+def test_an_unreadable_archived_segment_withholds_every_removal(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unknown archive references are doubt, and doubt keeps the file."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    make_corrupt_segment(sandbox)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "no removal while an archived reference set is unknown"
+    assert segment.is_file(), "the segment stays local with it"
+    assert "could not be read" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert reference_index(sandbox)["unreadable"], "the index records the unreadable segment"
+
+
+def test_a_removal_never_precedes_the_verified_archive_copy(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed segment copy keeps the media file: the reason for the delete is gone."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    original = archive.Archiver._copy_one
+
+    def fail_segment_copy(self, source, target):
+        if pathlib.Path(source).name == segment.name:
+            raise OSError("disk full")
+        return original(self, source, target)
+
+    monkeypatch.setattr(archive.Archiver, "_copy_one", fail_segment_copy)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+
+    assert image.is_file(), "nothing is removed before its segment's copy verified"
+    assert segment.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert "orphans_removed=0" in audit_lines(sandbox)[0]
+
+
+def test_a_failed_orphan_unlink_is_recorded_as_well(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record goes down before the unlink, so a failure has to be recorded too."""
+    image, _segment, measured, expected = orphan_fixture(sandbox)
+    real_unlink = os.unlink
+
+    def failing_unlink(path):
+        candidate = pathlib.Path(path)
+        if candidate.name == ORPHAN_NAME and candidate.parent.name == "media":
+            raise OSError(13, "Permission denied")
+        return real_unlink(path)
+
+    monkeypatch.setattr(archive.os, "unlink", failing_unlink)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "a failed unlink keeps the file"
+    lines = (sandbox.dest / archive.ORPHAN_LOG_NAME).read_text(encoding="utf-8")
+    lines = [line for line in lines.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert archive.ORPHAN_REMOVED in lines[0]
+    assert archive.ORPHAN_REMOVE_FAILED in lines[1]
+    assert f"name={ORPHAN_NAME}" in lines[1]
+    assert f"measured={measured}" in lines[1]
+    assert f"expected={expected}" in lines[1]
+    assert "errno=13" in lines[1]
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_a_file_the_archive_already_holds_is_never_removed(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The archive's media tree is a union source too, manifest or no manifest."""
+    image, _segment, _measured, _expected = orphan_fixture(sandbox, archived=False)
+    media_root = sandbox.dest / "media"
+    media_root.mkdir(parents=True, exist_ok=True)
+    (media_root / ORPHAN_NAME).write_bytes(image.read_bytes())
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+    assert image.is_file()
+    assert "the archive already holds these bytes under this name" in (
+        capsys.readouterr().out
+    )
+
+
+def test_the_archive_reference_index_is_reused_instead_of_rescanned(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 31 GB pass is paid once; later runs top it up, they do not repeat it."""
+    orphan_fixture(sandbox)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    image, _segment, _measured, _expected = orphan_fixture(
+        sandbox,
+        name=SECOND_ORPHAN,
+        frozen_name=SECOND_FROZEN,
+        archived=False,
+    )
+
+    def refuse_rescan(*args, **kwargs):
+        raise AssertionError("the archive was re-read although the index covered it")
+
+    monkeypatch.setattr(archive, "scan_archive_media_index", refuse_rescan)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    assert not image.exists()
+
+
+def test_a_corrupt_reference_index_is_rebuilt_not_trusted(
+    sandbox: Sandbox,
+) -> None:
+    image, _segment, _measured, expected = orphan_fixture(sandbox)
+    (sandbox.dest / archive.MEDIA_REF_INDEX_NAME).write_text(
+        "{ this is not json", encoding="utf-8"
+    )
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    assert not image.exists()
+    assert reference_index(sandbox)["references"][ORPHAN_NAME] == [expected]
+
+
+def test_a_fresh_archive_removes_orphans_and_writes_no_index_it_cannot_cover(
+    sandbox: Sandbox,
+) -> None:
+    """An archive that does not exist yet describes no bytes — but it is not doubt."""
+    image, _segment, _measured, _expected = orphan_fixture(sandbox, archived=False)
+    shutil.rmtree(sandbox.dest)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    assert not image.exists()
+    assert reference_index(sandbox)["segments"], "the index covers what the run archived"
+
+
+def test_remove_orphan_media_refuses_the_no_media_combination(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orphan_fixture(sandbox)
+
+    code = sandbox.archiver(remove_orphan_media=True, media=False).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_REFUSED
+    assert "--no-media" in output
+    assert "Nothing was copied, deleted or logged" in output
+
+
+def test_cli_help_documents_remove_orphan_media() -> None:
+    result = _run_cli("--help")
+
+    assert result.returncode == 0
+    assert "--remove-orphan-media" in result.stdout
+    assert "--accept-unreadable-archive-segment" in result.stdout
+    assert "OFF by default" in result.stdout
+    assert "UNRECOVERABLE" in result.stdout
+
+
+def test_accepting_an_unreadable_archived_segment_resolves_its_doubt(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The doubt is explicit, per segment, and recorded for that exact file version."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    corrupt = make_corrupt_segment(sandbox)
+    stamp = (corrupt.stat().st_size, corrupt.stat().st_mtime_ns)
+
+    archiver = sandbox.archiver(
+        remove_orphan_media=True, accept_unreadable=[corrupt.name]
+    )
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "operator accepted its unreadable references" in output
+    assert "readable prefix is the whole reference set they contribute" in output
+    assert not image.exists()
+    assert not segment.exists()
+    assert len(orphan_lines(sandbox)) == 1
+    fields = audit_fields(sandbox)
+    assert fields["archive_unreadable"] == "1"
+    assert fields["archive_unreadable_accepted"] == "1"
+    assert fields["orphans_removed"] == "1"
+    assert reference_index(sandbox)["accepted_unreadable"][corrupt.name] == list(stamp)
+
+
+def test_the_acceptance_persists_and_lapses_when_the_segment_changes(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Stored per size+mtime: a later run needs no flag, a changed file is doubt again."""
+    orphan_fixture(sandbox)
+    corrupt = make_corrupt_segment(sandbox)
+    assert (
+        sandbox.archiver(remove_orphan_media=True, accept_unreadable=[corrupt.name]).run()
+        == archive.EXIT_OK
+    )
+    capsys.readouterr()
+
+    second_image, _second_segment, _m, _e = orphan_fixture(
+        sandbox,
+        name=SECOND_ORPHAN,
+        frozen_name=SECOND_FROZEN,
+        archived=False,
+    )
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    assert not second_image.exists(), "the stored acceptance holds for this file version"
+
+    # The segment changes: the acceptance no longer describes it, so it is doubt.
+    with open(corrupt, "ab") as handle:
+        handle.write(b"\x00")
+    third_image, _third_segment, _m, _e = orphan_fixture(
+        sandbox,
+        name="req-orphan-c_1.png",
+        frozen_name="guardian_capture_1700007200_3.jsonl.gz",
+        archived=False,
+    )
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+    output = capsys.readouterr().out
+    assert third_image.is_file(), "a changed segment is doubt again"
+    assert CORRUPT_NAME in output
+    assert "--accept-unreadable-archive-segment" in output
+
+
+def test_accepting_a_readable_segment_is_reported_and_harmless(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image, _segment, _measured, _expected = orphan_fixture(sandbox)
+
+    assert (
+        sandbox.archiver(
+            remove_orphan_media=True, accept_unreadable=[ARCHIVED_NAME]
+        ).run()
+        == archive.EXIT_OK
+    )
+
+    assert not image.exists()
+    assert "readable, so there is no unknown-reference doubt to accept" in (
+        capsys.readouterr().out
+    )
+    assert reference_index(sandbox)["accepted_unreadable"] == {}
+
+
+def test_accepting_without_the_orphan_flag_is_refused(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orphan_fixture(sandbox)
+
+    code = sandbox.archiver(accept_unreadable=[ARCHIVED_NAME]).run()
+
+    assert code == archive.EXIT_REFUSED
+    assert "--accept-unreadable-archive-segment" in capsys.readouterr().out
+
+
+def test_an_orphan_is_kept_when_its_segment_stays_for_another_file(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The pair stays together: no removal while the segment that names it stays.
+
+    The segment is blocked by a *different* file whose bytes the archive records
+    (the #157 class), so it never leaves in this run — and a file its staying copy
+    references may not be removed, even though its own digest matches nothing.
+    """
+    image = make_media(sandbox.source, ORPHAN_NAME, b"\x89PNG-orphan-but-blocked")
+    measured = hashlib.sha256(image.read_bytes()).hexdigest()
+    other = make_media(sandbox.source, "req-movable_1.png", b"\x89PNG-archived-evidence")
+    gone = hashlib.sha256(b"gone-orphan").hexdigest()
+    segment = make_media_segment(
+        sandbox.source,
+        FROZEN_NAME,
+        [
+            media_block(sandbox.source, ORPHAN_NAME, digest=gone),
+            media_block(sandbox.source, "req-movable_1.png", digest=gone),
+        ],
+    )
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [
+            reference_block(f"media/{ORPHAN_NAME}", gone),
+            media_block(sandbox.source, "req-movable_1.png"),
+        ],
+        mtime=COLD,
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert measured != gone
+    assert image.is_file(), "condition 3 fails: the blocking segment stays local"
+    assert other.is_file(), "and the #157 class file is kept on its own evidence"
+    assert segment.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert "a segment that stays local references it" in output
+    assert "the archive records these bytes under this name" in output
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "2", (
+        "both candidates are counted and kept: the orphan by condition 3, the "
+        "movable file by the archived-reference rule"
+    )
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED

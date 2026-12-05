@@ -129,6 +129,77 @@ is a claim *about* the segment.  So a disagreement is reported loudly, the stale
 sidecar is neither archived nor deleted (it is the evidence of the defect), the
 segment is still archived, and neither the deletion nor the hourly timer stalls.
 
+**Orphaned media: an opt-in, recorded removal (issue #175).**  The media rule
+above is the reason retention stalled at **zero**: a frozen segment whose file
+does not hash to its reference is kept local, and the 41 local segments older
+than the retention gate each reference at least one file from the pre-#169
+overwritten set.  Measured 2026-12-04/05 on the real trees: of 12 530 archived
+media names, **5 171** files on disk match **no** archived reference recorded for
+their name, **6 140** match some reference, 1 219 names have no local file, and no
+archived media name is referenced by a local segment.  The 5 171 are orphaned
+bytes: no archived record describes them under that name, so they cannot ever
+serve as evidence for the segment that lists them.  Operator decision 2026-12-04:
+delete them — not with ``rm``, as a recorded tool behaviour.
+
+``--remove-orphan-media`` is **off by default**; without it this script behaves
+exactly as it did before.  With it, a file that fails its reference is removed
+only when **all three** facts are measured:
+
+1. it is a regular file directly under ``media/`` (never a symlink, never a
+   path that resolves elsewhere);
+2. its own digest matches **no** archived reference for that name — the union
+   of the references recorded by the archive's own segments (an index, see
+   below), the ``SHA256SUMS`` entries under ``media/``, and the digest of any
+   file at that name in ``<archive>/media/``;
+3. no local segment that **stays local** references it (the same protected set
+   the media deletion already uses).
+
+Anything else keeps the file **and its segment** local and says why.  A file
+whose bytes match *some* archived reference is never removed: those are the
+bytes a backfill can still move, and deleting them is the #157 loss class.
+Removal happens only after the segments that reference the file are verified in
+the archive (step 7) and deleted, so this run archives them too — the removal
+unblocks them in the same run.  A segment whose own ``unlink`` failed is still on
+disk, so the run's fresh reference scan protects its media again; a failed
+orphan ``unlink`` is recorded as failed (the log gets a second line saying so)
+and leaves the bytes where they are.
+
+**The archive's own reference index.**  Answering condition 2 needs every digest
+the archive records for a name, and the archive's segments are gzip: there is no
+random access.  ``<archive>/MEDIA_REF_INDEX.json`` records, per archived segment,
+the references it carries (name -> digest), plus the segments it covers (size and
+mtime).  It is built by one full pass over the archive the first time a run needs
+it (measured ~35 min over the 2026-12-05 archive), topped up incrementally for
+segments a later run archived, and only ever *adds* digests — a stale entry keeps
+a file, never removes one.  An archived segment the scan cannot read leaves its
+references unknown, so **no** file is removed in that run; the reason is printed
+with the segment names.  The operator resolves exactly that doubt by naming the
+segment with ``--accept-unreadable-archive-segment``: the acceptance is stored in
+the index for that exact ``(size, mtime_ns)`` (a changed segment is doubt again,
+and a quarantined one is no longer in the archive's record), so it is one
+decision, not a flag in the timer.  Without the opt-in the index is neither read
+nor written.
+
+**Every removal is recorded, once, before the unlink.**  One line per file is
+appended (fsync) to ``<archive>/ORPHAN-MEDIA.log`` and printed by the run; a
+removal can never outlive its record::
+
+    orphan-media-removed name=req_7_1_<sha>.png measured=<sha256>
+        expected=<sha256>,<sha256> archived=<sha256>|none
+        segments=<segment>,<segment> size=12345
+
+``measured=`` is the digest on disk, ``expected=`` the digest(s) the frozen
+segment(s) in ``segments=`` recorded for that name (the reason it blocked),
+``archived=`` every digest the archive records for it (``none`` when it records
+none — ``measured`` is never among them, that is condition 2), and ``size=`` the
+bytes freed.  ``--dry-run`` prints the same list with
+``orphan-media-would-remove`` and writes nothing.  The audit line counts them
+(``orphans_removed=``/``orphan_bytes=``/``orphans_kept=``) and so does ``--json``;
+``freed=`` includes their bytes, so with the opt-in
+``freed == bytes + media_bytes + orphan_bytes``.  The bytes are **gone**: no
+recycle bin, no copy in the archive (the archive never accepts a payload that
+disagrees with its reference), no way back.
+
 **Idempotent.**  A file already in the destination with a matching hash is
 skipped, not copied again; re-running after a completed run is a no-op that
 appends exactly one ``result=nothing-to-do`` audit line.
@@ -146,6 +217,10 @@ Usage::
     ./venv/bin/python scripts/archive_capture.py --dry-run
     ./venv/bin/python scripts/archive_capture.py
     ./venv/bin/python scripts/archive_capture.py --json
+
+    # the opt-in, off by default: remove orphaned media (issue #175), recorded
+    ./venv/bin/python scripts/archive_capture.py --remove-orphan-media --dry-run
+    ./venv/bin/python scripts/archive_capture.py --remove-orphan-media
 
 Exit codes: ``0`` success or nothing to do, ``1`` failure (copy, verify or
 delete), ``2`` refused for safety (unmounted target, missing source, no space).
@@ -281,6 +356,26 @@ SUMS_NAME = "SHA256SUMS"
 #: a concurrent run could delete the verified copy the other had just made
 #: (issue #157): one resource, one lock.
 LOCK_NAME = ".archive.lock"
+
+#: The archive's own record of the media references its archived segments carry
+#: (``MEDIA_REF_INDEX.json``): the only way to answer "does any archived record
+#: describe these bytes under this name" without decompressing 31 GB of segments
+#: on every run.  Its first build is one full pass; later runs top it up with the
+#: segments that were archived since.  It lives in the archive because it
+#: describes the archive, and it is only read or written with
+#: ``--remove-orphan-media`` — a default run leaves the archive untouched.
+MEDIA_REF_INDEX_NAME = "MEDIA_REF_INDEX.json"
+MEDIA_REF_INDEX_VERSION = 1
+
+#: The one-line-per-file record of orphan-media removals (issue #175).  It is
+#: append-only, fsynced **before** the ``unlink``, and an operator sees it without
+#: a tool: the removal is irreversible, so the record is the safety net.
+ORPHAN_LOG_NAME = "ORPHAN-MEDIA.log"
+ORPHAN_REMOVED = "orphan-media-removed"
+ORPHAN_WOULD_REMOVE = "orphan-media-would-remove"
+#: A record whose ``unlink`` failed: the line above claims a removal, this one says
+#: it did not happen (and why), so the log never quietly over-reports a delete.
+ORPHAN_REMOVE_FAILED = "orphan-media-remove-failed"
 
 #: ``ARCHIVE.log`` result tokens (one audit line per run, after the guards).
 RESULT_OK = "ok"
@@ -863,6 +958,121 @@ def open_segment_text(path: pathlib.Path) -> Iterator[TextIO]:
         yield handle
 
 
+@dataclasses.dataclass(frozen=True)
+class MediaReferenceProblem:
+    """One reason a recorded reference cannot be trusted, with the name it names.
+
+    ``name`` is the media file name the problem is about, or ``""`` when the
+    problem is the record itself (an unparsable line, a path that is not a plain
+    file under ``media/``).  The archive reference index keeps a *named* problem as
+    an opaque entry: a file with that name is then never removed, because the
+    archive holds a record that may describe it and cannot be compared with it
+    (issue #175's "any doubt" rule).
+    """
+
+    name: str
+    reason: str
+
+    def format(self) -> str:
+        """The human-readable form (the strings :func:`read_segment_media` returns)."""
+        if not self.name:
+            return self.reason
+        return f"{MEDIA_SUBDIR}/{self.name}: {self.reason}"
+
+
+def read_segment_references(
+    path: pathlib.Path,
+) -> tuple[
+    tuple[MediaReference, ...],
+    tuple[MediaReferenceProblem, ...],
+    dict[str, tuple[str, ...]],
+    str,
+]:
+    """Read one gzip JSONL segment: references, problems, all name digests, error.
+
+    Returns ``(references, problems, digests, error)``.  ``references`` carries one
+    reference per name (the first, as the plan has always used); ``digests`` maps
+    every name to **every** usable digest the segment records for it, including
+    repeats later in the file.  That second map exists for the archive reference
+    index: "this name was recorded with these bytes" must not depend on which
+    occurrence came first, or a file could be removed while a record in the same
+    segment still describes it.
+
+    ``error`` is ``""`` when the whole segment was parsed; a problem makes its
+    segment stay local — moving it while leaving unverifiable bytes behind is the
+    failure mode this guards.
+    """
+    references: list[MediaReference] = []
+    problems: list[MediaReferenceProblem] = []
+    digests: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    try:
+        with open_segment_text(path) as handle:
+            for line in handle:
+                if MEDIA_REF_MARKER not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    problems.append(
+                        MediaReferenceProblem(
+                            "", "a line carrying an image_media marker is not valid JSON"
+                        )
+                    )
+                    continue
+                for payload in iter_media_references(event):
+                    name = safe_media_name(payload.get("path"))
+                    if name is None:
+                        problems.append(
+                            MediaReferenceProblem(
+                                "",
+                                f"unsafe media path {payload.get('path')!r} "
+                                "(not a plain file directly under media/)",
+                            )
+                        )
+                        continue
+                    digest = payload.get("sha256")
+                    normalised = digest.lower() if isinstance(digest, str) else ""
+                    if not is_hex_digest(normalised):
+                        normalised = ""
+                    else:
+                        digests.setdefault(name, []).append(normalised)
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    recorded_size = payload.get("size_bytes")
+                    references.append(
+                        MediaReference(
+                            rel=f"{MEDIA_SUBDIR}/{name}",
+                            sha256=normalised,
+                            size_bytes=recorded_size
+                            if isinstance(recorded_size, int)
+                            else 0,
+                        )
+                    )
+                    if not normalised:
+                        problems.append(
+                            MediaReferenceProblem(
+                                name,
+                                "the reference carries no usable sha256, so the copy "
+                                "could not be verified against it",
+                            )
+                        )
+    except GZIP_ERRORS as exc:
+        return (
+            tuple(references),
+            tuple(problems),
+            {name: tuple(values) for name, values in digests.items()},
+            f"{type(exc).__name__}: {exc}",
+        )
+    return (
+        tuple(references),
+        tuple(problems),
+        {name: tuple(values) for name, values in digests.items()},
+        "",
+    )
+
+
 def read_segment_media(
     path: pathlib.Path,
 ) -> tuple[tuple[MediaReference, ...], tuple[str, ...], str]:
@@ -874,52 +1084,8 @@ def read_segment_media(
     cannot be trusted makes its segment stay local — moving the segment while
     leaving unverifiable bytes behind is the failure mode this guards.
     """
-    references: list[MediaReference] = []
-    problems: list[str] = []
-    seen: set[str] = set()
-    try:
-        with open_segment_text(path) as handle:
-            for line in handle:
-                if MEDIA_REF_MARKER not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    problems.append(
-                        "a line carrying an image_media marker is not valid JSON"
-                    )
-                    continue
-                for payload in iter_media_references(event):
-                    name = safe_media_name(payload.get("path"))
-                    if name is None:
-                        problems.append(
-                            f"unsafe media path {payload.get('path')!r} "
-                            "(not a plain file directly under media/)"
-                        )
-                        continue
-                    if name in seen:
-                        continue
-                    seen.add(name)
-                    digest = payload.get("sha256")
-                    normalised = digest.lower() if isinstance(digest, str) else ""
-                    recorded_size = payload.get("size_bytes")
-                    references.append(
-                        MediaReference(
-                            rel=f"{MEDIA_SUBDIR}/{name}",
-                            sha256=normalised if is_hex_digest(normalised) else "",
-                            size_bytes=recorded_size
-                            if isinstance(recorded_size, int)
-                            else 0,
-                        )
-                    )
-                    if not is_hex_digest(normalised):
-                        problems.append(
-                            f"{MEDIA_SUBDIR}/{name}: the reference carries no usable "
-                            "sha256, so the copy could not be verified against it"
-                        )
-    except GZIP_ERRORS as exc:
-        return tuple(references), tuple(problems), f"{type(exc).__name__}: {exc}"
-    return tuple(references), tuple(problems), ""
+    references, problems, _digests, error = read_segment_references(path)
+    return references, tuple(problem.format() for problem in problems), error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1024,6 +1190,339 @@ class MediaTransfer:
         return self.size if self.copy else 0
 
 
+# ── The archive's own record of media references ───────────────────────
+#
+# Removing a file that no local segment references still needs one more fact:
+# does the **archive** record these bytes under this name?  If it does, they are
+# the bytes a backfill can still move, and deleting them is the #157 loss class;
+# if it does not, the payload is orphaned and can never serve as evidence for the
+# segment that lists it (issue #175).
+#
+# The archive's segments are gzip, so there is no seeking: answering that
+# question for every archived segment means one full decompression pass (measured
+# ~35 minutes over the 2026-12-05 archive, 1703 segments / 31 GB).  The index
+# caches the answer, is built once on first use, topped up with the segments each
+# later run archives, and only ever *adds* a digest — a stale entry keeps a file,
+# never removes one.  ``SHA256SUMS`` media entries and the digest of a file under
+# ``<archive>/media/`` are unioned in as well: every source of "the archive
+# describes these bytes" makes a removal less likely, never more.
+
+
+def archived_segments(
+    archive: pathlib.Path, max_age_days: float | None = None
+) -> Iterator[pathlib.Path]:
+    """Every archived ``*.jsonl.gz`` segment directly in *archive*, by name.
+
+    ``max_age_days`` narrows the pass by mtime, which is what the backfill uses to
+    work in slices; the archiver covers the whole archive because its answer must
+    be complete.  Symlinks and the writer's active names are never included.
+    """
+    cutoff = (
+        None
+        if max_age_days is None
+        else dt.datetime.now().timestamp() - float(max_age_days) * SECONDS_PER_DAY
+    )
+    try:
+        entries = sorted(archive.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return
+    for path in entries:
+        if not is_segment_name(path.name) or not is_regular_file(path):
+            continue
+        if cutoff is not None:
+            try:
+                if os.lstat(str(path)).st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+        yield path
+
+
+def archive_segment_inventory(
+    archive: pathlib.Path,
+) -> dict[str, tuple[int, int]] | None:
+    """Archived segment name -> ``(size, mtime_ns)``, the index's coverage claim.
+
+    Read in one directory pass.  ``None`` means the directory could not be listed:
+    "there are no archived segments" and "I could not look" are opposite answers,
+    and only the first one may ever authorise a removal.  A segment is re-scanned
+    when this stamp changes, so an archive copy that was replaced cannot leave
+    stale references behind unnoticed; a segment that vanished leaves its entries
+    behind, which only makes the index more conservative.
+    """
+    inventory: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(archive) as entries:
+            for entry in entries:
+                if not is_segment_name(entry.name):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                inventory[entry.name] = (info.st_size, info.st_mtime_ns)
+    except OSError:
+        return None
+    return inventory
+
+
+@dataclasses.dataclass
+class ArchiveMediaIndex:
+    """What the archive's segments record about media names, and its coverage.
+
+    ``segments`` claims which archived segments were read and at which stamp;
+    ``references`` maps a media file name to every usable digest the read segments
+    record for it; ``opaque`` names files whose recorded reference carries no
+    usable digest (so "does the archive describe these bytes" cannot be answered);
+    ``unreadable`` maps a segment that could not be fully read to its error — its
+    references are unknown, which is doubt, not an empty answer.
+    """
+
+    segments: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    references: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    opaque: dict[str, str] = dataclasses.field(default_factory=dict)
+    unreadable: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: ``segment -> (size, mtime_ns)`` the operator explicitly accepted as
+    #: unreadable.  The doubt is per file version, so a changed segment is doubt
+    #: again; an archived segment that has vanished (quarantined) is no longer in
+    #: the inventory and stops being doubt at all.
+    accepted: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+
+
+def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
+    """Read ``MEDIA_REF_INDEX.json``; ``None`` when it is missing or unusable.
+
+    A corrupt, truncated or unexpected index is treated as absent, not repaired:
+    the caller then does the one full pass, which is slow but cannot be wrong.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != MEDIA_REF_INDEX_VERSION:
+        return None
+    raw_segments = data.get("segments")
+    raw_references = data.get("references")
+    if not isinstance(raw_segments, dict) or not isinstance(raw_references, dict):
+        return None
+    index = ArchiveMediaIndex()
+    for name, stamp in raw_segments.items():
+        if not isinstance(name, str) or not is_segment_name(name):
+            return None
+        if (
+            not isinstance(stamp, list)
+            or len(stamp) != 2
+            or not all(isinstance(value, int) for value in stamp)
+        ):
+            return None
+        index.segments[name] = (int(stamp[0]), int(stamp[1]))
+    for name, values in raw_references.items():
+        if not isinstance(name, str) or safe_media_name(f"{MEDIA_SUBDIR}/{name}") is None:
+            return None
+        if not isinstance(values, list):
+            return None
+        index.references[name] = {
+            value.lower()
+            for value in values
+            if isinstance(value, str) and is_hex_digest(value.lower())
+        }
+    for key, target in (("opaque", index.opaque), ("unreadable", index.unreadable)):
+        raw = data.get(key, {})
+        if not isinstance(raw, dict) or not all(
+            isinstance(name, str) and isinstance(reason, str)
+            for name, reason in raw.items()
+        ):
+            return None
+        target.update({str(name): str(reason) for name, reason in raw.items()})
+    raw_accepted = data.get("accepted_unreadable", {})
+    if not isinstance(raw_accepted, dict):
+        return None
+    for name, stamp in raw_accepted.items():
+        if not isinstance(name, str) or not is_segment_name(name):
+            return None
+        if (
+            not isinstance(stamp, list)
+            or len(stamp) != 2
+            or not all(isinstance(value, int) for value in stamp)
+        ):
+            return None
+        index.accepted[name] = (int(stamp[0]), int(stamp[1]))
+    return index
+
+
+def write_archive_media_index(
+    path: pathlib.Path, index: ArchiveMediaIndex, file_mode: int
+) -> None:
+    """Write the index atomically; an unchanged index is not rewritten."""
+    body = (
+        json.dumps(
+            {
+                "version": MEDIA_REF_INDEX_VERSION,
+                "segments": {
+                    name: [size, mtime_ns]
+                    for name, (size, mtime_ns) in sorted(index.segments.items())
+                },
+                "references": {
+                    name: sorted(values)
+                    for name, values in sorted(index.references.items())
+                },
+                "opaque": dict(sorted(index.opaque.items())),
+                "unreadable": dict(sorted(index.unreadable.items())),
+                "accepted_unreadable": {
+                    name: [size, mtime_ns]
+                    for name, (size, mtime_ns) in sorted(index.accepted.items())
+                },
+            },
+            indent=1,
+        )
+        + "\n"
+    )
+    try:
+        if path.read_text(encoding="utf-8") == body:
+            return
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        with open(str(tmp), "w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(str(tmp), file_mode)
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            try:
+                os.unlink(str(tmp))
+            except OSError:
+                pass
+
+
+def scan_archive_media_index(
+    archive: pathlib.Path,
+    inventory: dict[str, tuple[int, int]],
+    *,
+    base: ArchiveMediaIndex | None = None,
+) -> ArchiveMediaIndex:
+    """Read every archived segment not covered by *base* and merge its references.
+
+    This is the one expensive pass: it decompresses the archive.  A segment whose
+    body cannot be read is recorded in ``unreadable`` (its references are unknown,
+    so the caller removes nothing) and whatever references were decoded before the
+    error are still merged.  A name whose reference carries no usable digest is
+    recorded as ``opaque``, for the same reason.
+    """
+    index = ArchiveMediaIndex()
+    if base is not None:
+        index.segments = dict(base.segments)
+        index.references = {name: set(values) for name, values in base.references.items()}
+        index.opaque = dict(base.opaque)
+        index.unreadable = dict(base.unreadable)
+        index.accepted = dict(base.accepted)
+    for path in archived_segments(archive):
+        stamp = inventory.get(path.name)
+        if stamp is None or index.segments.get(path.name) == stamp:
+            continue
+        _references, problems, digests, error = read_segment_references(path)
+        for name, values in digests.items():
+            index.references.setdefault(name, set()).update(values)
+        for problem in problems:
+            # Only a *named* problem is doubt about bytes; an unparsable line or an
+            # unsafe path is already reported by the segment's own run.
+            if problem.name and problem.name not in index.references:
+                index.opaque.setdefault(problem.name, problem.reason)
+        if error:
+            index.unreadable[path.name] = error
+        else:
+            index.unreadable.pop(path.name, None)
+        index.segments[path.name] = stamp
+    return index
+
+
+def manifest_media_digests(
+    archive: pathlib.Path,
+) -> dict[str, frozenset[str]] | None:
+    """``media/<name>`` -> digest(s) from the archive's own ``SHA256SUMS``.
+
+    A union source for "the archive describes these bytes": the manifest is where
+    every verified media copy is registered, and a stale line (whose file is gone)
+    still records that those bytes once travelled to the archive.  ``None`` when a
+    manifest exists but cannot be read — that is doubt, not an empty manifest.
+    """
+    manifest = archive / SUMS_NAME
+    if not manifest.exists():
+        return {}
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    digests: dict[str, set[str]] = {}
+    prefix = f"{MEDIA_SUBDIR}/"
+    for raw in text.splitlines():
+        parsed = _parse_sums_line(raw)
+        if parsed is None or not parsed[0].startswith(prefix):
+            continue
+        digests.setdefault(parsed[0][len(prefix) :], set()).add(parsed[1])
+    return {name: frozenset(values) for name, values in digests.items()}
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchivedMediaFacts:
+    """Everything the archive itself records about media bytes, ready to consult."""
+
+    digests: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
+    opaque: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: Archived segments whose references could not be read.  No removal is
+    #: provably safe while one is *unaccepted*.
+    unreadable: tuple[str, ...] = ()
+    #: The subset the operator explicitly accepted, at this exact file version.
+    accepted_unreadable: tuple[str, ...] = ()
+    #: Archived segments the index covers (the population the answer is over).
+    segments: int = 0
+    #: Non-empty when the archive's own record could not be established at all;
+    #: every candidate is then kept for that reason.
+    doubt: str = ""
+
+
+def archived_media_facts(
+    archive: pathlib.Path,
+    index: ArchiveMediaIndex,
+    inventory: dict[str, tuple[int, int]],
+) -> ArchivedMediaFacts:
+    """Combine the index with the manifest into one "does the archive know it" view.
+
+    ``unreadable`` is narrowed to the segments that are *still in the archive*: a
+    corrupt segment that was quarantined out of it is no longer part of the record
+    the answer is over.  An acceptance only counts for the exact ``(size,
+    mtime_ns)`` the operator saw — a segment that changed is doubt again.
+    """
+    digests = {name: set(values) for name, values in index.references.items()}
+    manifest = manifest_media_digests(archive)
+    if manifest is None:
+        return ArchivedMediaFacts(doubt=f"{archive / SUMS_NAME} cannot be read")
+    for name, values in manifest.items():
+        digests.setdefault(name, set()).update(values)
+    unreadable = tuple(
+        sorted(name for name in index.unreadable if name in inventory)
+    )
+    accepted = tuple(
+        sorted(
+            name
+            for name in unreadable
+            if index.accepted.get(name) == inventory.get(name)
+        )
+    )
+    return ArchivedMediaFacts(
+        digests={name: frozenset(values) for name, values in digests.items()},
+        opaque=dict(index.opaque),
+        unreadable=unreadable,
+        accepted_unreadable=accepted,
+        segments=len(index.segments),
+    )
+
+
 # ── The run ────────────────────────────────────────────────────────────
 
 
@@ -1046,8 +1545,10 @@ class RunOutcome:
     #: run did; it is the number the audit line used to report as ``bytes=``.
     bytes_scanned: int = 0
     #: Bytes this run freed on the local filesystem: :attr:`bytes_moved` plus the
-    #: media it deleted (:attr:`media_bytes`).  The three numbers are related by
-    #: ``bytes_freed == bytes_moved + media_bytes``.
+    #: media it deleted (:attr:`media_bytes`) and, only with
+    #: ``--remove-orphan-media``, the orphaned bytes (:attr:`orphan_bytes`).  With
+    #: the opt-in off the identity is ``bytes_freed == bytes_moved + media_bytes``;
+    #: with it on, that plus ``orphan_bytes``.
     bytes_freed: int = 0
     stale_sidecars: int = 0
     #: Distinct media files this run took responsibility for.
@@ -1061,11 +1562,70 @@ class RunOutcome:
     media_skipped: int = 0
     #: Media files the run deliberately did not delete (unknown reference set).
     media_withheld: int = 0
+    #: Media files removed as orphaned bytes (``--remove-orphan-media``, issue
+    #: #175).  Their content is **gone**; :attr:`orphan_bytes` is in ``freed``.
+    orphans_removed: int = 0
+    orphan_bytes: int = 0
+    #: Mismatching files a missing fact kept (each printed with its reason).
+    orphans_kept: int = 0
+    #: Archived segments whose references could not be read, and how many of them
+    #: the operator had explicitly accepted.  Both zero on a normal run.
+    archive_unreadable: int = 0
+    archive_unreadable_accepted: int = 0
     failures: tuple[str, ...] = ()
 
     @property
     def exit_code(self) -> int:
         return _RESULT_EXIT.get(self.result, EXIT_OK)
+
+
+@dataclasses.dataclass(frozen=True)
+class OrphanMedia:
+    """One media file that fails its reference but no record describes its bytes.
+
+    ``expected`` is the evidence for the block: digest -> the frozen segments that
+    recorded it for this name.  It is kept in the removal record, because that
+    record must say which row of evidence this file failed, not just that some
+    check failed.
+    """
+
+    name: str
+    size: int
+    #: The digest measured on disk — what is about to become unrecoverable.
+    measured: str
+    expected: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Every digest the archive itself records for this name.  ``measured`` is in
+    #: none of them (that is condition 2), and the record says so explicitly, so a
+    #: removal can be audited from its own line.
+    archived: tuple[str, ...] = ()
+
+    @property
+    def rel(self) -> str:
+        return f"{MEDIA_SUBDIR}/{self.name}"
+
+    @property
+    def expected_digests(self) -> tuple[str, ...]:
+        return tuple(sorted({digest for digest, _segments in self.expected}))
+
+    @property
+    def segments(self) -> tuple[str, ...]:
+        return tuple(
+            sorted({name for _digest, names in self.expected for name in names})
+        )
+
+    def record(self, status: str, stamp: str) -> str:
+        """The one line per removal: name, measured digest, expected, segments.
+
+        Comma-joined fields are unambiguous because neither a segment name nor a
+        media name can contain a comma (see :data:`_MEDIA_NAME_CHARS` and the
+        writer's ``guardian_capture_<timestamp>_<seq>.jsonl.gz`` shape).
+        """
+        return (
+            f"{stamp} {status} name={self.name} measured={self.measured} "
+            f"expected={','.join(self.expected_digests)} "
+            f"archived={','.join(sorted(self.archived)) or 'none'} "
+            f"segments={','.join(self.segments)} size={self.size}"
+        )
 
 
 class Archiver:
@@ -1092,6 +1652,8 @@ class Archiver:
         file_mode: int = FILE_MODE,
         dir_mode: int = DIR_MODE,
         media: bool = True,
+        remove_orphan_media: bool = False,
+        accept_unreadable: Sequence[str] | None = None,
         is_mount: Callable[[str], bool] = os.path.ismount,
         free_bytes: Callable[[pathlib.Path], int] | None = None,
         now: Callable[[], float] | None = None,
@@ -1114,6 +1676,18 @@ class Archiver:
         #: Archive media together with the segments that reference it (operator
         #: decision 2026-11-30).  ``--no-media`` restores segments-only behaviour.
         self.media = bool(media)
+        #: Remove a media file that fails its reference when no archived record and
+        #: no local segment describes its bytes (issue #175, operator decision
+        #: 2026-12-04).  **Off by default**: without it this script behaves exactly
+        #: as it did — a mismatching file and its segment stay local, forever.
+        self.remove_orphan_media = bool(remove_orphan_media)
+        #: Archived segments the operator explicitly accepted as unreadable.  The
+        #: acceptance is recorded per exact ``(size, mtime_ns)`` in the reference
+        #: index, so it survives later runs and a changed segment is doubt again.
+        #: Without it, an unreadable archived segment keeps every candidate.
+        self.accept_unreadable = tuple(
+            sorted({str(name) for name in (accept_unreadable or ())})
+        )
         self._is_mount = is_mount
         self._free_bytes_hook = free_bytes
         self._now = now if now is not None else dt.datetime.now().timestamp
@@ -1130,6 +1704,10 @@ class Archiver:
         self._dest_hashes: dict[str, str] = {}
         #: Candidate name -> its media references (each scanned at most once).
         self._candidate_media: dict[str, tuple[MediaReference, ...]] = {}
+        #: Candidate name -> every digest its references record per media name.  The
+        #: plan copies the first digest; the orphan decision needs them all, or a
+        #: later occurrence in the same segment could describe bytes being removed.
+        self._candidate_media_digests: dict[str, dict[str, tuple[str, ...]]] = {}
         #: Media files this run will copy/verify/delete, keyed by file name.
         self._media_transfers: tuple[MediaTransfer, ...] = ()
         #: Media names a remaining local segment references: never deleted.
@@ -1140,6 +1718,16 @@ class Archiver:
         self._media_delete_withheld: str = ""
         #: Media failures: reported, and never allowed to pass as a clean run.
         self._media_failures: list[str] = []
+        #: media name -> the measured orphan file this run may remove (flag only).
+        self._orphan_media: dict[str, OrphanMedia] = {}
+        #: media name -> why a doubt kept it: the record is the answer, not silence.
+        self._orphan_kept: list[tuple[str, str]] = []
+        #: Media files whose removal was recorded but whose unlink failed.
+        self._orphan_failed: list[str] = []
+        #: Frozen segments kept local because their orphan file could not be removed.
+        self._orphan_blocked_segments: set[str] = set()
+        #: The index this run read (and maybe topped up); written back in step 9.
+        self._archive_index: ArchiveMediaIndex | None = None
         self._use_rsync = self.copier == "rsync" or (
             self.copier == "auto" and shutil.which("rsync") is not None
         )
@@ -1179,6 +1767,27 @@ class Archiver:
         self._emit(f"Capture archive: {self.source} → {self.dest}")
         if self.dry_run:
             self._emit("DRY RUN — nothing is copied, deleted, logged or created.")
+        if self.remove_orphan_media and not self.media:
+            # Orphan removal lives in the media plan; with segments-only archiving
+            # there is no plan, so the flag would silently do nothing.  Say it.
+            self._line(
+                FAIL,
+                "--remove-orphan-media needs media planning, which --no-media "
+                "turns off — refusing rather than ignoring the flag",
+            )
+            self._record("orphan-media", FAIL)
+            return self._refuse("--remove-orphan-media and --no-media contradict each other")
+        if self.accept_unreadable and not self.remove_orphan_media:
+            self._line(
+                FAIL,
+                "--accept-unreadable-archive-segment only resolves the doubt of "
+                "--remove-orphan-media, which is not set — refusing rather than "
+                "ignoring the flag",
+            )
+            self._record("orphan-media", FAIL)
+            return self._refuse(
+                "--accept-unreadable-archive-segment without --remove-orphan-media"
+            )
 
         # 1. target mount (the guard that matters most)
         self._step("1/9 target mount")
@@ -1468,6 +2077,7 @@ class Archiver:
                 for media in self._media_transfers
                 if not media.protected and not self._media_delete_withheld
             )
+            orphan_failures, orphan_freed, orphan_removed = self._remove_orphan_media()
             if self._media_delete_withheld:
                 self._line(
                     SKIP,
@@ -1485,6 +2095,12 @@ class Archiver:
                     f"media file(s) / {media_freed} byte(s)"
                     if self._media_transfers
                     else ""
+                )
+                + (
+                    f"; {orphan_removed} orphan media file(s) / {orphan_freed} "
+                    f"byte(s) would be removed, {len(self._orphan_kept)} kept"
+                    if orphan_removed or self._orphan_kept
+                    else ""
                 ),
             )
             self._record("delete", SKIP)
@@ -1493,7 +2109,9 @@ class Archiver:
             # candidates that survive the media plan, not the whole scan (issue #170).
             self.outcome.bytes_moved = freed
             self._fill_dry_run_media_totals()
-            self.outcome.bytes_freed = freed + self.outcome.media_bytes
+            self.outcome.bytes_freed = (
+                freed + self.outcome.media_bytes + orphan_freed
+            )
             self._step("9/9 record")
             self._line(SKIP, f"dry-run: would append to {self.dest / LOG_NAME}")
             self._record("record", SKIP)
@@ -1515,6 +2133,12 @@ class Archiver:
                     if self._media_transfers
                     else ""
                 )
+                + (
+                    f"; {orphan_removed} orphan media file(s) / {orphan_freed} "
+                    f"byte(s) would be removed, {len(self._orphan_kept)} kept"
+                    if orphan_removed or self._orphan_kept
+                    else ""
+                )
                 + "; nothing changed",
             )
 
@@ -1524,6 +2148,11 @@ class Archiver:
         # which is what made a partial run report 1.78 GB moved (issue #170).
         self.outcome.bytes_moved = freed
         self.outcome.bytes_freed = freed
+        # Orphan media is removed only after the segments that reference it verified
+        # **and** were deleted: the archive copy it depends on is proven by then, and
+        # a segment whose unlink failed is still on disk and protects it again.
+        orphan_failures, orphan_freed, orphan_deleted = self._remove_orphan_media()
+        self.outcome.bytes_freed += orphan_freed
         media_failures, media_freed, media_deleted = self._delete_media()
         self.outcome.bytes_freed += media_freed
         if delete_failures:
@@ -1540,9 +2169,17 @@ class Archiver:
                     f"{self.outcome.media_kept} kept for a local segment"
                     if self._media_transfers
                     else ""
+                )
+                + (
+                    f"; {orphan_deleted} orphan media file(s) freed {orphan_freed} "
+                    f"byte(s) for good, {self.outcome.orphans_kept} kept"
+                    if orphan_deleted or self.outcome.orphans_kept
+                    else ""
                 ),
             )
-            self._record("delete", FAIL if media_failures else PASS)
+            self._record(
+                "delete", FAIL if (media_failures or orphan_failures) else PASS
+            )
             self.outcome.result = RESULT_OK
 
         # 9. record
@@ -1796,8 +2433,11 @@ class Archiver:
         """
         for transfer in tuple(self._transfers):
             candidate = transfer.candidate
-            references, problems, error = read_segment_media(candidate.path)
+            references, problems, digests, error = read_segment_references(
+                candidate.path
+            )
             self._candidate_media[candidate.name] = references
+            self._candidate_media_digests[candidate.name] = digests
             if error:
                 self._block_segment(candidate.name, "unreadable")
                 self._media_delete_withheld = (
@@ -1813,7 +2453,8 @@ class Archiver:
                 self._block_segment(candidate.name, "unusable media reference")
                 for problem in problems:
                     self._line(
-                        FAIL, f"{candidate.name}: {problem} — segment kept local"
+                        FAIL,
+                        f"{candidate.name}: {problem.format()} — segment kept local",
                     )
                 self._media_failures.append(
                     f"{candidate.name}: unusable media reference"
@@ -1917,15 +2558,27 @@ class Archiver:
                 self._media_failures.append(f"{reference.rel}: unreadable source file")
                 continue
             if digest != reference.sha256:
-                self._block_referencing(name, "media digest mismatch")
-                self._line(
-                    FAIL,
-                    f"{reference.rel}: the file hashes to {digest[:16]}… but the "
-                    f"reference records {reference.sha256[:16]}… — nothing copied, "
-                    "nothing deleted, segment kept local",
-                )
-                self._media_failures.append(
-                    f"{reference.rel}: SHA-256 differs from the reference"
+                if not self.remove_orphan_media:
+                    self._block_referencing(name, "media digest mismatch")
+                    self._line(
+                        FAIL,
+                        f"{reference.rel}: the file hashes to {digest[:16]}… but the "
+                        f"reference records {reference.sha256[:16]}… — nothing copied, "
+                        "nothing deleted, segment kept local",
+                    )
+                    self._media_failures.append(
+                        f"{reference.rel}: SHA-256 differs from the reference"
+                    )
+                    continue
+                # Opt-in (issue #175).  The segment is **not** withdrawn here: the
+                # three conditions are judged once every name's evidence is
+                # collected, and a file that passes them unblocks its segment in
+                # this same run.  Nothing is removed during planning.
+                self._orphan_media[name] = OrphanMedia(
+                    name=name,
+                    size=size,
+                    measured=digest,
+                    expected=self._expected_digests(name),
                 )
                 continue
             target = self._media_dest_path(name)
@@ -1947,6 +2600,415 @@ class Archiver:
             )
         self._media_transfers = tuple(transfers)
         self.outcome.media_references = len(self._media_transfers)
+        if self._orphan_media:
+            self._judge_orphan_media()
+
+    def _expected_digests(
+        self, media_name: str
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """``(digest, segments)`` for every digest a frozen segment records for a name.
+
+        The record of a removal names the evidence that was failed, so it needs all
+        of it — not just the first reference the copy path happened to keep.
+        """
+        by_digest: dict[str, set[str]] = {}
+        for candidate in self._frozen:
+            recorded = self._candidate_media_digests.get(candidate.name, {})
+            for digest in recorded.get(media_name, ()):
+                by_digest.setdefault(digest, set()).add(candidate.name)
+        return tuple(
+            (digest, tuple(sorted(segments)))
+            for digest, segments in sorted(by_digest.items())
+        )
+
+    # ── orphan media: the opt-in removal (issue #175) ──────────────────
+
+    def _archived_media_facts(self) -> ArchivedMediaFacts:
+        """Load the archive's own record of media references, building it if needed.
+
+        The index is the archive's memory of what its segments recorded; without
+        it, every run would have to decompress the whole archive.  It is read and
+        written **only** here, which is only reached with ``--remove-orphan-media``
+        and at least one mismatching file: a default run never touches it.
+        """
+        if not os.path.lexists(str(self.dest)):
+            # Nothing has ever been archived here, so no archived record can
+            # describe the bytes on disk.  An *unreadable* archive is different and
+            # is handled below as doubt: "no segments" and "I could not look" are
+            # opposite answers.
+            self._detail(
+                f"{self.dest} does not exist yet — the archive describes no media bytes"
+            )
+            self._archive_index = ArchiveMediaIndex()
+            return ArchivedMediaFacts()
+        inventory = archive_segment_inventory(self.dest)
+        if inventory is None:
+            return ArchivedMediaFacts(doubt=f"the archive {self.dest} cannot be listed")
+        index_path = self.dest / MEDIA_REF_INDEX_NAME
+        loaded = load_archive_media_index(index_path)
+        uncovered = [
+            name
+            for name, stamp in inventory.items()
+            if loaded is None or loaded.segments.get(name) != stamp
+        ]
+        if uncovered:
+            if loaded is None:
+                why = "first use — one full pass over the archive"
+            else:
+                why = f"{len(uncovered)} segment(s) not in the index yet"
+            self._line(
+                PASS,
+                f"{MEDIA_REF_INDEX_NAME}: reading {len(uncovered)} archived "
+                f"segment(s) to learn the media references the archive records "
+                f"({why}; this is the expensive step, later runs only top it up)",
+            )
+            self._archive_index = scan_archive_media_index(
+                self.dest, inventory, base=loaded
+            )
+            self._detail(
+                f"{len(self._archive_index.references)} media name(s) described by "
+                f"{len(self._archive_index.segments)} archived segment(s)"
+            )
+        else:
+            self._archive_index = loaded if loaded is not None else ArchiveMediaIndex()
+            self._detail(
+                f"{MEDIA_REF_INDEX_NAME}: {len(self._archive_index.references)} "
+                f"media name(s) from {len(self._archive_index.segments)} archived "
+                "segment(s), no re-read needed"
+            )
+        accepted_now = self._apply_unreadable_acceptances(inventory)
+        if (uncovered or accepted_now) and not self.dry_run:
+            try:
+                self.dest.mkdir(parents=True, exist_ok=True)
+                write_archive_media_index(
+                    index_path, self._archive_index, self.file_mode
+                )
+            except OSError as exc:
+                self._line(
+                    SKIP,
+                    f"{index_path.name}: could not be written ({exc}) — this run "
+                    "uses what it read, the next run reads the archive again",
+                )
+        return archived_media_facts(self.dest, self._archive_index, inventory)
+
+    def _apply_unreadable_acceptances(
+        self, inventory: dict[str, tuple[int, int]]
+    ) -> int:
+        """Record the segments the operator accepted as unreadable, per version.
+
+        An unreadable archived segment hides its references, which is doubt about
+        every candidate.  The operator can resolve exactly that doubt by naming the
+        segment; the acceptance is stored with the ``(size, mtime_ns)`` it was
+        given for, so it holds for that file and no other, and it survives later
+        runs instead of being retyped into the timer.  Returns how many were new.
+        """
+        if not self.accept_unreadable or self._archive_index is None:
+            return 0
+        index = self._archive_index
+        applied = 0
+        for name in self.accept_unreadable:
+            if not is_segment_name(name):
+                self._line(FAIL, f"{name}: not an archived segment name — not accepted")
+                continue
+            if name not in inventory:
+                self._line(
+                    SKIP,
+                    f"{name}: named for acceptance but not in {self.dest} — nothing "
+                    "to accept",
+                )
+                continue
+            if name not in index.unreadable:
+                self._line(
+                    SKIP,
+                    f"{name}: readable, so there is no unknown-reference doubt to "
+                    "accept",
+                )
+                continue
+            stamp = inventory[name]
+            if index.accepted.get(name) == stamp:
+                self._detail(f"{name}: already accepted at this size/mtime")
+                continue
+            index.accepted[name] = stamp
+            applied += 1
+            self._line(
+                SKIP,
+                f"{name}: operator accepted its unreadable references at {stamp[0]} "
+                f"byte(s) / mtime_ns {stamp[1]} — recorded in "
+                f"{MEDIA_REF_INDEX_NAME}, so a changed segment is doubt again",
+            )
+        return applied
+
+    def _judge_orphan_media(self) -> None:
+        """Decide whether all three conditions hold for each mismatching file.
+
+        Runs only with the opt-in, after every reference has been read (so the
+        evidence for a name is complete) and before anything is copied.  Every
+        doubt keeps the file **and the segments referencing it** local and says
+        why: an archived segment that records the same bytes is the #157 class (a
+        backfill can still move it), a segment that stays local still needs the
+        file, an archived reference that cannot be read is doubt about every name.
+        Nothing is removed here — step 8 does that, after the segments verified.
+        """
+        self._detail(
+            f"{len(self._orphan_media)} media file(s) fail their reference — judging "
+            "whether any archive record describes their bytes"
+        )
+        facts = self._archived_media_facts()
+        self.outcome.archive_unreadable = len(facts.unreadable)
+        self.outcome.archive_unreadable_accepted = len(facts.accepted_unreadable)
+        if self._media_delete_withheld:
+            self._keep_all_orphans(
+                "media deletion is withheld: " + self._media_delete_withheld
+            )
+            return
+        # Everything that stays local and can carry a reference protects its media.
+        staying = set(self._protected_media)
+        for candidate in self._frozen:
+            if candidate.name in self._blocked:
+                staying.update(
+                    reference.name
+                    for reference in self._candidate_media.get(candidate.name, ())
+                )
+        if facts.doubt:
+            self._keep_all_orphans(facts.doubt)
+            return
+        unaccepted = tuple(
+            name for name in facts.unreadable if name not in facts.accepted_unreadable
+        )
+        if unaccepted:
+            listed = ", ".join(unaccepted[:3])
+            if len(unaccepted) > 3:
+                listed += f" and {len(unaccepted) - 3} more"
+            self._keep_all_orphans(
+                f"archived segment(s) {listed} could not be read, so the archive's "
+                "references are unknown — name each one with "
+                "--accept-unreadable-archive-segment (or quarantine it out of the "
+                "archive) to resolve that doubt explicitly"
+            )
+            return
+        if facts.unreadable:
+            self._line(
+                SKIP,
+                f"{len(facts.unreadable)} unreadable archived segment(s) accepted at "
+                "their exact size/mtime: their readable prefix is the whole reference "
+                "set they contribute — " + ", ".join(facts.unreadable),
+            )
+
+        # The archive-side evidence, per candidate: what it records for the name.
+        for name, orphan in list(self._orphan_media.items()):
+            self._orphan_media[name] = dataclasses.replace(
+                orphan, archived=tuple(facts.digests.get(name, ()))
+            )
+
+        kept: set[str] = set()
+        for name in sorted(self._orphan_media):
+            orphan = self._orphan_media[name]
+            reason = self._orphan_keep_reason(orphan, facts, staying)
+            if reason:
+                kept.add(name)
+                self.outcome.orphans_kept += 1
+                self._orphan_kept.append((name, reason))
+                self._line(FAIL, f"{orphan.rel}: kept — {reason}")
+                before = set(self._blocked)
+                self._block_referencing(name, reason)
+                for candidate in self._frozen:
+                    if (
+                        candidate.name in self._blocked
+                        and candidate.name not in before
+                    ):
+                        staying.update(
+                            reference.name
+                            for reference in self._candidate_media.get(
+                                candidate.name, ()
+                            )
+                        )
+                self._media_failures.append(f"{orphan.rel}: kept — {reason}")
+                continue
+            self._line(
+                SKIP,
+                f"{orphan.rel}: orphaned bytes — no archived reference and no local "
+                f"segment describes {orphan.measured[:16]}…; removed after the "
+                "segment(s) referencing it verify in the archive",
+            )
+        self._orphan_media = {
+            name: orphan
+            for name, orphan in self._orphan_media.items()
+            if name not in kept
+        }
+
+    def _orphan_keep_reason(
+        self, orphan: OrphanMedia, facts: ArchivedMediaFacts, staying: set[str]
+    ) -> str:
+        """Why this file may not be removed; ``""`` when all three conditions hold."""
+        if orphan.measured in orphan.expected_digests:
+            return "a frozen segment records these bytes for this name"
+        if orphan.name in staying:
+            return "a segment that stays local references it"
+        if orphan.name in facts.opaque:
+            return (
+                "an archived reference to this name cannot be compared "
+                f"({facts.opaque[orphan.name]})"
+            )
+        archived = facts.digests.get(orphan.name, frozenset())
+        if orphan.measured in archived:
+            return (
+                "the archive records these bytes under this name, so a backfill can "
+                "still move them (the #157 loss class)"
+            )
+        archive_media = self._media_dest_path(orphan.name)
+        if is_regular_file(archive_media):
+            try:
+                digest = sha256_file(archive_media)
+            except OSError as exc:
+                return f"the archive copy under this name cannot be read ({exc})"
+            if digest == orphan.measured:
+                return "the archive already holds these bytes under this name"
+        return ""
+
+    def _keep_all_orphans(self, reason: str) -> None:
+        """Keep every candidate for one global doubt: report it once, with a count."""
+        total = len(self._orphan_media)
+        self._line(FAIL, f"{total} orphan candidate(s) kept — {reason}")
+        for name in sorted(self._orphan_media):
+            self._orphan_kept.append((name, reason))
+            self._block_referencing(name, reason)
+        self.outcome.orphans_kept = total
+        self._media_failures.append(f"{total} media file(s) kept — {reason}")
+        self._orphan_media = {}
+
+    def _remove_orphan_media(self) -> tuple[list[str], int, int]:
+        """Remove the files the opt-in authorised; ``(failures, bytes, files)``.
+
+        Called after the segments verified (step 7) and after they were deleted, so
+        a removal can never precede the archive copy it depends on, and a segment
+        whose unlink failed is still on disk and protects its media again.  The
+        three conditions are re-measured immediately before the ``unlink``: minutes
+        pass in a run, and a new local segment may have arrived in the meantime.
+        The record is appended **before** the unlink — a crash can leave a record
+        without a removal, never a removal without a record.
+        """
+        if not self._orphan_media:
+            return [], 0, 0
+        if self.dry_run:
+            stamp = utc_stamp(self._now())
+            for name in sorted(self._orphan_media):
+                orphan = self._orphan_media[name]
+                self._line(
+                    SKIP, orphan.record(ORPHAN_WOULD_REMOVE, stamp)
+                )
+            self.outcome.orphans_removed = len(self._orphan_media)
+            self.outcome.orphan_bytes = sum(
+                orphan.size for orphan in self._orphan_media.values()
+            )
+            return (
+                [],
+                self.outcome.orphan_bytes,
+                self.outcome.orphans_removed,
+            )
+        fresh = collect_local_media_references(self.source)
+        if fresh.unreadable:
+            self._line(
+                FAIL,
+                f"{fresh.unreadable[0]}: a local segment that stays cannot be read — "
+                "no orphan media file is removed in this run",
+            )
+            for name in sorted(self._orphan_media):
+                self.outcome.orphans_kept += 1
+                self._orphan_kept.append(
+                    (name, "a local segment that stays cannot be read")
+                )
+            return [], 0, 0
+        staying = set(fresh.names)
+        media_root = pathlib.Path(os.path.realpath(self.source / MEDIA_SUBDIR))
+        failures: list[str] = []
+        freed = 0
+        removed = 0
+        for name in sorted(self._orphan_media):
+            orphan = self._orphan_media[name]
+            source_path = self._media_source_path(name)
+            if name in staying:
+                self._line(
+                    SKIP,
+                    f"{orphan.rel}: kept — a segment that stays local references it",
+                )
+                self.outcome.orphans_kept += 1
+                self._orphan_kept.append(
+                    (name, "a segment that stays local references it")
+                )
+                continue
+            if not self._deletable(source_path, media_root):
+                self._line(
+                    FAIL,
+                    f"{orphan.rel}: no longer a regular file directly under "
+                    f"{self.source / MEDIA_SUBDIR} — kept",
+                )
+                failures.append(orphan.rel)
+                continue
+            try:
+                digest = sha256_file(source_path)
+            except OSError as exc:
+                self._line(FAIL, f"{orphan.rel}: cannot be re-read ({exc}) — kept")
+                failures.append(orphan.rel)
+                continue
+            if digest != orphan.measured:
+                self._line(
+                    FAIL,
+                    f"{orphan.rel}: the bytes changed since they were measured "
+                    f"({digest[:16]}… now) — kept, this removal no longer applies",
+                )
+                failures.append(orphan.rel)
+                continue
+            stamp = utc_stamp(self._now())
+            record = orphan.record(ORPHAN_REMOVED, stamp)
+            try:
+                self._append_orphan_record(record)
+            except OSError as exc:
+                self._line(
+                    FAIL,
+                    f"{orphan.rel}: the removal record could not be written ({exc}) — "
+                    "nothing removed",
+                )
+                failures.append(orphan.rel)
+                continue
+            try:
+                os.unlink(str(source_path))
+            except OSError as exc:
+                self._line(
+                    FAIL, f"{orphan.rel}: unlink failed ({exc}) — kept"
+                )
+                failures.append(orphan.rel)
+                self._append_orphan_failure(orphan, exc)
+                continue
+            freed += orphan.size
+            removed += 1
+            self._line(PASS, record)
+        for name in failures:
+            self._media_failures.append(f"{name}: orphan removal failed")
+        self.outcome.orphans_removed = removed
+        self.outcome.orphan_bytes = freed
+        return failures, freed, removed
+
+    def _append_orphan_record(self, line: str) -> None:
+        """Append one removal record to ``ORPHAN-MEDIA.log`` and fsync it."""
+        log = self.dest / ORPHAN_LOG_NAME
+        with open(str(log), "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(str(log), self.file_mode)
+        except OSError:
+            pass
+
+    def _append_orphan_failure(self, orphan: OrphanMedia, exc: OSError) -> None:
+        """Say in the record that the removal the line above claims did not happen."""
+        try:
+            self._append_orphan_record(
+                orphan.record(ORPHAN_REMOVE_FAILED, utc_stamp(self._now()))
+                + f" error=unlink-failed errno={exc.errno}"
+            )
+        except OSError:
+            self._line(FAIL, f"{orphan.rel}: could not record the failed removal")
 
     def _copy_media(self) -> list[str]:
         """Copy the planned media into ``<dest>/media/``; return the failures."""
@@ -2311,6 +3373,8 @@ class Archiver:
                 self.outcome.result = RESULT_COPY_FAILED
             return EXIT_FAILURE
 
+        self._record_archived_references()
+
         line = (
             f"{utc_stamp()} files={self.outcome.files_moved} "
             f"bytes={self.outcome.bytes_moved} "
@@ -2323,6 +3387,11 @@ class Archiver:
             f"media_kept={self.outcome.media_kept} "
             f"media_skipped={self.outcome.media_skipped} "
             f"media_withheld={self.outcome.media_withheld} "
+            f"orphans_removed={self.outcome.orphans_removed} "
+            f"orphan_bytes={self.outcome.orphan_bytes} "
+            f"orphans_kept={self.outcome.orphans_kept} "
+            f"archive_unreadable={self.outcome.archive_unreadable} "
+            f"archive_unreadable_accepted={self.outcome.archive_unreadable_accepted} "
             f"result={self.outcome.result}"
         )
         try:
@@ -2364,6 +3433,52 @@ class Archiver:
         """Merge this run's verified hashes into ``<dest>/SHA256SUMS``."""
         return update_manifest(self.dest, self.file_mode, self._dest_hashes)
 
+    def _record_archived_references(self) -> None:
+        """Fold this run's archived segments into the archive reference index.
+
+        Only reached with the opt-in, and only when this run already read the index
+        (a run with no removal candidate never writes it): merging a partial view
+        over a complete one is exactly the kind of quiet damage this must not do.
+        The references are what the segment *records*, whether or not the media
+        travelled, because that record is what the next run compares against.
+        """
+        if self._archive_index is None:
+            return
+        index = self._archive_index
+        added = 0
+        for name in list(self._dest_hashes):
+            if not is_segment_name(name):
+                continue
+            try:
+                info = os.lstat(str(self._dest_path(name)))
+            except OSError:
+                continue
+            index.segments[name] = (info.st_size, info.st_mtime_ns)
+            for media_name, values in self._candidate_media_digests.get(name, {}).items():
+                index.references.setdefault(media_name, set()).update(values)
+            for reference in self._candidate_media.get(name, ()):
+                if not reference.sha256:
+                    index.opaque.setdefault(
+                        reference.name, "the reference carries no usable sha256"
+                    )
+            added += 1
+        if not added:
+            return
+        try:
+            write_archive_media_index(
+                self.dest / MEDIA_REF_INDEX_NAME, index, self.file_mode
+            )
+        except OSError as exc:
+            self._line(
+                SKIP,
+                f"{MEDIA_REF_INDEX_NAME}: could not be updated ({exc}) — the next run "
+                "reads the new segments from the archive again",
+            )
+        else:
+            self._detail(
+                f"{MEDIA_REF_INDEX_NAME}: {added} newly archived segment(s) folded in"
+            )
+
     # ── finish ─────────────────────────────────────────────────────────
 
     def _refuse(self, reason: str) -> int:
@@ -2398,6 +3513,13 @@ class Archiver:
                     if self.outcome.stale_sidecars
                     else ""
                 )
+                + (
+                    f" — {self.outcome.orphans_removed} orphan media file(s) "
+                    f"({self.outcome.orphan_bytes} byte(s)) removed for good, "
+                    f"{self.outcome.orphans_kept} kept; see {ORPHAN_LOG_NAME}"
+                    if self.outcome.orphans_removed or self.outcome.orphans_kept
+                    else ""
+                )
             )
         elif exit_code == EXIT_FAILURE:
             self._emit(
@@ -2420,6 +3542,7 @@ class Archiver:
             "file_mode": f"{self.file_mode:o}",
             "dir_mode": f"{self.dir_mode:o}",
             "media": self.media,
+            "remove_orphan_media": self.remove_orphan_media,
             "age_gate_days": age_threshold_seconds(
                 self.min_age_days, self.grace_minutes
             ) / SECONDS_PER_DAY,
@@ -2437,6 +3560,26 @@ class Archiver:
             "media_kept": self.outcome.media_kept,
             "media_skipped": self.outcome.media_skipped,
             "media_withheld": self.outcome.media_withheld,
+            "orphans_removed": self.outcome.orphans_removed,
+            "orphan_bytes": self.outcome.orphan_bytes,
+            "orphans_kept": self.outcome.orphans_kept,
+            "archive_unreadable": self.outcome.archive_unreadable,
+            "archive_unreadable_accepted": self.outcome.archive_unreadable_accepted,
+            "orphans_kept_reasons": [
+                {"name": name, "reason": reason}
+                for name, reason in self._orphan_kept
+            ],
+            "orphans": [
+                {
+                    "name": orphan.name,
+                    "measured": orphan.measured,
+                    "expected": list(orphan.expected_digests),
+                    "archived": list(orphan.archived),
+                    "segments": list(orphan.segments),
+                    "size": orphan.size,
+                }
+                for orphan in sorted(self._orphan_media.values(), key=lambda o: o.name)
+            ],
             "media_blocked_segments": sorted(self._blocked),
             "failures": list(self.outcome.failures),
             "steps": {name: status for name, status in self.results},
@@ -2666,6 +3809,32 @@ def build_parser() -> argparse.ArgumentParser:
             "segment references moves with it"
         ),
     )
+    parser.add_argument(
+        "--accept-unreadable-archive-segment",
+        action="append",
+        default=[],
+        metavar="SEGMENT",
+        help=(
+            "name an archived segment whose gzip body cannot be read; its unknown "
+            "references stop every orphan removal otherwise. The acceptance is "
+            "stored in <dest>/MEDIA_REF_INDEX.json for that exact file version "
+            "(size + mtime), so a changed segment is doubt again. Repeatable, and "
+            "only meaningful with --remove-orphan-media"
+        ),
+    )
+    parser.add_argument(
+        "--remove-orphan-media",
+        action="store_true",
+        help=(
+            "OFF by default (issue #175). Remove a media file that fails its "
+            "reference only when all three hold: it is a regular file directly "
+            "under media/, its own digest matches NO archived reference for that "
+            "name, and no segment that stays local references it. Each removal is "
+            "recorded in <dest>/ORPHAN-MEDIA.log and counted in ARCHIVE.log and "
+            "--json; the bytes are UNRECOVERABLE. Without this flag a mismatching "
+            "file and the segment that names it stay local exactly as before"
+        ),
+    )
     return parser
 
 
@@ -2684,6 +3853,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         file_mode=args.file_mode,
         dir_mode=args.dir_mode,
         media=args.media,
+        remove_orphan_media=args.remove_orphan_media,
+        accept_unreadable=args.accept_unreadable_archive_segment,
     )
     try:
         return archiver.run()

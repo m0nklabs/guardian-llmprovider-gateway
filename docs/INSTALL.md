@@ -199,6 +199,77 @@ deletion is withheld for that run: "it references nothing" and "I could not read
 it" are opposite answers. `--no-media` restores the segments-only behaviour from
 before this change.
 
+**Orphaned media: an explicit, recorded removal (`--remove-orphan-media`).**
+The media rule above is also why retention stalled at **zero** (issue #175): a
+segment whose media file does not hash to its reference stays local, and on
+2026-12-04/05 every local segment older than the retention gate referenced at
+least one file from the pre-#169 overwritten set, so each hourly run reported
+`result=media-failed` with `files=0`. Measured over the archive (12 530 media
+names): 6 140 local files match **some** archived reference, **5 171 match
+none** (1.53 GB), 1 219 archived names have no local file, and no archived media
+name is referenced by a local segment. The 5 171 are *orphaned bytes*: no
+archived record describes them under that name, so they can never serve as
+evidence for the segment that lists them.
+
+`--remove-orphan-media` is **off by default**; without it a mismatching file and
+its segment stay local exactly as before. With it, a file is removed only when
+**all three** facts hold:
+
+1. it is a regular file directly under `media/` (never a symlink, never a path
+   that resolves elsewhere);
+2. its own digest matches **no** archived reference for that name — the union of
+   the references the archive's segments record (cached in
+   `<archive>/MEDIA_REF_INDEX.json`), the `media/<name>` entries in
+   `SHA256SUMS`, and the digest of any file at that name under `<archive>/media/`;
+3. no segment that **stays local** references it.
+
+Anything else keeps the file and its segment local and prints why. A file whose
+bytes match *some* archived reference is never removed: a backfill can still move
+those bytes into the archive, and deleting them is the #157 loss class. The
+removal happens only after the segments that reference the file verified **and**
+were deleted, so a segment the file blocked archives in the **same** run, and a
+segment whose own `unlink` failed is still on disk and protects its media again.
+A failed orphan `unlink` leaves the bytes in place and appends a second record
+line saying the removal did not happen.
+
+Every removal is one line, appended and `fsync`ed **before** the `unlink`, to
+`<archive>/ORPHAN-MEDIA.log` (and printed, so the journal has it):
+
+```text
+orphan-media-removed name=req_7_1_<sha256>.png measured=<sha256> expected=<sha256>,<sha256> archived=<sha256>|none segments=guardian_capture_<ts>_<n>.jsonl.gz,<...> size=12345
+```
+
+`measured=` is what was on disk, `expected=` the digest(s) the frozen segment(s)
+named in `segments=` recorded for that name (the reason it blocked), `archived=`
+every digest the archive records for it (`none` when it records none —
+`measured` is never among them, that is condition 2), `size=` the bytes freed.
+`--dry-run` prints the same list with `orphan-media-would-remove` and writes
+nothing. `ARCHIVE.log` counts them
+(`orphans_removed=`, `orphan_bytes=`, `orphans_kept=`) and so does `--json`;
+`freed=` includes them, so with the flag
+`freed == bytes + media_bytes + orphan_bytes`. **The removed bytes are
+unrecoverable**: there is no recycle bin and no copy in the archive — the archive
+never accepts a payload that disagrees with its reference.
+
+The first run with the flag pays one full pass over the archive (measured ~35
+minutes for 1 703 segments / 31 GB on 2026-12-05) to build
+`<archive>/MEDIA_REF_INDEX.json`; later runs only top it up with the segments
+they archived, and a corrupt index is rebuilt rather than trusted. The index is
+never read or written by a run without the flag, and
+`--remove-orphan-media --no-media` is refused as contradictory (orphan removal
+lives in the media plan).
+
+An archived segment whose gzip body cannot be read leaves its references unknown,
+and then **no** file is removed — that is doubt about every name, not an empty
+answer. The run names the segment(s). The operator resolves exactly that doubt
+one of two ways: quarantine the corrupt segment out of the archive directory (it
+is not repairable and can never serve as evidence again), or name it with
+`--accept-unreadable-archive-segment SEGMENT` (repeatable). The acceptance is
+stored in `MEDIA_REF_INDEX.json` for that exact `(size, mtime_ns)`, so it is one
+decision rather than a flag in the timer, a changed file is doubt again, and the
+run records `archive_unreadable=` / `archive_unreadable_accepted=` in
+`ARCHIVE.log` and `--json`.
+
 **One-off backfill of the existing archive.** The segments archived before this
 change left 11 311 files / 4.47 GB behind; `scripts/backfill_archived_media.py`
 moves them under the same safety rules (verify against the recorded sha256, never
@@ -247,7 +318,11 @@ What a run guarantees, in order:
 * **Delete only what verified**, re-checked as a regular file inside the source
   directory. A segment's `.sha256` sidecar travels with it, and a media file is
   deleted only after its archive copy matched the reference digest *and* no
-  remaining local segment references it.
+  remaining local segment references it. With `--remove-orphan-media`, a
+  mismatching file may instead be removed *as orphaned bytes* — only when it is a
+  regular file under `media/`, no archived reference describes its digest for that
+  name, and no staying local segment references it; every such removal is recorded
+  in `ORPHAN-MEDIA.log` and is unrecoverable.
 * **One audit line per run** in `<dest>/ARCHIVE.log` and a reconciled, sorted
   `<dest>/SHA256SUMS` that covers **every** file in the archive — including the
   ones this run did not have to copy — so `sha256sum -c` there always means what
@@ -260,17 +335,21 @@ What a run guarantees, in order:
   both sides, and the audit line records `stale_sidecar=<n>`.
 
 Exit codes: `0` archived or nothing to do, `1` copy/verify/delete/**media**
-failure (sources kept), `2` refused for safety. One `[PASS]`/`[FAIL]`/`[SKIP]`
-line per step, like `scripts/pre_restart_check.py`. The audit line carries the
-media counts: `media_files=`/`media_bytes=` (moved), `media_kept=` (left local
-because a local segment still references them), `media_skipped=` (nothing on disk
-to move), `media_withheld=` (deletes withheld because a reference set could not
-be read).
+failure (orphan-media failures included; sources kept), `2` refused for safety
+(including `--remove-orphan-media` together with `--no-media`). One
+`[PASS]`/`[FAIL]`/`[SKIP]` line per step, like `scripts/pre_restart_check.py`. The
+audit line carries the media counts: `media_files=`/`media_bytes=` (moved),
+`media_kept=` (left local because a local segment still references them),
+`media_skipped=` (nothing on disk to move), `media_withheld=` (deletes withheld
+because a reference set could not be read), and — with the opt-in —
+`orphans_removed=`/`orphan_bytes=` (removed as orphaned bytes) and
+`orphans_kept=` (candidates a missing fact kept).
 
 Its segment fields describe two populations on purpose: `files=`/`bytes=` are
 what this run **actually moved** (segments and their sidecars, deleted after the
 archive copy verified), `scanned=` is the whole frozen candidate list it looked
-at, and `freed=` is the local space it gave back — `bytes=` plus `media_bytes=`.
+at, and `freed=` is the local space it gave back — `bytes=` plus `media_bytes=`,
+plus `orphan_bytes=` when the opt-in removed orphaned media.
 A run that withholds candidates therefore reports `files=0 bytes=0` with a
 non-zero `scanned=`, and a run that moves one segment out of thirty-six reports
 that segment's bytes, not the backlog's. Lines written **before** this change
