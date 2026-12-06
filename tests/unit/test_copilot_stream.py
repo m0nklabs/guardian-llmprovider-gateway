@@ -8,6 +8,7 @@ import pytest
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
+from app import copilot_stream
 from app.copilot_stream import (
     ClientDisconnected, CopilotStreamingResponse, _StreamSession, await_inference, stream_events,
 )
@@ -890,8 +891,118 @@ async def test_preheader_resistant_inference_has_bounded_cancel_and_late_result_
     assert not stream_tasks()
 
 
+# ── Bounded cleanup assertions ─────────────────────────────────────────────
+#
+# A hung upstream close must be cut off at the configured cleanup budget. The
+# wall clock is a poor instrument for that on this host: the pre-restart gate
+# runs the whole suite while other agents, the capture archiver and CPU hogs
+# share the cores, and it twice failed on the 0.6 s bound of
+# test_preheader_raced_hung_close_does_not_exceed_budget while the cleanup
+# mechanism was correct. Measured in-suite, that test's honest elapsed is
+# 26-52 ms for a 25 ms budget; the rest of the wall clock is stop-the-world GC
+# pauses (observed up to 737 ms) and process descheduling, neither of which the
+# code under test controls. Ambient stall is unbounded; the budget is not. So:
+#
+# * the budget is asserted where the code *grants* it (deadline arithmetic in
+#   the event loop's own clock), which load cannot inflate;
+# * a regression that removes the bound does not run slowly, it never returns,
+#   so a watchdog fails the gate instead of blocking it;
+# * the wall clock keeps a backstop ceiling that only has to separate "stalled
+#   process" from "bounded by something much larger than the budget".
+CLEANUP_BUDGET_SECONDS = 0.025
+# `deadline - now` can exceed the budget by an ulp of float arithmetic, never
+# more: monotonic time only grows, so being descheduled can only shrink the
+# grant. This is float slack, deliberately not wall-clock tolerance.
+CLOCK_EPSILON_SECONDS = 1e-6
+# Backstop only: honest elapsed is 26-52 ms, the gate's observed failures were
+# > 600 ms of ambient stall, and a budget that silently became a constant (a
+# 5 s default, say) or went away entirely is orders of magnitude away. 2 s
+# clears realistic stall and still fails such a regression with a number.
+# Same reasoning and same number as the ceiling in tests/unit/test_server.py.
+WALL_CEILING_SECONDS = CLEANUP_BUDGET_SECONDS + 2.0
+# A missing bound never ends the await; fail in 10 s rather than stall the run.
+HANG_WATCHDOG_SECONDS = 10.0
+
+
+class CleanupHang(AssertionError):
+    """The await that bounds a hung close never returned.
+
+    Deliberately not an OSError subclass: TimeoutError and asyncio.TimeoutError
+    are, and app.copilot_stream's fail-open handlers catch OSError, so a
+    swallowed timeout would report a green run that actually blocked for
+    seconds. It is raised in the test's own frame (see _await_bounded) as well,
+    so neither a handler nor the cancellation-resistant cleanup path inside the
+    code under test can absorb it.
+    """
+
+
+async def _await_bounded(task, *, timeout, what):
+    """Fail loudly when `task` does not finish, instead of stalling the suite."""
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    if not done:
+        task.cancel()
+        raise CleanupHang(f"{what} did not return within {timeout:.0f}s")
+    return task
+
+
+def _record_cleanup_grants(monkeypatch):
+    """Collect the remaining budget of every bounded cleanup wait.
+
+    `_finish_tasks` is where a deadline becomes a timeout, so recording
+    `deadline - now` there measures the bound the code gave itself, in the
+    event loop's own clock, before the host scheduler gets a say.
+    """
+    granted: list[float] = []
+    real_finish_tasks = copilot_stream._finish_tasks
+
+    async def recording(tasks, deadline):
+        granted.append(deadline - asyncio.get_running_loop().time())
+        return await real_finish_tasks(tasks, deadline)
+
+    monkeypatch.setattr(copilot_stream, "_finish_tasks", recording)
+    return granted
+
+
+async def _wait_until(predicate, *, message, timeout=10.0, interval=0.01):
+    """Poll `predicate` until true, failing after a bounded deadline.
+
+    The hung close is cancelled by the event loop, so "await the caller, then
+    assert the state" bets on the loop having run the cancelled close coroutine
+    already. Measured on this host while it was loaded: after a single
+    `await asyncio.sleep(0)` the cleanup tasks were still present in 4 of 250
+    runs (1.6%) and settled within the first 1 ms poll, and 400 of 400 runs
+    settled inside 33 ms — the state is reliable, only the one-tick bet was
+    not. Same helper, same reasoning, as tests/unit/test_copilot_transport.py.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out after {timeout:g}s waiting for: {message}")
+        await asyncio.sleep(interval)
+
+
+def assert_grants_fit_budget(granted):
+    """Every bounded cleanup wait must fit inside the configured budget."""
+    assert granted, "the abandonment performed no bounded cleanup wait at all"
+    over = [g for g in granted if g > CLEANUP_BUDGET_SECONDS + CLOCK_EPSILON_SECONDS]
+    assert not over, (
+        f"a cleanup wait was granted {max(over) * 1000:.0f} ms against a "
+        f"{CLEANUP_BUDGET_SECONDS * 1000:.0f} ms budget")
+
+
 @pytest.mark.asyncio
-async def test_preheader_raced_hung_close_does_not_exceed_budget():
+async def test_preheader_raced_hung_close_does_not_exceed_budget(monkeypatch):
+    """A preheader-raced hung close is cut off at the configured budget.
+
+    The mechanism assertions are the point of this test and are never relaxed:
+    the close is attempted exactly once, it is *cancelled* rather than allowed
+    to complete, and no cleanup task survives. The budget is pinned by the
+    deadline grant it is enforced with, and a regression that drops the bound
+    is caught by the watchdog instead of stalling the gate.
+    """
+    granted = _record_cleanup_grants(monkeypatch)
     ready = asyncio.Event()
     stream = Stream(hang_close=True)
 
@@ -904,12 +1015,24 @@ async def test_preheader_raced_hung_close_does_not_exceed_budget():
         return stream
 
     start = time.monotonic()
+    raced = asyncio.create_task(await_inference(
+        Request(inference_scope(), receive), inference(),
+        cleanup_seconds=CLEANUP_BUDGET_SECONDS))
+    await _await_bounded(raced, timeout=HANG_WATCHDOG_SECONDS,
+                         what="the raced hung close")
+    elapsed = time.monotonic() - start
     with pytest.raises(ClientDisconnected):
-        await await_inference(Request(inference_scope(), receive), inference(), cleanup_seconds=0.025)
-    assert time.monotonic() - start < 0.6
-    await asyncio.sleep(0)
-    assert stream.close_calls == 1 and stream.close_cancelled
+        raced.result()
+    await _wait_until(
+        lambda: stream.close_calls == 1 and stream.close_cancelled and not stream_tasks(),
+        message="the hung close to be cancelled and its cleanup tasks to settle")
+    assert stream.close_calls == 1 and stream.close_cancelled and not stream.close_completed
     assert not stream_tasks()
+    assert_grants_fit_budget(granted)
+    assert elapsed < WALL_CEILING_SECONDS, (
+        f"{CLEANUP_BUDGET_SECONDS * 1000:.0f} ms of cleanup budget took "
+        f"{elapsed:.2f}s: either the process was stalled past the ceiling, or "
+        f"the await is no longer bounded by the budget")
 
 
 @pytest.mark.asyncio
