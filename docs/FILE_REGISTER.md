@@ -305,7 +305,6 @@ This targeted addition does not refresh the historical generated inventory/count
 | `.goosehints` | Goose symlink → AGENTS.md | `AGENTS.md` |
 | `AGENTS.md` | **Canonical AI-agent context (read first)** — lead maintains | all docs |
 | `CHANGELOG.md` | **Historical changelog** (do-not-touch; intentional old names) | releases |
-| `CLAUDE.md` | Claude Code symlink → AGENTS.md | `AGENTS.md` |
 | `README.md` | Project README | — |
 | `finetune_v2.py` | Finetune v2 top-level entry point | `app/tweaker/finetune_v2_*` |
 | `guardian-llmprovider-gateway.code-workspace` | VS Code multi-root workspace (renamed in F0) | dev IDE |
@@ -335,7 +334,6 @@ _End of draft. This register is a living document; update it as files are added/
 | Path | Function | Related processes/files |
 |---|---|---|
 | `AGENTS.md` | Canonical AI-agent context (hot file; two-tier with docs/HANDOFF + journal) | DSH system prompt, `docs/HANDOFF.md` |
-| `CLAUDE.md` | Symlink → `AGENTS.md` (Claude Code entry) | `AGENTS.md` |
 | `.goosehints` | Symlink → `AGENTS.md` (goose entry) | `AGENTS.md` |
 | `README.md` | Repo readme | — |
 | `CHANGELOG.md` | Release/phase changelog (F0 rename entry) | — |

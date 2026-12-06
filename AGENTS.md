@@ -1,7 +1,7 @@
 # AGENTS.md — Guardian Policy and Traffic Gateway
 
 > Canonical durable AI-agent context for this repo. Read targeted cold context only when the task requires it.
-> Claude Code: `CLAUDE.md` → here. Goose: `.goosehints` → here. Copilot: `.github/copilot-instructions.md` references this.
+> Goose: `.goosehints` → here. Copilot: `.github/copilot-instructions.md` references this. `CLAUDE.md` is deliberately absent: this file is the single instruction source, and a second name made the harness inject the same text twice.
 
 ## Product scope and naming
 
@@ -119,7 +119,7 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   in `docs/AGENT_CONTEXT_ARCHIVE.md`. The exact pre-condensation source is
   `docs/archive/agent-instructions-2026-09-22.md`; neither archive is startup
   context.
-- `CLAUDE.md` and `.goosehints` are relative symlinks to this file. Keep hot
+- `.goosehints` is a relative symlink to this file. Keep hot
   instructions durable; place dated status and tool details in cold documents.
 - The **guardian loop** follows `docs/GUARDIAN_LOOP.md`, reporting on issue #30.
   Its standing objective spans both product roadmaps, cross-platform evidence,
