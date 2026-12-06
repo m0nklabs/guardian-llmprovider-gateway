@@ -31,7 +31,7 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 - **Frontend:** React/Vite/Tailwind dashboard on `:11437` (`dashboard/`), bound to `127.0.0.1`
 - **Config:** `config/global.settings.yaml` (proxy, providers, queue, timeouts), `config/providers/<naam>.settings.yaml` (één bestand per provider sinds F2; lokale registry/aliases/guardian in `ai-node-local.settings.yaml`), `config/guardian.keys.yaml` (named API keys)
 - **Secrets:** `.env` — `${VAR}` expansion in YAML; never commit secrets
-- **Deploy:** systemd unit `guardian-llmprovider-gateway.service` (alias `llama-guardian.service`), productie-checkout `/home/flip/guardian-llmprovider-gateway` — de legacy-dir `/home/flip/llama_cpp_guardian` is frozen (archief). Nginx exposes the public API on `:11434`.
+- **Deploy:** systemd unit `guardian-llmprovider-gateway.service`, productie-checkout `/home/flip/guardian-llmprovider-gateway` — de legacy-dir `/home/flip/llama_cpp_guardian` is frozen (archief). Nginx exposes the public API on `:11434`.
 - **TLS:** nginx stream TLS preread multiplexes both `http://192.168.1.G:11434` and `https://192.168.1.G:11434`. It passes TLS unchanged to Guardian on `127.0.0.1:11435` and routes plain HTTP through nginx on `127.0.0.1:11436`. See `deploy/nginx/guardian-llmprovider-gateway-protocol-mux.conf` and `deploy/nginx/guardian-llmprovider-gateway-loopback-http.conf`.
 - **TLS trust:** this host trusts the Guardian certificate through `/usr/local/share/ca-certificates/llama-guardian-192.168.1.G.crt`. Other LAN clients must trust that same certificate before connecting without a custom CA setting.
 - **Tests:** pytest (`tests/`, `asyncio_mode=auto`)
@@ -42,7 +42,7 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   and relevant pytest coverage; use `./venv/bin/python -m pytest tests/ -x`
   when the full suite is warranted. Do not claim success without evidence.
 - **Code restarts; configuration hot-reloads.** `app/*.py` changes require
-  `sudo systemctl restart llama-guardian`; there is no hot code reload.
+  `sudo systemctl restart guardian-llmprovider-gateway`; there is no hot code reload.
   `global.settings.yaml` changes hot-reload through authenticated
   `POST /api/config/reload`. Ports, PIDs, and TLS remain restart-only.
 - **Run the pre-restart gate before every restart.**
