@@ -766,7 +766,7 @@ def test_apply_backs_up_stashes_switches_and_installs(tmp_path):
     assert stat.S_IMODE(live.stat().st_mode) == 0o600
     # (e) the next commands are printed, and the tool stops
     assert "1. ./venv/bin/python scripts/pre_restart_check.py" in proc.stdout
-    assert "2. sudo systemctl restart llama-guardian" in proc.stdout
+    assert "2. sudo systemctl restart guardian-llmprovider-gateway" in proc.stdout
     assert "3. ./venv/bin/python scripts/verify_post_restart.py" in proc.stdout
     assert "never restarts the service, never pushes and never merges" in proc.stdout
 

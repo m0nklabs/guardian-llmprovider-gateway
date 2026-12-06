@@ -1056,7 +1056,7 @@ def render_plan(plan: Plan, *, apply: bool) -> str:
         add("    ./venv/bin/python scripts/prepare_deployment.py --apply")
         add("  Then, in this order (this tool never runs them):")
     add("    1. ./venv/bin/python scripts/pre_restart_check.py")
-    add("    2. sudo systemctl restart llama-guardian")
+    add("    2. sudo systemctl restart guardian-llmprovider-gateway")
     add("    3. ./venv/bin/python scripts/verify_post_restart.py")
     return "\n".join(out)
 
@@ -1247,7 +1247,7 @@ def apply_plan(plan: Plan, *, out=print) -> int:
     out("  This tool stops here. It never restarts the service, never pushes and never merges.")
     out("  Run, in this order:")
     out("    1. ./venv/bin/python scripts/pre_restart_check.py")
-    out("    2. sudo systemctl restart llama-guardian")
+    out("    2. sudo systemctl restart guardian-llmprovider-gateway")
     out("    3. ./venv/bin/python scripts/verify_post_restart.py")
     return EXIT_OK
 
