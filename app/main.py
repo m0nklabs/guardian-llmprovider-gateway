@@ -486,6 +486,21 @@ class GuardianService:
         self.ui_server = None
         self.shutdown_watch_task = None
 
+    def _ui_config(self, app):
+        """Build the dashboard's uvicorn config without starting a listener.
+
+        Kept separate from ``start()`` so a test can assert which host and port
+        the dashboard actually receives: a passing ``ui_host`` attribute proves
+        nothing if the wiring later goes back to a hardcoded loopback address.
+        """
+        return uvicorn.Config(
+            app,
+            host=self.ui_host,
+            port=self.ui_port,
+            log_level="info",
+            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
+        )
+
     async def start(self):
         logger.info("Starting Llama Server Guardian...")
         
@@ -500,13 +515,7 @@ class GuardianService:
         
         # Start UI Server (port from GUARDIAN_UI_PORT, default 11437; host from
         # GUARDIAN_UI_HOST, default 127.0.0.1)
-        ui_config = uvicorn.Config(
-            app,
-            host=self.ui_host,
-            port=self.ui_port,
-            log_level="info",
-            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
-        )
+        ui_config = self._ui_config(app)
         self.ui_server = uvicorn.Server(ui_config)
         self.ui_task = asyncio.create_task(self.ui_server.serve())
 
