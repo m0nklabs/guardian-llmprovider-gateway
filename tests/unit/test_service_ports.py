@@ -30,6 +30,65 @@ class TestUIPort:
             GuardianService()
 
 
+class TestUIHost:
+    """The dashboard bind address was hardcoded to loopback.
+
+    A LAN or container deployment needs the same dashboard without a source
+    edit; a headless install keeps loopback. The default must not change.
+    """
+
+    def test_default_ui_host_is_loopback(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_UI_HOST", raising=False)
+        assert GuardianService().ui_host == "127.0.0.1"
+
+    def test_ui_host_env_override(self, monkeypatch):
+        monkeypatch.setenv("GUARDIAN_UI_HOST", "0.0.0.0")
+        assert GuardianService().ui_host == "0.0.0.0"
+
+    def test_empty_ui_host_means_default(self, monkeypatch):
+        monkeypatch.setenv("GUARDIAN_UI_HOST", "  ")
+        assert GuardianService().ui_host == "127.0.0.1"
+
+    def test_ui_host_rejects_garbage(self, monkeypatch):
+        monkeypatch.setenv("GUARDIAN_UI_HOST", "not-an-address")
+        with pytest.raises(RuntimeError, match="GUARDIAN_UI_HOST"):
+            GuardianService()
+
+    def test_ui_host_rejects_ipv6(self, monkeypatch):
+        monkeypatch.setenv("GUARDIAN_UI_HOST", "::1")
+        with pytest.raises(RuntimeError, match="GUARDIAN_UI_HOST"):
+            GuardianService()
+
+
+    def _app(self):
+        """Minimal ASGI callable: uvicorn.Config accepts it and never runs it."""
+
+        async def app(scope, receive, send):  # pragma: no cover - never called
+            return None
+
+        return app
+
+    def test_ui_config_wiring_uses_the_configured_host(self, monkeypatch):
+        # A passing ``ui_host`` attribute proves nothing if start() later hands
+        # uvicorn a hardcoded loopback address, so assert the real config object.
+        monkeypatch.setenv("GUARDIAN_UI_HOST", "0.0.0.0")
+        monkeypatch.setenv("GUARDIAN_UI_PORT", "12437")
+
+        config = GuardianService()._ui_config(self._app())
+
+        assert config.host == "0.0.0.0"
+        assert config.port == 12437
+
+    def test_ui_config_wiring_keeps_loopback_by_default(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_UI_HOST", raising=False)
+        monkeypatch.delenv("GUARDIAN_UI_PORT", raising=False)
+
+        config = GuardianService()._ui_config(self._app())
+
+        assert config.host == "127.0.0.1"
+        assert config.port == 11437
+
+
 class TestProxyPort:
     """The plain-HTTP listener was the last port that could not be moved.
 

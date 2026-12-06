@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -356,6 +357,24 @@ async def refresh_cloud_catalog_ui(_client_id: str = Depends(verify_api_key)):
     return await _admin_api.refresh_cloud_catalog(_client_id)
 
 
+def _host_from_env(raw: str | None, name: str, default: str) -> str:
+    """Parse a listener bind address from the environment.
+
+    ``None`` or an empty value means "unset" and yields ``default``; anything
+    else must be an IPv4 address, or startup fails loudly instead of binding
+    something unintended.
+    """
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        address = ipaddress.ip_address(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a valid IPv4 address") from exc
+    if address.version != 4:
+        raise RuntimeError(f"{name} must be a valid IPv4 address")
+    return str(address)
+
+
 def _port_from_env(raw: str | None, name: str, default: int) -> int:
     """Parse a listener port from the environment.
 
@@ -454,12 +473,33 @@ class GuardianService:
         self.ui_port = _port_from_env(
             os.environ.get("GUARDIAN_UI_PORT"), "GUARDIAN_UI_PORT", 11437
         )
+        # Bind address of the dashboard, configurable for the same reason the
+        # proxy host is: a headless install answers on loopback only, while a
+        # LAN or container deployment needs 0.0.0.0. Loopback stays the default.
+        self.ui_host = _host_from_env(
+            os.environ.get("GUARDIAN_UI_HOST"), "GUARDIAN_UI_HOST", "127.0.0.1"
+        )
 
         self.scheduler_task = None
         self.proxy_task = None
         self.ui_task = None
         self.ui_server = None
         self.shutdown_watch_task = None
+
+    def _ui_config(self, app):
+        """Build the dashboard's uvicorn config without starting a listener.
+
+        Kept separate from ``start()`` so a test can assert which host and port
+        the dashboard actually receives: a passing ``ui_host`` attribute proves
+        nothing if the wiring later goes back to a hardcoded loopback address.
+        """
+        return uvicorn.Config(
+            app,
+            host=self.ui_host,
+            port=self.ui_port,
+            log_level="info",
+            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
+        )
 
     async def start(self):
         logger.info("Starting Llama Server Guardian...")
@@ -473,14 +513,9 @@ class GuardianService:
         # Start Scheduler
         self.scheduler_task = asyncio.create_task(self.scheduler.run_loop())
         
-        # Start UI Server (port from GUARDIAN_UI_PORT, default 11437)
-        ui_config = uvicorn.Config(
-            app,
-            host="127.0.0.1",
-            port=self.ui_port,
-            log_level="info",
-            timeout_graceful_shutdown=self.graceful_shutdown_timeout,
-        )
+        # Start UI Server (port from GUARDIAN_UI_PORT, default 11437; host from
+        # GUARDIAN_UI_HOST, default 127.0.0.1)
+        ui_config = self._ui_config(app)
         self.ui_server = uvicorn.Server(ui_config)
         self.ui_task = asyncio.create_task(self.ui_server.serve())
 
