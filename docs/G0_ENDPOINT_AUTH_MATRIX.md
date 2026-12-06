@@ -108,17 +108,17 @@ are reachable, not because they belong to the Guardian API.
 | 3 | dashboard | GET | `/docs/oauth2-redirect` | `fastapi/applications.py` | none | public | public | none |
 | 4 | dashboard | GET | `/redoc` | `fastapi/applications.py` | none | public | public | none |
 | 5 | dashboard | MOUNT | `/static` | `app/main.py:73` | none | public | public | none |
-| 6 | dashboard | GET | `/` | `app/main.py:97` | none | public | public | none |
-| 7 | dashboard | GET | `/favicon.ico` | `app/main.py:101` | none | public | public | none |
-| 8 | dashboard | GET | `/api/stats` | `app/main.py:107` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
-| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:194` | `verify_api_key` | admin | admin | none |
-| 10 | dashboard | POST | `/api/benchmark/start` | `app/main.py:258` | `verify_api_key` | admin | admin | none |
-| 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:263` | `verify_api_key` | admin | admin | none |
-| 12 | dashboard | GET | `/api/keys` | `app/main.py:271` | `verify_api_key` | admin | admin | none |
-| 13 | dashboard | POST | `/api/keys` | `app/main.py:286` | `verify_api_key` | admin | admin | none |
-| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:324` | `verify_api_key` | admin | admin | none |
-| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:332` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
-| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:347` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
+| 6 | dashboard | GET | `/` | `app/main.py:98` | none | public | public | none |
+| 7 | dashboard | GET | `/favicon.ico` | `app/main.py:102` | none | public | public | none |
+| 8 | dashboard | GET | `/api/stats` | `app/main.py:108` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
+| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:195` | `verify_api_key` | admin | admin | none |
+| 10 | dashboard | POST | `/api/benchmark/start` | `app/main.py:259` | `verify_api_key` | admin | admin | none |
+| 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:264` | `verify_api_key` | admin | admin | none |
+| 12 | dashboard | GET | `/api/keys` | `app/main.py:272` | `verify_api_key` | admin | admin | none |
+| 13 | dashboard | POST | `/api/keys` | `app/main.py:287` | `verify_api_key` | admin | admin | none |
+| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:325` | `verify_api_key` | admin | admin | none |
+| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:333` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
+| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:348` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
 
 ## G1-01 changes to this matrix
 
