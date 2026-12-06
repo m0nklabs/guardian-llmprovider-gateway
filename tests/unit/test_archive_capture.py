@@ -3577,3 +3577,253 @@ def test_an_orphan_is_kept_when_its_segment_stays_for_another_file(
         "movable file by the archived-reference rule"
     )
     assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+# ══════════════════════════════════════════════════════════════════════
+# The four review findings on PR #177: a doubt must never be dropped
+#
+#   * a parsing problem without a name, and an unusable reference whose name
+#     another segment describes, are both doubt — not an empty answer;
+#   * a reference list the index cannot read is unusable, not something to
+#     filter down to the values that happen to parse;
+#   * an archived segment whose stat() fails is doubt, not an absent segment;
+#   * protection from a segment that is only blocked *while* candidates are
+#     judged reaches the ones approved before it.
+#
+# Every one of them is a removal authorised by a record that was never read,
+# so the standing rule holds: an exception falls to "keep", never to "remove".
+# ══════════════════════════════════════════════════════════════════════
+
+#: Scanned after ``ARCHIVED_NAME`` (names are sorted), so the first pass over
+#: ``ARCHIVED_NAME`` has already given the name a usable digest.
+SECOND_ARCHIVED = "guardian_capture_1600003600_2.jsonl.gz"
+
+
+def test_a_malformed_media_line_in_an_archived_segment_withholds_removal(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unnamed parsing problem is an unknown reference set, so nothing is removed."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    # Gzip-valid, but the line still carries the ``image_media`` marker: the
+    # references it would have named are unknowable.
+    make_segment(
+        sandbox.dest,
+        SECOND_ARCHIVED,
+        mtime=COLD,
+        payload=b'{"image_media": this line is not JSON\n',
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the line may have named these bytes: no removal"
+    assert segment.is_file(), "and the segment that names the file stays with it"
+    assert SECOND_ARCHIVED in output
+    assert "--accept-unreadable-archive-segment" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert SECOND_ARCHIVED in reference_index(sandbox)["unreadable"]
+
+
+def test_an_unusable_named_reference_is_doubt_even_with_another_digest(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A usable digest for one name does not excuse an unusable record of it."""
+    image, segment, _measured, _expected = orphan_fixture(sandbox, archived=False)
+    other = hashlib.sha256(b"some-other-bytes").hexdigest()
+    # First pass: a usable digest for the name — but not the bytes on disk.
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [reference_block(f"media/{ORPHAN_NAME}", other)],
+        mtime=COLD,
+    )
+    # Second pass: the same name with no usable digest.  It may describe the file
+    # on disk and cannot be compared with it, which is doubt about this file.
+    make_media_segment(
+        sandbox.dest,
+        SECOND_ARCHIVED,
+        [reference_block(f"media/{ORPHAN_NAME}", "not-a-sha256")],
+        mtime=COLD,
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "an unusable record of this name keeps the file"
+    assert segment.is_file()
+    assert "an archived reference to this name cannot be compared" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert ORPHAN_NAME in reference_index(sandbox)["opaque"]
+
+
+def test_an_index_entry_with_an_invalid_digest_is_rejected_not_filtered(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A matching stamp does not make a broken reference list trustworthy."""
+    image, _segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME)],
+        mtime=COLD,
+    )
+    # First run: the archive records the bytes on disk, so the file is kept and
+    # the index is written with exactly that reference.
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+    capsys.readouterr()
+    index = reference_index(sandbox)
+    assert index["references"][ORPHAN_NAME] == [measured]
+
+    # Same file version (the stamps still match), one unusable digest value.
+    index["references"][ORPHAN_NAME] = ["not-a-sha256"]
+    (sandbox.dest / archive.MEDIA_REF_INDEX_NAME).write_text(
+        json.dumps(index), encoding="utf-8"
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    capsys.readouterr()
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), (
+        "the entry is unusable, so the index is rebuilt instead of trusted"
+    )
+    assert reference_index(sandbox)["references"][ORPHAN_NAME] == [measured], (
+        "the rebuilt index carries what the archive really records"
+    )
+
+
+class _FailingDirEntry:
+    """One ``os.DirEntry`` whose inspection raises, to pin the OSError path."""
+
+    def __init__(self, entry, fail_on: str) -> None:
+        self._entry = entry
+        self._fail_on = fail_on
+        self.name = entry.name
+
+    def _guard(self, value):
+        if self.name == self._fail_on:
+            raise OSError(5, "Input/output error")
+        return value
+
+    def is_symlink(self) -> bool:
+        return self._guard(self._entry.is_symlink())
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return self._guard(self._entry.is_file(follow_symlinks=follow_symlinks))
+
+    def stat(self, *, follow_symlinks: bool = True):
+        return self._guard(self._entry.stat(follow_symlinks=follow_symlinks))
+
+
+class _FailingScanDir:
+    """The ``os.scandir`` context manager above, wrapping one failing entry."""
+
+    def __init__(self, inner, fail_on: str) -> None:
+        self._inner = inner
+        self._fail_on = fail_on
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return bool(self._inner.__exit__(*exc_info))
+
+    def __iter__(self):
+        for entry in self._inner:
+            yield _FailingDirEntry(entry, self._fail_on)
+
+
+def test_an_uninspectable_archived_segment_withholds_removal(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An inventory that could not be completed is doubt, not "no segments"."""
+    image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    uninspectable = make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME, digest=measured)],
+        mtime=COLD,
+    )
+    real_scandir = os.scandir
+
+    def failing_scandir(path, *args, **kwargs):
+        inner = real_scandir(path, *args, **kwargs)
+        if pathlib.Path(path) == sandbox.dest:
+            return _FailingScanDir(inner, uninspectable.name)
+        return inner
+
+    monkeypatch.setattr(archive.os, "scandir", failing_scandir)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), (
+        "the segment that records these bytes could not be inspected: no removal"
+    )
+    assert segment.is_file(), "and the segment that names the file stays with it"
+    assert "cannot be listed" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert audit_fields(sandbox)["orphans_removed"] == "0"
+
+
+def test_a_removal_a_newly_blocked_segment_protects_is_never_promised(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The preview lists exactly what a real run would remove, whatever the order.
+
+    ``req-a_1.png`` sorts first and matches no record on its own; judging
+    ``req-z_1.png`` afterwards blocks their shared segment (its bytes are in the
+    archive), which protects ``req-a_1.png`` as well.  A preview that promises the
+    first one is wrong, and the operator reads that preview before an unattended
+    removal runs.
+    """
+    first = make_media(sandbox.source, "req-a_1.png", b"\x89PNG-promised-too-soon")
+    second = make_media(sandbox.source, "req-z_1.png", b"\x89PNG-in-the-archive")
+    gone_first = hashlib.sha256(b"gone-a").hexdigest()
+    gone_second = hashlib.sha256(b"gone-z").hexdigest()
+    segment = make_media_segment(
+        sandbox.source,
+        FROZEN_NAME,
+        [
+            media_block(sandbox.source, "req-a_1.png", digest=gone_first),
+            media_block(sandbox.source, "req-z_1.png", digest=gone_second),
+        ],
+    )
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, "req-z_1.png")],
+        mtime=COLD,
+    )
+    make_segment(
+        sandbox.source,
+        "guardian_capture_1700003600_2.jsonl.gz",
+        mtime=COLD,
+        payload=_SEGMENT_B,
+    )
+
+    archiver = sandbox.archiver(remove_orphan_media=True, dry_run=True)
+    assert archiver.run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert "orphan-media-would-remove" not in output, (
+        "both files stay: the segment that references them never leaves"
+    )
+    assert "media/req-a_1.png: kept — a segment that stays local references it" in output
+    assert archiver.outcome.orphans_removed == 0
+    assert archiver.outcome.orphans_kept == 2
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+    assert first.is_file() and second.is_file(), "the preview and the run agree"
+    assert segment.is_file()
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()

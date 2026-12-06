@@ -1243,9 +1243,11 @@ def archive_segment_inventory(
 ) -> dict[str, tuple[int, int]] | None:
     """Archived segment name -> ``(size, mtime_ns)``, the index's coverage claim.
 
-    Read in one directory pass.  ``None`` means the directory could not be listed:
-    "there are no archived segments" and "I could not look" are opposite answers,
-    and only the first one may ever authorise a removal.  A segment is re-scanned
+    Read in one directory pass.  ``None`` means the directory could not be listed
+    **or** a segment in it could not be inspected: "there are no archived
+    segments", "I could not look" and "I could not look at one of them" are
+    opposite answers to "no segment describes these bytes", and only a complete
+    inventory may ever authorise a removal.  A segment is re-scanned
     when this stamp changes, so an archive copy that was replaced cannot leave
     stale references behind unnoticed; a segment that vanished leaves its entries
     behind, which only makes the index more conservative.
@@ -1261,7 +1263,10 @@ def archive_segment_inventory(
                         continue
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
-                    continue
+                    # A segment that could not be inspected is a segment whose
+                    # references are unknown: dropping it would turn "I could not
+                    # look" into "it records nothing", which authorises a removal.
+                    return None
                 inventory[entry.name] = (info.st_size, info.st_mtime_ns)
     except OSError:
         return None
@@ -1296,6 +1301,10 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
 
     A corrupt, truncated or unexpected index is treated as absent, not repaired:
     the caller then does the one full pass, which is slow but cannot be wrong.
+    A reference list is only accepted when **every** value in it is a usable
+    digest: filtering the invalid ones out would silently shrink the evidence the
+    archive is known to describe, and the matching segment stamps would keep the
+    archive from ever being read again.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1321,13 +1330,21 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
     for name, values in raw_references.items():
         if not isinstance(name, str) or safe_media_name(f"{MEDIA_SUBDIR}/{name}") is None:
             return None
-        if not isinstance(values, list):
+        # A reference list is either usable as a whole or not usable at all: an
+        # invalid value is not dropped from it (that would leave a name with a
+        # smaller evidence set than the archive really describes, and a matching
+        # stamp would stop the archive from ever being re-read), it rejects the
+        # index, so the caller rebuilds it from the segments.
+        if (
+            not isinstance(values, list)
+            or not values
+            or not all(
+                isinstance(value, str) and is_hex_digest(value.lower())
+                for value in values
+            )
+        ):
             return None
-        index.references[name] = {
-            value.lower()
-            for value in values
-            if isinstance(value, str) and is_hex_digest(value.lower())
-        }
+        index.references[name] = {value.lower() for value in values}
     for key, target in (("opaque", index.opaque), ("unreadable", index.unreadable)):
         raw = data.get(key, {})
         if not isinstance(raw, dict) or not all(
@@ -1409,10 +1426,12 @@ def scan_archive_media_index(
     """Read every archived segment not covered by *base* and merge its references.
 
     This is the one expensive pass: it decompresses the archive.  A segment whose
-    body cannot be read is recorded in ``unreadable`` (its references are unknown,
-    so the caller removes nothing) and whatever references were decoded before the
-    error are still merged.  A name whose reference carries no usable digest is
-    recorded as ``opaque``, for the same reason.
+    body cannot be read, or which carries a reference problem that names no file
+    (an unparsable line, an unsafe path), is recorded in ``unreadable`` — its
+    references are unknown, so the caller removes nothing — and whatever
+    references were decoded before the error are still merged.  A name whose
+    reference carries no usable digest is recorded as ``opaque``, for the same
+    reason, whether or not another segment records a usable digest for that name.
     """
     index = ArchiveMediaIndex()
     if base is not None:
@@ -1429,12 +1448,16 @@ def scan_archive_media_index(
         for name, values in digests.items():
             index.references.setdefault(name, set()).update(values)
         for problem in problems:
-            # Only a *named* problem is doubt about bytes; an unparsable line or an
-            # unsafe path is already reported by the segment's own run.
-            if problem.name and problem.name not in index.references:
+            # A *named* problem is doubt about that name's bytes even when another
+            # segment records a usable digest for it: the unusable record may still
+            # describe the file on disk and cannot be compared with it.
+            if problem.name:
                 index.opaque.setdefault(problem.name, problem.reason)
-        if error:
-            index.unreadable[path.name] = error
+        unnamed = tuple(problem.format() for problem in problems if not problem.name)
+        # An unparsable line or an unsafe path leaves the segment's whole reference
+        # set unknown — the opposite of the empty answer that authorises a removal.
+        if error or unnamed:
+            index.unreadable[path.name] = error or "; ".join(unnamed)
         else:
             index.unreadable.pop(path.name, None)
         index.segments[path.name] = stamp
@@ -2801,29 +2824,43 @@ class Archiver:
             )
 
         kept: set[str] = set()
-        for name in sorted(self._orphan_media):
-            orphan = self._orphan_media[name]
-            reason = self._orphan_keep_reason(orphan, facts, staying)
-            if reason:
+        # Judging one file can block the segment that references another, which
+        # then may not be removed either — including a candidate that was already
+        # approved in this pass because the segment was not blocked yet.  The pass
+        # therefore repeats until it stops keeping anything, and the removal list is
+        # only finalised after that fixpoint: a preview must not promise a deletion
+        # a real run would withhold (and vice versa).
+        while True:
+            newly_kept: list[tuple[str, str]] = []
+            for name in sorted(self._orphan_media):
+                if name in kept:
+                    continue
+                reason = self._orphan_keep_reason(
+                    self._orphan_media[name], facts, staying
+                )
+                if reason:
+                    newly_kept.append((name, reason))
+            if not newly_kept:
+                break
+            for name, reason in newly_kept:
+                orphan = self._orphan_media[name]
                 kept.add(name)
                 self.outcome.orphans_kept += 1
                 self._orphan_kept.append((name, reason))
                 self._line(FAIL, f"{orphan.rel}: kept — {reason}")
-                before = set(self._blocked)
                 self._block_referencing(name, reason)
-                for candidate in self._frozen:
-                    if (
-                        candidate.name in self._blocked
-                        and candidate.name not in before
-                    ):
-                        staying.update(
-                            reference.name
-                            for reference in self._candidate_media.get(
-                                candidate.name, ()
-                            )
-                        )
                 self._media_failures.append(f"{orphan.rel}: kept — {reason}")
+            # Every segment that stays local now protects what it references.
+            staying.update(
+                reference.name
+                for candidate in self._frozen
+                if candidate.name in self._blocked
+                for reference in self._candidate_media.get(candidate.name, ())
+            )
+        for name in sorted(self._orphan_media):
+            if name in kept:
                 continue
+            orphan = self._orphan_media[name]
             self._line(
                 SKIP,
                 f"{orphan.rel}: orphaned bytes — no archived reference and no local "
