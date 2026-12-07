@@ -1037,6 +1037,20 @@ def read_segment_references(
                         normalised = ""
                     else:
                         digests.setdefault(name, []).append(normalised)
+                    # An unusable record of a name is doubt even when an earlier
+                    # record of the same name carried a digest: the archive refers
+                    # to these bytes and no comparison can be made.  This is
+                    # recorded before ``seen`` skips the repeat, because ``seen``
+                    # exists to keep the *copy* path at one reference per name, not
+                    # to silence the doubt.
+                    if not normalised:
+                        problems.append(
+                            MediaReferenceProblem(
+                                name,
+                                "the reference carries no usable sha256, so the copy "
+                                "could not be verified against it",
+                            )
+                        )
                     if name in seen:
                         continue
                     seen.add(name)
@@ -1050,14 +1064,6 @@ def read_segment_references(
                             else 0,
                         )
                     )
-                    if not normalised:
-                        problems.append(
-                            MediaReferenceProblem(
-                                name,
-                                "the reference carries no usable sha256, so the copy "
-                                "could not be verified against it",
-                            )
-                        )
     except GZIP_ERRORS as exc:
         return (
             tuple(references),
@@ -1399,7 +1405,10 @@ def write_archive_media_index(
     try:
         if path.read_text(encoding="utf-8") == body:
             return
-    except OSError:
+    except (OSError, ValueError):
+        # A cache that cannot be read *or decoded* is unusable, so there is nothing
+        # to compare: the rebuilt index has to replace it, and a decoding failure
+        # escaping here would abort the run instead of doing that.
         pass
     tmp = path.with_name(f".{path.name}.tmp")
     try:
@@ -1425,13 +1434,16 @@ def scan_archive_media_index(
 ) -> ArchiveMediaIndex:
     """Read every archived segment not covered by *base* and merge its references.
 
-    This is the one expensive pass: it decompresses the archive.  A segment whose
-    body cannot be read, or which carries a reference problem that names no file
-    (an unparsable line, an unsafe path), is recorded in ``unreadable`` — its
-    references are unknown, so the caller removes nothing — and whatever
-    references were decoded before the error are still merged.  A name whose
-    reference carries no usable digest is recorded as ``opaque``, for the same
-    reason, whether or not another segment records a usable digest for that name.
+    This is the one expensive pass: it decompresses the archive, and it walks
+    *inventory* itself — the population this answer is over — rather than listing
+    the directory again.  A segment whose body cannot be read, or which carries a
+    reference problem that names no file (an unparsable line, an unsafe path), is
+    recorded in ``unreadable`` — its references are unknown, so the caller removes
+    nothing — and whatever references were decoded before the error are still
+    merged.  A name whose reference carries no usable digest is recorded as
+    ``opaque``, for the same reason, whether or not another segment records a
+    usable digest for that name, and whether or not it is the first reference to
+    that name in its own segment.
     """
     index = ArchiveMediaIndex()
     if base is not None:
@@ -1440,10 +1452,15 @@ def scan_archive_media_index(
         index.opaque = dict(base.opaque)
         index.unreadable = dict(base.unreadable)
         index.accepted = dict(base.accepted)
-    for path in archived_segments(archive):
-        stamp = inventory.get(path.name)
-        if stamp is None or index.segments.get(path.name) == stamp:
+    for segment_name in sorted(inventory):
+        stamp = inventory[segment_name]
+        if index.segments.get(segment_name) == stamp:
             continue
+        # The inventory is the population this answer is over, so it is also the
+        # list to read: a second directory pass here could fail and silently leave
+        # every inventoried segment unread — references unknown, but not recorded
+        # as doubt, which is exactly the answer that authorises a removal.
+        path = archive / segment_name
         _references, problems, digests, error = read_segment_references(path)
         for name, values in digests.items():
             index.references.setdefault(name, set()).update(values)
@@ -1457,10 +1474,10 @@ def scan_archive_media_index(
         # An unparsable line or an unsafe path leaves the segment's whole reference
         # set unknown — the opposite of the empty answer that authorises a removal.
         if error or unnamed:
-            index.unreadable[path.name] = error or "; ".join(unnamed)
+            index.unreadable[segment_name] = error or "; ".join(unnamed)
         else:
-            index.unreadable.pop(path.name, None)
-        index.segments[path.name] = stamp
+            index.unreadable.pop(segment_name, None)
+        index.segments[segment_name] = stamp
     return index
 
 

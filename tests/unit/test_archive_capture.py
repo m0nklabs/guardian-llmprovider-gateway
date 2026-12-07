@@ -3827,3 +3827,115 @@ def test_a_removal_a_newly_blocked_segment_protects_is_never_promised(
     assert first.is_file() and second.is_file(), "the preview and the run agree"
     assert segment.is_file()
     assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# The three follow-up findings on the same removal path
+#
+#   * the index pass must not depend on a second directory listing: the
+#     inventory it was handed is the population it owes an answer for;
+#   * a duplicate reference for one name inside one segment is doubt too —
+#     ``seen`` stops the copy path from repeating a name, not from recording
+#     that the second record cannot be compared;
+#   * a cache that cannot be decoded is an unusable cache, not an abort: the
+#     rebuilt index has to be able to replace it.
+#
+# All three end where the rest of them do: an unreadable record keeps the file.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_a_second_directory_pass_that_fails_still_reads_every_archived_segment(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The inventory is the list to answer for, not a second listing's opinion.
+
+    ``Path.iterdir`` calls ``os.scandir`` with a string while the inventory pass
+    hands over the path object, so this fails exactly the *second* pass over the
+    archive directory.
+    """
+    image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME)],
+        mtime=COLD,
+    )
+    real_scandir = os.scandir
+
+    def failing_second_listing(path, *args, **kwargs):
+        if isinstance(path, str) and pathlib.Path(path) == sandbox.dest:
+            raise OSError(5, "Input/output error")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "scandir", failing_second_listing)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    capsys.readouterr()
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the archived segment records these bytes: no removal"
+    assert segment.is_file()
+    assert reference_index(sandbox)["references"][ORPHAN_NAME] == [measured], (
+        "every inventoried segment was read, not skipped with the listing"
+    )
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+
+
+def test_a_same_segment_unusable_duplicate_is_doubt_too(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One segment, two records of one name: the unusable one is still doubt.
+
+    The copy path keeps only the first reference per name, so ``seen`` suppresses
+    the repeat — but the index has to learn that a record for this name cannot be
+    compared with the file on disk.
+    """
+    image, segment, _measured, _expected = orphan_fixture(sandbox, archived=False)
+    other = hashlib.sha256(b"some-other-bytes").hexdigest()
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [
+            reference_block(f"media/{ORPHAN_NAME}", other),
+            reference_block(f"media/{ORPHAN_NAME}", "not-a-sha256"),
+        ],
+        mtime=COLD,
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "an unusable record of this name keeps the file"
+    assert segment.is_file()
+    assert "an archived reference to this name cannot be compared" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert ORPHAN_NAME in reference_index(sandbox)["opaque"]
+
+
+def test_a_non_utf8_index_is_replaced_instead_of_aborting_the_run(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A cache that cannot be decoded is unusable, and the rebuild must replace it."""
+    image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME)],
+        mtime=COLD,
+    )
+    index_path = sandbox.dest / archive.MEDIA_REF_INDEX_NAME
+    index_path.write_bytes(b'\xff\xfe{"version": 1}\n')
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    capsys.readouterr()
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the archived segment records these bytes: no removal"
+    assert segment.is_file()
+    assert reference_index(sandbox)["references"][ORPHAN_NAME] == [measured], (
+        "the decoded-failure cache was replaced by the rebuilt index"
+    )
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
