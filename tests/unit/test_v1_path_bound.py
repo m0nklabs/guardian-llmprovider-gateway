@@ -30,7 +30,13 @@ import pytest
 from app.destination_policy import DestinationDenied
 from app.proxy import server
 
-BACKEND_URL = "http://localhost:11440"
+# The backend URL the handlers under test actually use: ``proxy.target`` from
+# ``config/global.settings.yaml``, read once by ``app/proxy/server.py`` and wired
+# into the gateway's routing module from that same constant. Never a second
+# literal here — ``http://127.0.0.1:11440`` and ``http://localhost:11440`` are
+# both legitimate deployments of this gateway, and neither may turn these tests
+# red. The assertion below still pins the exact URL, path included.
+BACKEND_URL = server.LLAMA_SERVER_URL
 
 
 # ── fakes ─────────────────────────────────────────────────────────────
@@ -69,7 +75,7 @@ class _FakeUpstreamResponse:
             "content-type": "text/event-stream" if stream else "application/json"
         }
         self.request = httpx.Request(
-            "POST", "http://127.0.0.1:11440/v1/chat/completions"
+            "POST", f"{BACKEND_URL}/v1/chat/completions"
         )
 
     async def aiter_lines(self):
