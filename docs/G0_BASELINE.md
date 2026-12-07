@@ -95,9 +95,9 @@ cd /home/flip/guardian-llmprovider-gateway          # deployment checkout (has t
 ./venv/bin/python scripts/g0_baseline_measure.py models --n 20
 
 # local chat, latency (20) and throughput (5)
-./venv/bin/python scripts/g0_baseline_measure.py chat --n 20 --model ai-kvm2-local/qwen/qwen3.8-27b-uncensored-ymq \
+./venv/bin/python scripts/g0_baseline_measure.py chat --n 20 --model aikvm3-local/qwen/qwen3.8-27b-uncensored-ymq \
     --max-tokens 32 --gap-ms 200
-./venv/bin/python scripts/g0_baseline_measure.py chat --n 5 --model ai-kvm2-local/qwen/qwen3.8-27b-uncensored-ymq \
+./venv/bin/python scripts/g0_baseline_measure.py chat --n 5 --model aikvm3-local/qwen/qwen3.8-27b-uncensored-ymq \
     --max-tokens 256 --prompt "Write the integers from 1 to 150 in ascending order, one per line, no other text."
 
 # one cloud route, latency (20) and throughput (5)
@@ -134,7 +134,7 @@ All samples were taken 2026-10-27 between 23:26 and 23:34 UTC.
 | # | Workload | Endpoint / model | n | p50 | p95 | min–max | tokens/s |
 |---|---|---|---|---|---|---|---|
 | M1 | Discovery | `GET /v1/models` | 20 | **260.10 ms** | **351.53 ms** | 251.67–358.51 ms | — (274 ids) |
-| M2 | Local chat, latency | `POST /v1/chat/completions`, `ai-kvm2-local/qwen/qwen3.8-27b-uncensored-ymq`, `max_tokens=32` | 20 | **1284.97 ms** | **1356.14 ms** | 1257.35–1360.68 ms | 24.78 |
+| M2 | Local chat, latency | `POST /v1/chat/completions`, `aikvm3-local/qwen/qwen3.8-27b-uncensored-ymq`, `max_tokens=32` | 20 | **1284.97 ms** | **1356.14 ms** | 1257.35–1360.68 ms | 24.78 |
 | M3 | Local cold start | same, first request from idle-unloaded state | 1 | — | — | **55 856.53 ms** | 0.57 |
 | M4 | Local chat, throughput | same, `max_tokens=256` | 5 | 5278.02 ms | 6059.41 ms | 5269.78–6059.41 ms | **33.03** (181 tok) |
 | M5 | Cloud chat, latency | `github-copilot/openai/gpt-6.1-sol`, `temperature=1`, `max_tokens=32` | 20 | **1467.37 ms** | **1841.59 ms** | 1355.61–1848.57 ms | 3.94 (6 tok) |
@@ -162,7 +162,7 @@ series is M2: **1285 ms p50 / 1356 ms p95** with a 131 ms spread, i.e. very
 stable for a 27B model on a busy box.
 
 The idle-unload setting that produced the cold state is
-`config/providers/ai-kvm2-local.settings.yaml:87` → `guardian.idle_unload_minutes: 5`;
+`config/providers/aikvm3-local.settings.yaml:87` → `guardian.idle_unload_minutes: 5`;
 the model self-unloads 5 minutes after the last request (observed again by the
 second queue probe at ~23:52, which found `llama-server` gone and therefore
 paid a fresh cold load).
@@ -293,7 +293,7 @@ records `request_id` + `queue_wait_ms` (`0`) instead of two nulls.
 | Local concurrency | `queue.max_concurrent` → **1** (`config/global.settings.yaml:41-44`) | 1 active + 1 waiting observed; a second local request never overlaps the first |
 | Queue wait ceiling | `queue.queue_timeout_seconds` → **300**, but `queue_timeout_enforced: false` (live status) | No enforced ceiling observed; release is disconnect-or-cancel. **Fixed 2026-10-28 by [#45](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/45)** (enforced, default `1800`); the row above stays as captured |
 | Queue history | `queue.history_ttl` → 300 s | 205 completed / 3 cancelled retained at probe time |
-| Model residency | `config/providers/ai-kvm2-local.settings.yaml:87` `idle_unload_minutes: 5` | Model absent when idle; cold load **55.9 s**; resident while used |
+| Model residency | `config/providers/aikvm3-local.settings.yaml:87` `idle_unload_minutes: 5` | Model absent when idle; cold load **55.9 s**; resident while used |
 | Backend slots | llama-server `total_slots: 4`, `-c 145000` | Guardian serialises to 1 under load, so 3 of 4 backend slots are unreachable through Guardian |
 | VRAM headroom | — | 752 MiB free on the 12 GiB card, 760 MiB on the 16 GiB card while resident |
 | Local generation | — | 33.03 tok/s (256-token replies), 24.78 tok/s end-to-end at 32 tokens |
@@ -503,7 +503,7 @@ Flake loops after the fix: **20/20 PASS** (named test) and **20/20 PASS**
 
 | Not measured | Reason |
 |---|---|
-| **Speech (TTS/STT) request through Guardian** | No local speech backend is up for `ai-kvm2-local` (`127.0.0.1:11450` has no listener). The only reachable speech host, `192.168.1.245:11450`, serves `/health` and `404`s the documented paths without credentials; issuing a real synthesis would be a POST to a live daemon, which the issue (and the G0-02 threat model) forbids. Blocked → owner needs an explicit "POST the speech daemon once" decision. |
+| **Speech (TTS/STT) request through Guardian** | No local speech backend is up for `aikvm3-local` (`127.0.0.1:11450` has no listener). The only reachable speech host, `192.168.1.245:11450`, serves `/health` and `404`s the documented paths without credentials; issuing a real synthesis would be a POST to a live daemon, which the issue (and the G0-02 threat model) forbids. Blocked → owner needs an explicit "POST the speech daemon once" decision. |
 | **STT** | `192.168.1.245:11451` is closed/filtered and nothing listens locally; no backend to call. |
 | **p95 under concurrency > 1, saturation, sustained load** | Would require generating load against the production service. The issue explicitly says not to; only the minimal observation (one queued second request, §2.4) was made. |
 | **A second local model (swap comparison)** | Requires swapping the model on the live daemon — forbidden. The model that was selected (`config/current_model.args`) is the one measured. |

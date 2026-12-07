@@ -53,19 +53,19 @@ def _restore_routing_globals():
 
 def test_failover_group_includes_managed_local_candidate():
     managed = SimpleNamespace(
-        name="ai-kvm2-local", enabled=True, is_configured=True, managed=True
+        name="aikvm3-local", enabled=True, is_configured=True, managed=True
     )
     windows = SimpleNamespace(
         name="14700k-local", enabled=True, is_configured=True, managed=False
     )
     group = SimpleNamespace(
         candidates=[
-            SimpleNamespace(provider="ai-kvm2-local", model="qwen3.5-9b"),
+            SimpleNamespace(provider="aikvm3-local", model="qwen3.5-9b"),
             SimpleNamespace(provider="14700k-local", model="windows/qwen3.5-9b"),
         ]
     )
     routing.init(
-        SimpleNamespace(_providers={"ai-kvm2-local": managed, "14700k-local": windows}),
+        SimpleNamespace(_providers={"aikvm3-local": managed, "14700k-local": windows}),
         None,  # cloud_catalog (not used for failover resolution)
         SimpleNamespace(get_group=lambda name: group),
         SimpleNamespace(order_candidates=lambda candidates: candidates),
@@ -83,7 +83,7 @@ def test_failover_group_includes_managed_local_candidate():
     )
     assert group_name == "qwen35"
     assert [(p.name, m) for p, m in attempts] == [
-        ("ai-kvm2-local", "qwen3.5-9b"),
+        ("aikvm3-local", "qwen3.5-9b"),
         ("14700k-local", "windows/qwen3.5-9b"),
     ]
 
@@ -92,19 +92,19 @@ def test_failover_group_skips_disabled_managed_candidate():
     """A disabled/unconfigured managed candidate is skipped like any other —
     it must not poison the group when the local provider is off."""
     managed = SimpleNamespace(
-        name="ai-kvm2-local", enabled=False, is_configured=True, managed=True
+        name="aikvm3-local", enabled=False, is_configured=True, managed=True
     )
     windows = SimpleNamespace(
         name="14700k-local", enabled=True, is_configured=True, managed=False
     )
     group = SimpleNamespace(
         candidates=[
-            SimpleNamespace(provider="ai-kvm2-local", model="qwen3.5-9b"),
+            SimpleNamespace(provider="aikvm3-local", model="qwen3.5-9b"),
             SimpleNamespace(provider="14700k-local", model="windows/qwen3.5-9b"),
         ]
     )
     routing.init(
-        SimpleNamespace(_providers={"ai-kvm2-local": managed, "14700k-local": windows}),
+        SimpleNamespace(_providers={"aikvm3-local": managed, "14700k-local": windows}),
         None,
         SimpleNamespace(get_group=lambda name: group),
         SimpleNamespace(order_candidates=lambda candidates: candidates),
@@ -139,7 +139,7 @@ def _patch_attempts(monkeypatch, attempts):
 async def test_managed_candidate_ensures_backend_before_forward(monkeypatch):
     """The managed local candidate triggers ensure_backend before its forward."""
     provider = SimpleNamespace(
-        name="ai-kvm2-local",
+        name="aikvm3-local",
         base_url="http://127.0.0.1:11440/v1",
         api_key=None,
         timeout_seconds=30,
@@ -189,7 +189,7 @@ async def test_ensure_failure_falls_through_to_next_candidate(monkeypatch):
     """A failed local ensure skips to the next candidate (cloud) — the response
     must come from the later attempt, not the failed local one."""
     managed = SimpleNamespace(
-        name="ai-kvm2-local",
+        name="aikvm3-local",
         base_url="http://127.0.0.1:11440/v1",
         api_key=None,
         timeout_seconds=30,
@@ -253,7 +253,7 @@ async def test_all_managed_candidates_failed_ensure_raises_503(monkeypatch):
     ensured surfaces 503 (model_load_failed) instead of a silent wrong-model
     forward."""
     managed = SimpleNamespace(
-        name="ai-kvm2-local",
+        name="aikvm3-local",
         base_url="http://127.0.0.1:11440/v1",
         api_key=None,
         timeout_seconds=30,

@@ -220,7 +220,7 @@ def test_provider_url_on_unapproved_loopback_port_rejected_at_config_load(policy
     assert errors[0][1].reason == dp.REASON_PORT_NOT_ALLOWED
 
     approved = {"enabled": True, "base_url": "http://127.0.0.1:11440/v1"}
-    assert dp.provider_destination_errors("ai-kvm2-local", approved, policy) == []
+    assert dp.provider_destination_errors("aikvm3-local", approved, policy) == []
 
 
 def test_provider_placeholder_host_rejected(policy):
@@ -769,7 +769,7 @@ def test_provider_registry_flags_an_unapproved_destination(tmp_path, monkeypatch
         "local: false\nenabled: true\nbase_url: http://192.168.1.99:11440/v1\n"
         "api_key: rogue-key\ncatalog_url: /models\n"
     )
-    (providers_dir / "ai-kvm2-local.settings.yaml").write_text(
+    (providers_dir / "aikvm3-local.settings.yaml").write_text(
         "local: true\nenabled: true\nbase_url: http://127.0.0.1:11440/v1\n"
         "management_url: http://127.0.0.1:11441\n"
     )
@@ -780,7 +780,7 @@ def test_provider_registry_flags_an_unapproved_destination(tmp_path, monkeypatch
     assert rogue.destination_error == dp.REASON_PRIVATE_NOT_APPROVED
     assert rogue.destination_error_field == "base_url"
 
-    local = registry._providers["ai-kvm2-local"]
+    local = registry._providers["aikvm3-local"]
     assert local.destination_error is None
     assert local.destination_error_field is None
 

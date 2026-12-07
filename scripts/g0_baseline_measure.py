@@ -16,7 +16,7 @@ Examples
 --------
     ./venv/bin/python scripts/g0_baseline_measure.py models --n 20
     ./venv/bin/python scripts/g0_baseline_measure.py chat --n 20 \
-        --model ai-kvm2-local/qwen/qwen3.8-27b-uncensored-ymq --max-tokens 32
+        --model aikvm3-local/qwen/qwen3.8-27b-uncensored-ymq --max-tokens 32
     ./venv/bin/python scripts/g0_baseline_measure.py chat --n 20 \
         --model github-copilot/openai/gpt-6.1-sol --max-tokens 32 --temperature 1
     ./venv/bin/python scripts/g0_baseline_measure.py queue
@@ -326,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd.set_defaults(model=None)
 
     queue = sub.add_parser("queue")
-    queue.add_argument("--model", default="ai-kvm2-local/qwen/qwen3.8-27b-uncensored-ymq")
+    queue.add_argument("--model", default="aikvm3-local/qwen/qwen3.8-27b-uncensored-ymq")
     queue.add_argument("--timeout", type=float, default=120.0, help="per-phase poll deadline in seconds")
 
     args = parser.parse_args(argv)

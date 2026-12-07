@@ -156,7 +156,7 @@ The caretaker reads **its own** registry:
 (verified), so `caretaker/config.py:47` falls back to
 `models.local.settings.yaml` relative to `/home/flip/caretaker-llamacpp` — a
 separate operator-owned draft copy, *"derived from guardian config/
-providers/ai-kvm2-local.settings.yaml on 2026-08-31"* (its header comment),
+providers/aikvm3-local.settings.yaml on 2026-08-31"* (its header comment),
 mirroring the guardian registry minus `brand:`-style keys. The caretaker
 builds the LIVE launch args from that copy (`caretaker/manager.py:433,472`).
 Guardian reads `config/providers/ai-node-local.settings.yaml` for routing,

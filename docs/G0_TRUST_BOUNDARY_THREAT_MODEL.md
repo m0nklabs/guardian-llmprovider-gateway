@@ -123,7 +123,7 @@ design in `AGENTS.md` ("TLS: nginx stream TLS preread multiplexes both
 | --- | --- |
 | Authenticates | **Nothing, in both directions.** Guardian sends no credential to the local backend, and `llama-server` was not started with `--api-key` (0 matches for `api-key` in `config/current_model.args`). |
 | Why no credential | `app/proxy/providers.py:692-701`: the `Authorization` header is *removed* for `managed` providers — "Managed (local) providers are keyless: llama-server serves `/v1/models` without an upstream api_key". |
-| Plaintext | Yes — plain HTTP on loopback (`base_url: http://127.0.0.1:11440/v1`, `config/providers/ai-kvm2-local.settings.yaml:8`; `OLLAMA_URL=http://127.0.0.1:11440` in the unit, and `proxy.target: http://localhost:11440` in `config/global.settings.yaml:20`). |
+| Plaintext | Yes — plain HTTP on loopback (`base_url: http://127.0.0.1:11440/v1`, `config/providers/aikvm3-local.settings.yaml:8`; `OLLAMA_URL=http://127.0.0.1:11440` in the unit, and `proxy.target: http://localhost:11440` in `config/global.settings.yaml:20`). |
 | Reachable if compromised | **[judgement]** Anything that can open a socket to `127.0.0.1:11440` — any process or user on the host — gets unauthenticated inference and llama-server's own admin endpoints, bypassing Guardian's queue, policy, capture and key model entirely. This is the top bypass (§3 B-01). |
 | Anchor | `scripts/start_llama.sh:40` (`--host 127.0.0.1 --port 11440`); live `config/current_model.args` line 1. |
 
@@ -132,7 +132,7 @@ design in `AGENTS.md` ("TLS: nginx stream TLS preread multiplexes both
 | Property | Value |
 | --- | --- |
 | Authenticates | `Authorization: Bearer ${CARETAKER_KEY}` on all three control endpoints. Anchor: `app/gateway/caretaker_client.py:14-17` (`POST /ensure`, `POST /unload`, `GET /status`), key resolution `:449` (env-only, `CARETAKER_KEY`, **no YAML fallback**), verdict confirmed live: `curl http://127.0.0.1:11441/status` without a key → `401`. |
-| Plaintext | Yes — plain HTTP on loopback. `management_url: http://127.0.0.1:11441` (`config/providers/ai-kvm2-local.settings.yaml:9`). The client *refuses* to send the key over cleartext to a non-loopback, non-own-host URL: `caretaker_client.py:455-459`. |
+| Plaintext | Yes — plain HTTP on loopback. `management_url: http://127.0.0.1:11441` (`config/providers/aikvm3-local.settings.yaml:9`). The client *refuses* to send the key over cleartext to a non-loopback, non-own-host URL: `caretaker_client.py:455-459`. |
 | Reachable if compromised | **[judgement]** Possession of `CARETAKER_KEY` permits lifecycle control of the shared GPU: load/switch/unload any registered model, i.e. denial of service against every Guardian client and VRAM eviction of co-tenant workloads. The control API does not expose prompt data. A compromised caretaker **process**, however, runs as `flip` — the same Unix user as Guardian (`User=flip` in both units, verified live via `ps -o user`) — so it can also read Guardian's credentials and capture data that `flip` can read; it is not confined to the control API. |
 | Anchor | `caretaker_client.py:449,455-459`; unit `caretaker-llamacpp.service` (`EnvironmentFile=/etc/caretaker/caretaker.env`, `User=flip`). |
 

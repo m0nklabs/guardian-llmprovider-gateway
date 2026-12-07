@@ -325,7 +325,7 @@ failover_groups:
   qwen35:
     candidates:
       - {provider: 14700k-local, model: windows/qwen3.5-9b}
-      - {provider: ai-kvm2-local, model: qwen3.5-9b}
+      - {provider: aikvm3-local, model: qwen3.5-9b}
 
   # Operator request 2026-09-23: Huihui-Qwen3.5-9B-abliterated (Q4_K_M) on both
   # LAN GPU hosts, kvm2 FIRST (explicit operator order — the local ensure model-
@@ -333,7 +333,7 @@ failover_groups:
   # when kvm2 is busy (own workload loaded / capacity).
   qwen35-abliterated:
     candidates:
-      - {provider: ai-kvm2-local, model: Huihui-Qwen3.5-9B-abliterated}
+      - {provider: aikvm3-local, model: Huihui-Qwen3.5-9B-abliterated}
       - {provider: 14700k-local, model: windows/Huihui-Qwen3.5-9B-abliterated}
 
   free:
@@ -371,7 +371,7 @@ tts:
   # file; the order below is the failover order (first = primary).
   providers:
     - 14700k-local
-    - ai-kvm2-local
+    - aikvm3-local
 
 # Privilege scopes (G1-01, docs/decisions/G1-01-privilege-scopes.md).
 # Keys declare their scopes in config/guardian.keys.yaml:

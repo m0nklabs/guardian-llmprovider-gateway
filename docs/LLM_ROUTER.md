@@ -318,7 +318,7 @@ backend actually serves the requested model — llama-server ignores the request
 model name and otherwise silently serves whatever happens to be loaded (the
 2026-09-01 mismatch incident class):
 
-- **Managed candidates** (the gateway's own llama-server, e.g. `ai-kvm2-local`):
+- **Managed candidates** (the gateway's own llama-server, e.g. `aikvm3-local`):
   the local caretaker lifecycle runs first (`ensure_backend`, idempotent).
 - **Passive candidates whose provider declares `management_url`** (e.g.
   `14700k-local`, the Windows NSSM caretaker): Guardian remote-ensures the model

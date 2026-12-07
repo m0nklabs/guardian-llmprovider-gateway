@@ -128,10 +128,10 @@ set — nothing broader.
 
 | Destination | Provider / owner | Field(s) | Transport | Credential |
 | --- | --- | --- | --- | --- |
-| `127.0.0.1:11440` | `ai-kvm2-local` | `base_url` (`/v1`) | http (loopback) | none (managed, keyless) |
+| `127.0.0.1:11440` | `aikvm3-local` | `base_url` (`/v1`) | http (loopback) | none (managed, keyless) |
 | `localhost:11440` | proxy | `proxy.target` → `/props`, `/health`, slot state | http (loopback) | none |
-| `127.0.0.1:11441` | `ai-kvm2-local` | `management_url` (`/ensure`, `/unload`, `/status`) | http (loopback) | `CARETAKER_KEY` |
-| `127.0.0.1:11450` | `ai-kvm2-local` | `tts_url` (`/tts`), `management_url` (`/tts/ensure`) | http (loopback) | `CARETAKER_KEY` |
+| `127.0.0.1:11441` | `aikvm3-local` | `management_url` (`/ensure`, `/unload`, `/status`) | http (loopback) | `CARETAKER_KEY` |
+| `127.0.0.1:11450` | `aikvm3-local` | `tts_url` (`/tts`), `management_url` (`/tts/ensure`) | http (loopback) | `CARETAKER_KEY` |
 | `127.0.0.1:4000` | `github-copilot` | `base_url` (Copilot bridge) | http (loopback) | `${GITHUB_API_KEY}` |
 | `127.0.0.1:4141` | Copilot bridge app | `github-copilot-bridge.settings.yaml: upstream_url` | http (loopback) | `COPILOT_GATEWAY_KEY` |
 | `127.0.0.1:8188` | services | `services.comfyui_url` (`/free`) | http (loopback) | none |

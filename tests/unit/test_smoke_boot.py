@@ -74,7 +74,7 @@ def fake_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     (root / "config" / "global.settings.yaml").write_text("proxy:\n  port: 11434\n")
     (root / "config" / "github-copilot-bridge.settings.yaml").write_text("{}\n")
     (root / "config" / "guardian.keys.yaml").write_text("flip_secret: {name: live}\n")
-    (root / "config" / "providers" / "ai-kvm2-local.settings.yaml").write_text("{}\n")
+    (root / "config" / "providers" / "aikvm3-local.settings.yaml").write_text("{}\n")
     (root / "config" / "providers" / "openrouter.settings.yaml").write_text("{}\n")
     return root
 
@@ -220,7 +220,7 @@ def test_make_temp_root_builds_subdirs_and_copies_config(fake_repo, tmp_path):
         assert sorted(copied) == [
             "github-copilot-bridge.settings.yaml",
             "global.settings.yaml",
-            "providers/ai-kvm2-local.settings.yaml",
+            "providers/aikvm3-local.settings.yaml",
             "providers/openrouter.settings.yaml",
         ]
         assert (root / "config" / "global.settings.yaml").read_text().startswith("proxy:")
