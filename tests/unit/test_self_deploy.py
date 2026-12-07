@@ -1,0 +1,817 @@
+"""Tests for ``scripts/self_deploy.py``.
+
+Two kinds of coverage, split on purpose:
+
+* **Decision logic against real git.**  Every refusal case (dirty deployment
+  code, wrong commit, no fast-forward, a local change the merge would clobber,
+  a pending transient unit, a foreign tree, a red gate, a moved ``origin/main``)
+  runs in a throwaway repository under ``tmp_path`` with a bare ``origin``.
+  Nothing about git is mocked.
+* **The external world.**  ``systemd``, ``sudo``, the gate's *execution* and
+  the post-restart verifier are faked by one command runner that delegates
+  every other command to the real subprocess runner.  The transient unit's
+  command line is asserted argument by argument.
+
+A green run here does **not** prove that a real restart works; it proves that
+the tool refuses the unsafe cases and constructs the detached command it claims
+to construct.  The real restart is exercised only by the transient unit itself,
+whose outcome lands in the state file and the journal.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "self_deploy.py"
+
+_SPEC = importlib.util.spec_from_file_location("self_deploy", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+tool = importlib.util.module_from_spec(_SPEC)
+sys.modules.setdefault("self_deploy", tool)
+_SPEC.loader.exec_module(tool)
+
+UNIT = "guardian-llmprovider-gateway"
+
+
+# ── Throwaway repositories ─────────────────────────────────────────────
+
+#: A hermetic git environment: the host's signing/hook/default-branch config
+#: must not leak into the fixtures (or into the tool's inherited subprocesses).
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "Self Deploy Test",
+    "GIT_AUTHOR_EMAIL": "self-deploy@example.invalid",
+    "GIT_COMMITTER_NAME": "Self Deploy Test",
+    "GIT_COMMITTER_EMAIL": "self-deploy@example.invalid",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+@pytest.fixture(autouse=True)
+def hermetic_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The module's own git subprocesses must inherit the hermetic config too."""
+    for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TERMINAL_PROMPT"):
+        monkeypatch.setenv(key, _GIT_ENV[key])
+
+
+def git(cwd: pathlib.Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, env=_GIT_ENV, check=False
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr}"
+    return proc.stdout.strip()
+
+
+def commit(work: pathlib.Path, message: str) -> str:
+    git(work, "add", "-A")
+    git(work, "commit", "-m", message)
+    return git(work, "rev-parse", "HEAD")
+
+
+CONFIG_BASE = """\
+proxy:
+  port: 11434
+queue:
+  max_concurrent: 1
+"""
+
+CONFIG_DELTA = """\
+proxy:
+  port: 11434
+queue:
+  max_concurrent: 2
+"""
+
+
+@dataclasses.dataclass
+class Deployment:
+    work: pathlib.Path
+    seed: pathlib.Path
+    origin: pathlib.Path
+    base: str
+    target: str
+
+
+def make_deployment(
+    tmp_path: pathlib.Path,
+    *,
+    advance: tuple[str, ...] = ("app/merged.py",),
+    delta_path: str = "config/global.settings.yaml",
+    delta_text: str = CONFIG_DELTA,
+) -> Deployment:
+    """The live shape: a clean clone one commit behind ``origin/main`` plus a delta."""
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+
+    seed = tmp_path / "seed"
+    git(tmp_path, "init", "-b", "main", str(seed))
+    (seed / ".gitignore").write_text("data/\nvenv/\n")
+    (seed / "app").mkdir()
+    (seed / "app" / "__init__.py").write_text("")
+    (seed / "app" / "main.py").write_text("VALUE = 1\n")
+    (seed / "config").mkdir()
+    (seed / "config" / "global.settings.yaml").write_text(CONFIG_BASE)
+    (seed / "README.md").write_text("# deploy fixture\n")
+    (seed / "scripts").mkdir()
+    shutil.copy2(REPO / "scripts" / "self_deploy.py", seed / "scripts" / "self_deploy.py")
+    shutil.copy2(
+        REPO / "scripts" / "pre_restart_check.py",
+        seed / "scripts" / "pre_restart_check.py",
+    )
+    # The verifier is a stub here: the fake runner intercepts execution, and
+    # only its presence in the deployed tree is under test.
+    (seed / "scripts" / "verify_post_restart.py").write_text('"""test stub"""\n')
+    commit(seed, "initial")
+    git(seed, "remote", "add", "origin", str(origin))
+    git(seed, "push", "-u", "origin", "main")
+
+    work = tmp_path / "work"
+    git(tmp_path, "clone", str(origin), str(work))
+    base = git(work, "rev-parse", "HEAD")
+
+    for path in advance:
+        target_file = seed / path
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(f"# merged {path}\n")
+    commit(seed, "merged change")
+    git(seed, "push", "origin", "main")
+    git(work, "fetch", "origin")
+    target = git(work, "rev-parse", "origin/main")
+
+    if delta_path:
+        delta_file = work / delta_path
+        delta_file.parent.mkdir(parents=True, exist_ok=True)
+        delta_file.write_text(delta_text)
+
+    return Deployment(work=work, seed=seed, origin=origin, base=base, target=target)
+
+
+def advance_origin(seed: pathlib.Path, work: pathlib.Path, path: str = "app/later.py") -> str:
+    """Move ``origin/main`` while a gate is running, and update the work clone."""
+    target_file = seed / path
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text("# moved during the gate\n")
+    moved = commit(seed, "moved during the gate")
+    git(seed, "push", "origin", "main")
+    git(work, "fetch", "origin")
+    return moved
+
+
+class FakeWorld:
+    """Fake only the outside world: systemd, sudo, gate execution, health.
+
+    Every unrecognised command (all git calls) is delegated to the real
+    subprocess runner, so the fixtures above are exercised for real.
+    """
+
+    def __init__(
+        self,
+        deployment: Deployment,
+        *,
+        gate_rc: int = 0,
+        schedule_rc: int = 0,
+        restart_rcs: list[int] | None = None,
+        health_rcs: list[int] | None = None,
+        deployed_root: pathlib.Path | None = None,
+        transient_active: str = "inactive",
+        transient_load: str = "not-found",
+        after_gate=None,
+    ) -> None:
+        self.deployment = deployment
+        self.gate_rc = gate_rc
+        self.schedule_rc = schedule_rc
+        self.restart_rcs = list(restart_rcs or [])
+        self.health_rcs = list(health_rcs or [])
+        self.deployed_root = deployed_root or deployment.work
+        self.transient_active = transient_active
+        self.transient_load = transient_load
+        self.after_gate = after_gate
+        self.gate_calls: list[list[str]] = []
+        self.health_calls: list[list[str]] = []
+        self.schedule_calls: list[list[str]] = []
+        self.restart_calls: list[list[str]] = []
+        self.show_calls: list[tuple[str, str]] = []
+
+    # systemd ──────────────────────────────────────────────────────────
+    def _show(self, argv: list[str]) -> str:
+        prop = argv[argv.index("-p") + 1]
+        name = argv[-1]
+        self.show_calls.append((prop, name))
+        if name == UNIT:
+            return {
+                "LoadState": "loaded",
+                "WorkingDirectory": str(self.deployed_root),
+                "ActiveState": "active",
+            }.get(prop, "")
+        if prop == "ActiveState":
+            return self.transient_active
+        if prop == "LoadState":
+            return self.transient_load
+        return ""
+
+    def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+        argv = [str(part) for part in argv]
+
+        if argv[0] == "systemctl":
+            return tool.CommandResult(tuple(argv), 0, self._show(argv), "")
+
+        if argv[0] == "sudo":
+            if "systemd-run" in argv:
+                self.schedule_calls.append(argv)
+                return tool.CommandResult(tuple(argv), self.schedule_rc, "", "")
+            if "systemctl" in argv and "restart" in argv:
+                self.restart_calls.append(argv)
+                code = self.restart_rcs.pop(0) if self.restart_rcs else 0
+                return tool.CommandResult(tuple(argv), code, "", "" if code == 0 else "restart failed")
+            return tool.CommandResult(tuple(argv), 0, "", "")
+
+        if any(part.endswith("pre_restart_check.py") for part in argv):
+            self.gate_calls.append(argv)
+            if self.after_gate is not None:
+                self.after_gate()
+            return tool.CommandResult(tuple(argv), self.gate_rc, "gate output\n", "")
+
+        if any(part.endswith("verify_post_restart.py") for part in argv):
+            self.health_calls.append(argv)
+            code = self.health_rcs.pop(0) if self.health_rcs else 0
+            document = {
+                "checks": [{"name": "service", "status": "PASS" if code == 0 else "FAIL"}],
+                "deployed_commit": {"sha": self.deployment.target},
+            }
+            return tool.CommandResult(tuple(argv), code, json.dumps(document), "")
+
+        return tool.run_command(argv, cwd=cwd, timeout=timeout, env=env)
+
+
+def run_main(args: list[str], world: FakeWorld) -> int:
+    return tool.main(args, run=world, sleep=lambda _seconds: None)
+
+
+def state_path(deployment: Deployment) -> pathlib.Path:
+    return deployment.work / "data" / "self-deploy" / "state.json"
+
+
+def load_state(deployment: Deployment) -> dict:
+    return json.loads(state_path(deployment).read_text())
+
+
+# ── Command construction ──────────────────────────────────────────────
+
+
+def make_plan(deployment: Deployment, **overrides) -> tool.DeployPlan:
+    values = dict(
+        repo=deployment.work,
+        unit=UNIT,
+        transient_unit="guardian-self-deploy",
+        previous=deployment.base,
+        target=deployment.target,
+        origin_main=deployment.target,
+        branch="main",
+        run_id="20261207T101500123456Z-abcdef123456-deadbeef",
+        delay_s=5,
+        health_attempts=6,
+        health_interval_s=5,
+        python="/deployed/venv/bin/python",
+        script=deployment.work / "scripts" / "self_deploy.py",
+        gate_script=deployment.work / "scripts" / "pre_restart_check.py",
+        verifier=deployment.work / "scripts" / "verify_post_restart.py",
+        state_path=deployment.work / "data" / "self-deploy" / "state.json",
+        patch_path=deployment.work / "data" / "self-deploy" / "local-delta.patch",
+        gate_log=deployment.work / "data" / "self-deploy" / "gate.log",
+        user="flip",
+        group="flip",
+    )
+    values.update(overrides)
+    return tool.DeployPlan(**values)
+
+
+def test_transient_argv_is_a_detached_timer_with_the_full_worker_pin(tmp_path):
+    deployment = make_deployment(tmp_path)
+    plan = make_plan(deployment)
+    argv = tool.build_transient_argv(plan)
+
+    assert argv[:3] == ["sudo", "-n", "systemd-run"]
+    assert "--unit=guardian-self-deploy" in argv
+    assert "--on-active=+5s" in argv
+    assert "--collect" in argv
+    assert "--uid=flip" in argv and "--gid=flip" in argv
+    assert f"--working-directory={deployment.work}" in argv
+
+    execute_at = argv.index("execute")
+    worker = argv[execute_at:]
+    assert worker == [
+        "execute",
+        "--repo",
+        str(deployment.work),
+        "--unit",
+        UNIT,
+        "--state-file",
+        str(plan.state_path),
+        "--run-id",
+        plan.run_id,
+        "--previous",
+        deployment.base,
+        "--target",
+        deployment.target,
+        "--patch",
+        str(plan.patch_path),
+        "--health-attempts",
+        "6",
+        "--health-interval",
+        "5",
+        "--python",
+        "/deployed/venv/bin/python",
+    ]
+    # The command is an argv list; nothing is handed to a shell.
+    assert all(isinstance(part, str) for part in argv)
+    assert ";" not in " ".join(argv) and "&&" not in " ".join(argv)
+
+
+def test_gate_command_runs_the_gate_in_the_deployed_tree_and_pins_the_target(tmp_path):
+    deployment = make_deployment(tmp_path)
+    argv = tool.build_gate_argv(deployment.work, "/deployed/venv/bin/python", deployment.target)
+    assert argv == [
+        "/deployed/venv/bin/python",
+        str(deployment.work / "scripts" / "pre_restart_check.py"),
+        "--expect-head",
+        deployment.target,
+    ]
+
+
+def test_health_command_uses_the_post_restart_verifier_not_a_parallel_check(tmp_path):
+    deployment = make_deployment(tmp_path)
+    argv = tool.build_health_argv(deployment.work, "/deployed/venv/bin/python", UNIT)
+    assert argv == [
+        "/deployed/venv/bin/python",
+        str(deployment.work / "scripts" / "verify_post_restart.py"),
+        "--json",
+        "--unit",
+        UNIT,
+    ]
+
+
+def test_restart_command_is_non_interactive_sudo_not_an_inline_shell(tmp_path):
+    argv = tool.build_restart_argv(UNIT)
+    assert argv == ["sudo", "-n", "systemctl", "restart", UNIT]
+
+
+# ── Refusals: real git, faked systemd only ───────────────────────────
+
+
+def test_refuses_when_app_or_scripts_is_dirty(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    (deployment.work / "app" / "main.py").write_text("VALUE = 2\n")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [dirty_deployment_code]" in capsys.readouterr().err
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert not state_path(deployment).exists()
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_untracked_files_under_scripts(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    (deployment.work / "scripts" / "sneaky.py").write_text("# untracked\n")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [dirty_deployment_code]" in capsys.readouterr().err
+    assert world.gate_calls == []
+
+
+def test_refuses_a_commit_that_is_not_the_origin_main_tip(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment)
+
+    code = run_main(
+        ["run", "--repo", str(deployment.work), "--commit", deployment.base], world
+    )
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [origin_main_mismatch]" in capsys.readouterr().err
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_when_head_is_not_an_ancestor_of_main(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    (deployment.work / "app" / "main.py").write_text("VALUE = 99\n")
+    commit(deployment.work, "local unpushed work")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [not_a_fast_forward]" in capsys.readouterr().err
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_when_the_fast_forward_would_clobber_a_local_change(tmp_path, capsys):
+    deployment = make_deployment(tmp_path, advance=("README.md",), delta_path="README.md")
+    (deployment.work / "README.md").write_text("# local operator edit\n")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [local_changes_would_be_overwritten]" in error
+    assert "README.md" in error
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_to_deploy_when_head_is_already_the_target(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    git(deployment.work, "merge", "--ff-only", deployment.target)
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [already_at_target]" in capsys.readouterr().err
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_when_a_transient_deploy_is_still_pending(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment, transient_active="active")
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_PENDING
+    assert "REFUSED [deploy_pending]" in capsys.readouterr().err
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_a_stale_transient_unit_with_the_reset_hint(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment, transient_active="inactive", transient_load="loaded")
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [transient_unit_stale]" in error
+    assert "reset-failed" in error
+    assert world.schedule_calls == []
+
+
+def test_refuses_from_a_worktree_that_is_not_the_deployed_tree(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    world = FakeWorld(deployment, deployed_root=elsewhere)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [not_deployment_tree]" in error
+    assert str(elsewhere) in error and str(deployment.work) in error
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_when_non_interactive_sudo_is_unavailable(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+
+    class NoSudo(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[:3] == ["sudo", "-n", "true"]:
+                return tool.CommandResult(tuple(argv), 1, "", "a password is required")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = NoSudo(deployment)
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [sudo_unavailable]" in capsys.readouterr().err
+    assert world.schedule_calls == []
+
+
+# ── The successful path and its rollback ─────────────────────────────
+
+
+def test_run_fast_forwards_gates_and_schedules_the_detached_unit(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_OK
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert len(world.gate_calls) == 1
+    gate_argv = world.gate_calls[0]
+    assert gate_argv[-2:] == ["--expect-head", deployment.target]
+    assert len(world.schedule_calls) == 1
+    scheduled = world.schedule_calls[0]
+    assert "--on-active=+5s" in scheduled
+    assert "--unit=guardian-self-deploy" in scheduled
+    assert "execute" in scheduled
+    assert scheduled[scheduled.index("--previous") + 1] == deployment.base
+    assert scheduled[scheduled.index("--target") + 1] == deployment.target
+
+    document = load_state(deployment)
+    record = document["runs"][-1]
+    assert record["status"] == "scheduled"
+    assert record["gate"]["exit_code"] == 0 and record["gate"]["passed"] is True
+    assert record["local_delta"]["bytes"] > 0
+    assert pathlib.Path(record["local_delta"]["path"]).is_file()
+    assert stat.S_IMODE(pathlib.Path(record["local_delta"]["path"]).stat().st_mode) == 0o600
+    assert stat.S_IMODE(state_path(deployment).stat().st_mode) == 0o600
+    output = capsys.readouterr().out
+    assert "SCHEDULED" in output and "Plan (nothing has changed yet)" in output
+
+
+def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [gate_failed]" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "gate_failed"
+    assert record["gate"]["exit_code"] == 1
+    assert record["rollback"]["head"] == deployment.base
+    assert record["rollback"]["patch_applied"] is True
+
+
+def test_origin_main_moving_during_the_gate_stops_the_schedule(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+
+    def move_main() -> None:
+        advance_origin(deployment.seed, deployment.work)
+
+    world = FakeWorld(deployment, after_gate=move_main)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [origin_main_moved]" in capsys.readouterr().err
+    assert world.schedule_calls == []
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "origin_main_moved"
+    assert record["origin_main_now"] != deployment.target
+
+
+def test_schedule_failure_rolls_the_checkout_back_and_never_restarts(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment, schedule_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_ERROR
+    assert "ERROR: systemd-run refused" in capsys.readouterr().err
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "schedule_failed"
+    assert world.restart_calls == []
+
+
+def test_dry_run_is_write_free_and_prints_the_detached_command(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work), "--dry-run"], world)
+
+    assert code == tool.EXIT_OK
+    output = capsys.readouterr().out
+    assert "DRY RUN" in output
+    assert "--on-active=+5s" in output and "execute" in output
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.gate_calls == [] and world.schedule_calls == []
+    assert not state_path(deployment).exists()
+    assert not (deployment.work / "data").exists()
+
+
+# ── Preflight ─────────────────────────────────────────────────────────
+
+
+def test_preflight_runs_the_gate_on_the_deployable_tree(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    git(deployment.work, "merge", "--ff-only", deployment.target)
+    world = FakeWorld(deployment)
+
+    code = run_main(["preflight", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_OK
+    assert len(world.gate_calls) == 1
+    assert "preflight: OK" in capsys.readouterr().out
+
+
+def test_preflight_reports_a_red_gate_without_scheduling(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    git(deployment.work, "merge", "--ff-only", deployment.target)
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["preflight", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "gate failed" in capsys.readouterr().out
+    assert world.schedule_calls == []
+
+
+def test_preflight_refuses_to_grade_a_tree_that_is_not_on_main(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment)
+
+    code = run_main(["preflight", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [not_on_origin_main]" in capsys.readouterr().err
+    assert world.gate_calls == []
+
+
+def test_preflight_refuses_a_foreign_tree_before_running_the_gate(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    world = FakeWorld(deployment, deployed_root=elsewhere)
+
+    code = run_main(["preflight", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [not_deployment_tree]" in capsys.readouterr().err
+    assert world.gate_calls == []
+
+
+# ── The detached worker ──────────────────────────────────────────────
+
+
+def scheduled_execute_argv(deployment: Deployment) -> list[str]:
+    world = FakeWorld(deployment)
+    assert run_main(["run", "--repo", str(deployment.work)], world) == tool.EXIT_OK
+    argv = world.schedule_calls[0]
+    return argv[argv.index("execute") :]
+
+
+def test_worker_deploys_when_the_health_check_passes(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    world = FakeWorld(deployment, restart_rcs=[0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_OK
+    assert len(world.restart_calls) == 1
+    assert world.restart_calls[0][-1] == UNIT
+    assert len(world.health_calls) == 1
+    assert world.health_calls[0][-2:] == ["--unit", UNIT]
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "deployed"
+    assert record["execution"]["failed_stage"] is None
+    assert record["execution"]["first_health"]["ok"] is True
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert "deployed:" in capsys.readouterr().out
+
+
+def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    # The scheduled argv carries the default 6 attempts; the last occurrence wins.
+    execute_argv = execute_argv + ["--health-attempts", "2", "--health-interval", "0"]
+    world = FakeWorld(deployment, restart_rcs=[0, 0], health_rcs=[1, 1, 0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_OK
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert len(world.restart_calls) == 2
+    assert len(world.health_calls) == 3
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rolled_back"
+    assert record["execution"]["failed_stage"] == "health_failed"
+    assert record["execution"]["rollback"]["head"] == deployment.base
+    assert record["execution"]["rollback"]["patch_applied"] is True
+    assert record["execution"]["rollback_health"]["ok"] is True
+    assert "rolled_back" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_restart_a_tree_that_is_not_on_the_gated_commit(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    git(deployment.work, "reset", "--hard", deployment.base)
+    world = FakeWorld(deployment, restart_rcs=[0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == [] and world.health_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "head_check"
+    assert "refusing to restart" in capsys.readouterr().out
+
+
+def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal(
+    tmp_path, capsys
+):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    world = FakeWorld(deployment, restart_rcs=[0, 1], health_rcs=[1, 1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    assert record["execution"]["rollback"]["head"] == deployment.base
+    assert record["execution"]["rollback_restart"]["returncode"] == 1
+    assert "rollback_failed" in capsys.readouterr().out
+
+
+# ── Status ───────────────────────────────────────────────────────────
+
+
+def test_status_reports_the_planned_run_and_its_unrecorded_outcome(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = FakeWorld(deployment)
+    assert run_main(["run", "--repo", str(deployment.work)], world) == tool.EXIT_OK
+    capsys.readouterr()
+
+    code = run_main(["status", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_OK
+    output = capsys.readouterr().out
+    assert "scheduled" in output
+    assert "outcome not recorded" in output
+    assert deployment.target[:12] in output
+
+
+def test_status_json_is_machine_readable_and_records_the_execution(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    assert run_main(execute_argv, FakeWorld(deployment, health_rcs=[0])) == tool.EXIT_OK
+    capsys.readouterr()
+
+    code = run_main(["status", "--repo", str(deployment.work), "--json"], FakeWorld(deployment))
+
+    assert code == tool.EXIT_OK
+    document = json.loads(capsys.readouterr().out)
+    record = document["runs"][-1]
+    assert record["status"] == "deployed"
+    assert record["target_commit"] == deployment.target
+    assert record["execution"]["first_health"]["ok"] is True
+
+
+def test_status_without_state_is_not_an_error(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    code = run_main(["status", "--repo", str(deployment.work)], FakeWorld(deployment))
+    assert code == tool.EXIT_OK
+    assert "no deploy has been planned" in capsys.readouterr().out
+
+
+def test_state_history_is_bounded(tmp_path):
+    deployment = make_deployment(tmp_path)
+    store = tool.StateStore(state_path(deployment))
+    for index in range(tool.HISTORY_LIMIT + 5):
+        store.append({"run_id": f"run-{index}", "status": "planned"})
+    document = store.load()
+    assert len(document["runs"]) == tool.HISTORY_LIMIT
+    assert document["runs"][-1]["run_id"] == f"run-{tool.HISTORY_LIMIT + 4}"
+
+
+def test_refuses_when_the_fast_forward_would_overwrite_an_untracked_file(tmp_path, capsys):
+    deployment = make_deployment(tmp_path, advance=("docs/new.md",), delta_path="")
+    (deployment.work / "docs").mkdir(exist_ok=True)
+    (deployment.work / "docs" / "new.md").write_text("# untracked operator file\n")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [untracked_would_be_overwritten]" in error
+    assert "docs/new.md" in error
+    assert world.gate_calls == [] and world.schedule_calls == []
