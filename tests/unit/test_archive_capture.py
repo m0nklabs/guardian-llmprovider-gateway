@@ -3851,9 +3851,10 @@ def test_a_second_directory_pass_that_fails_still_reads_every_archived_segment(
 ) -> None:
     """The inventory is the list to answer for, not a second listing's opinion.
 
-    ``Path.iterdir`` calls ``os.scandir`` with a string while the inventory pass
-    hands over the path object, so this fails exactly the *second* pass over the
-    archive directory.
+    ``Path.iterdir`` itself is patched, so the regression does not depend on which
+    ``os.*`` call this CPython's ``iterdir`` happens to use (``os.scandir`` on 3.14,
+    ``os.listdir`` on 3.12 and earlier): the *second* pass over the archive
+    directory fails on every version this repo runs.
     """
     image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
     make_media_segment(
@@ -3862,14 +3863,14 @@ def test_a_second_directory_pass_that_fails_still_reads_every_archived_segment(
         [media_block(sandbox.source, ORPHAN_NAME)],
         mtime=COLD,
     )
-    real_scandir = os.scandir
+    real_iterdir = pathlib.Path.iterdir
 
-    def failing_second_listing(path, *args, **kwargs):
-        if isinstance(path, str) and pathlib.Path(path) == sandbox.dest:
+    def failing_second_listing(path):
+        if pathlib.Path(path) == sandbox.dest:
             raise OSError(5, "Input/output error")
-        return real_scandir(path, *args, **kwargs)
+        return real_iterdir(path)
 
-    monkeypatch.setattr(archive.os, "scandir", failing_second_listing)
+    monkeypatch.setattr(archive.pathlib.Path, "iterdir", failing_second_listing)
 
     code = sandbox.archiver(remove_orphan_media=True).run()
     capsys.readouterr()
@@ -3939,3 +3940,42 @@ def test_a_non_utf8_index_is_replaced_instead_of_aborting_the_run(
         "the decoded-failure cache was replaced by the rebuilt index"
     )
     assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+
+
+def test_an_archive_target_that_cannot_be_inspected_keeps_the_candidate(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Absent and un-inspectable are different answers, and only absence is safe.
+
+    A file at ``<archive>/media/<name>`` that cannot be ``lstat``-ed may hold
+    exactly these bytes.  Treating it as absent authorises the removal without ever
+    establishing whether it does, so the candidate has to stay.
+    """
+    image, segment, measured, _expected = orphan_fixture(sandbox, archived=False)
+    assert measured  # the bytes the frozen segment no longer records
+    media_root = sandbox.dest / "media"
+    media_root.mkdir(parents=True, exist_ok=True)
+    (media_root / ORPHAN_NAME).write_bytes(image.read_bytes())
+    real_lstat = os.lstat
+
+    def failing_archive_lstat(path, *args, **kwargs):
+        candidate = pathlib.Path(path)
+        if candidate.parent == media_root and candidate.name == ORPHAN_NAME:
+            raise PermissionError(13, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "lstat", failing_archive_lstat)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "the archive target may hold these bytes: no removal"
+    assert segment.is_file(), "and the segment that names the file stays with it"
+    assert "the archive copy under this name cannot be inspected" in output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"

@@ -2893,7 +2893,14 @@ class Archiver:
     def _orphan_keep_reason(
         self, orphan: OrphanMedia, facts: ArchivedMediaFacts, staying: set[str]
     ) -> str:
-        """Why this file may not be removed; ``""`` when all three conditions hold."""
+        """Why this file may not be removed; ``""`` when all three conditions hold.
+
+        A record that cannot be *compared* is not a condition that failed, it is a
+        question that could not be answered — an archived reference that cannot be
+        decoded, an archive target that cannot be inspected, or one that is not a
+        regular file.  All of those keep the candidate: "keep" is the only answer
+        that cannot destroy the last copy.
+        """
         if orphan.measured in orphan.expected_digests:
             return "a frozen segment records these bytes for this name"
         if orphan.name in staying:
@@ -2910,13 +2917,23 @@ class Archiver:
                 "still move them (the #157 loss class)"
             )
         archive_media = self._media_dest_path(orphan.name)
-        if is_regular_file(archive_media):
-            try:
-                digest = sha256_file(archive_media)
-            except OSError as exc:
-                return f"the archive copy under this name cannot be read ({exc})"
-            if digest == orphan.measured:
-                return "the archive already holds these bytes under this name"
+        # ``is_regular_file`` answers "absent" for an inspection failure, and only
+        # absence is safe here: an un-inspectable target may hold these very bytes,
+        # so the candidate stays and the reason names what could not be established.
+        try:
+            info = os.lstat(str(archive_media))
+        except FileNotFoundError:
+            return ""
+        except OSError as exc:
+            return f"the archive copy under this name cannot be inspected ({exc})"
+        if not stat.S_ISREG(info.st_mode):
+            return "the archive path under this name is not a regular file"
+        try:
+            digest = sha256_file(archive_media)
+        except OSError as exc:
+            return f"the archive copy under this name cannot be read ({exc})"
+        if digest == orphan.measured:
+            return "the archive already holds these bytes under this name"
         return ""
 
     def _keep_all_orphans(self, reason: str) -> None:
