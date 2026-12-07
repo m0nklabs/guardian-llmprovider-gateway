@@ -915,14 +915,24 @@ def test_apply_stashes_a_tracked_file_that_shares_the_config_prefix(tmp_path):
 def test_apply_restores_the_config_mode_when_no_install_is_needed(tmp_path):
     """A checkout restores git's 0644; a 0600 config must not be widened."""
     # The live file differs from main's only by a trailing blank line, so the
-    # reconciled text equals main's: the install is skipped, but the checkout has
-    # already reset the mode to git's 0644.
+    # reconciled text equals main's: the install is skipped, but the stash and
+    # checkout inside the tool have already reset the mode to git's 0644.
     work, _origin, _base = make_repo(tmp_path, local_text=MAIN_TEXT + "\n")
     live = work / "config" / "global.settings.yaml"
     os.chmod(live, 0o600)
     assert " M config/global.settings.yaml" in git(work, "status", "--porcelain")
 
-    proc = run_tool(work, "--apply")
+    # Git stores only the exec bit, so the tool's stash/checkout recreates the file
+    # as 0666 & ~umask.  The premise above (a checkout restores 0644) therefore
+    # needs a 022 umask: under this host's 077 the recreated file is already 0600,
+    # the mode needs no restoring, and the "nothing to install" branch would run.
+    # Pin 022 for the tool's subprocess (umask is inherited, not an env var) and
+    # restore the caller's umask afterwards.
+    previous_umask = os.umask(0o022)
+    try:
+        proc = run_tool(work, "--apply")
+    finally:
+        os.umask(previous_umask)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "mode restored to 0o600" in proc.stdout
