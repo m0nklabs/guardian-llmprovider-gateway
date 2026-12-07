@@ -40,6 +40,16 @@
   caused the 500 before it can ship again.
 
 ### Added
+- **Self-deploy in the repository, not in scratch.** `scripts/self_deploy.py`
+  (with `tests/unit/test_self_deploy.py`) proves the deployed tree, fast-forwards
+  only to the `origin/main` tip, runs the pre-restart gate with `--expect-head`,
+  and hands the restart to a detached `guardian-self-deploy` transient unit that
+  polls `scripts/verify_post_restart.py` and rolls back to the previous commit
+  (restoring the captured local delta) on failure. It never restarts inline and
+  never pushes. State and evidence live in `data/self-deploy/`; `status` reports
+  the outcome to the next loop run. Documented in
+  `docs/skills/operator-runbook.md`; a real restart is not exercised by the
+  mocked-systemd tests.
 - **OpenRouter-parity model metadata.** `/v1/models` and `/v1/models/{model_id}`
   now carry the metadata OpenRouter publishes, using its field names and its
   conventions: `name`, `description`, `canonical_slug`, `architecture`

@@ -41,15 +41,23 @@ until that evidence exists. Do not close merely to tidy the board.
 Hard stops:
 
 1. Never approve a PR, dismiss a review, or merge unreviewed work. Authentication,
-   secrets, migrations, deployment and dependency majors remain **human-gated**,
-   regardless of elapsed time or green checks.
+   secrets, migrations, deployment **outside the reviewed self-deploy path** and
+   dependency majors remain **human-gated**, regardless of elapsed time or green
+   checks.
 2. Never push to `main` or another long-lived branch, force-push, rewrite published
    history, delete branches, or overwrite another agent/operator's work.
-3. **Never restart Guardian or any service/systemd unit**, deploy code or change
-   live service configuration. The loop's model traffic passes through Guardian.
-   For code changes run `scripts/pre_restart_check.py` in an appropriate isolated
-   environment; report unavailable checks, never claim a pass. Put exact required
-   restart/deployment actions and validation in the operator batch, never execute them.
+3. **Never restart Guardian or any service/systemd unit inline**, and never
+   deploy code outside the reviewed self-deploy procedure. The loop's model
+   traffic passes through Guardian, so a restart in an agent turn kills the
+   session that ordered it. `scripts/self_deploy.py` (documented in
+   `docs/skills/operator-runbook.md`) is the one allowed path: only a merged
+   `origin/main` tip, only after `scripts/pre_restart_check.py` passes in the
+   deployed tree, only through the detached `guardian-self-deploy` transient
+   unit that polls `scripts/verify_post_restart.py` and rolls back on failure.
+   Never run a start/stop/restart command or `git reset` in the turn yourself.
+   Any other restart,
+   deployment or live configuration change stays in the operator batch; report
+   unavailable checks, never claim a pass.
 4. Never commit secrets, weaken TLS/credential isolation, print key maps, or expose
    private payloads in logs, reports or fixtures. Existing raw capture is separate
    from metadata audit; do not silently change its operator-configured behavior.
