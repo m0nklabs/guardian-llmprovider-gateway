@@ -3291,6 +3291,196 @@ def test_an_unreadable_archived_segment_withholds_every_removal(
     assert reference_index(sandbox)["unreadable"], "the index records the unreadable segment"
 
 
+def manifest_entries(measured: str, name: str = ORPHAN_NAME) -> str:
+    """One ``sha256sum`` row as the archiver writes it: ``media/<name>``."""
+    return f"{measured}  media/{name}\n"
+
+
+#: A row that parses but describes another file: the manifest may hold entries
+#: without any of them being evidence about the candidate under test.
+UNRELATED_ROW = manifest_entries("a" * 64, "req-unrelated_1.png")
+
+
+def test_a_dangling_manifest_symlink_is_doubt_not_an_absent_manifest(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ``SHA256SUMS`` that exists but cannot be followed is not "no manifest".
+
+    The link proves the archive had a manifest, and its rows may name exactly the
+    bytes on disk.  Reading that as an empty evidence set authorises the unlink on
+    evidence nobody could read, so the candidate has to stay.
+    """
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    (sandbox.dest / archive.SUMS_NAME).symlink_to("moved-to-another-volume")
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "an unreadable manifest is doubt, never an empty one"
+    assert segment.is_file(), "and the segment that names it stays local"
+    assert archive.SUMS_NAME in output and "cannot be read" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_a_manifest_that_cannot_be_inspected_is_doubt(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failed ``lstat`` is "I could not look", not "there is nothing there".
+
+    ``Path.exists()`` answers ``False`` for any inspection error, so the manifest's
+    presence has to be established with ``os.lstat`` and its failure kept as doubt.
+    """
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    manifest = sandbox.dest / archive.SUMS_NAME
+    manifest.write_text(UNRELATED_ROW, encoding="utf-8")
+    real_lstat = os.lstat
+
+    def failing_manifest_lstat(path, *args, **kwargs):
+        if pathlib.Path(path) == manifest:
+            raise PermissionError(13, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "lstat", failing_manifest_lstat)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "an un-inspectable manifest may hold these very bytes"
+    assert segment.is_file()
+    assert "cannot be inspected" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+
+
+def test_a_manifest_that_cannot_be_read_is_doubt(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A read error is doubt even though the manifest's presence is established.
+
+    Pinned as a regression guard: this branch already returned ``None`` before the
+    inspection fix.  A manifest that cannot be read cannot be merged either, so the
+    record step fails too and there is no audit line to read here.
+    """
+    image, segment, _measured, _expected = orphan_fixture(sandbox)
+    manifest = sandbox.dest / archive.SUMS_NAME
+    manifest.write_text(UNRELATED_ROW, encoding="utf-8")
+    real_read_text = pathlib.Path.read_text
+
+    def failing_manifest_read(path, *args, **kwargs):
+        if pathlib.Path(path) == manifest:
+            raise PermissionError(13, "Permission denied")
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.pathlib.Path, "read_text", failing_manifest_read)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file()
+    assert segment.is_file()
+    assert archive.SUMS_NAME in output and "cannot be read" in output, output
+    assert "orphan candidate(s) kept" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+
+
+def test_a_manifest_with_bytes_that_are_not_utf8_is_doubt(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Decoding with ``errors="replace"`` would invent a *different* file name.
+
+    The row then names a file that does not exist, silently losing the record of
+    the bytes that do — so the manifest is unreadable as a whole.
+    """
+    image, segment, measured, _expected = orphan_fixture(sandbox)
+    manifest = sandbox.dest / archive.SUMS_NAME
+    media_row = f"media/{ORPHAN_NAME}".encode()
+    manifest.write_bytes(
+        manifest_entries(measured)
+        .encode()
+        .replace(media_row, media_row[:-4] + b"\xff.png")
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "a row that cannot be decoded is not a row that is absent"
+    assert segment.is_file()
+    assert "cannot be read" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert audit_fields(sandbox)["orphans_kept"] == "1"
+
+
+def test_a_malformed_manifest_row_is_doubt_and_is_reported(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A row the parser rejects may hide the row that names these bytes.
+
+    Dropping it silently turns "I could not read the archive's record" into "the
+    archive records nothing", which is what authorises the unlink.  The rejected
+    row is therefore reported, not swallowed.
+    """
+    image, segment, measured, _expected = orphan_fixture(sandbox)
+    (sandbox.dest / archive.SUMS_NAME).write_text(
+        # A truncated digest field: the row that would have named these bytes is
+        # present but cannot be parsed, so nothing may read it as "no row".
+        manifest_entries(measured[:-1]) + UNRELATED_ROW, encoding="utf-8"
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "a malformed manifest is doubt, not an empty one"
+    assert segment.is_file()
+    assert "cannot be parsed" in output, output
+    assert repr(manifest_entries(measured[:-1]).strip()) in output, (
+        "the rejected row is named, not swallowed"
+    )
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+
+
+def test_an_absent_manifest_is_still_the_empty_evidence_answer(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No file and no symlink is a *provable* absence, and the removal still holds.
+
+    The doubt rule must not turn a never-written manifest into a permanent refusal:
+    only an established absence is "the archive records no bytes", and the other
+    conditions still have to be met for the unlink.
+    """
+    image, segment, measured, expected = orphan_fixture(sandbox)
+    assert not os.path.lexists(sandbox.dest / archive.SUMS_NAME)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    capsys.readouterr()
+
+    assert not image.exists(), "absence authorises the removal the other checks allow"
+    assert not segment.exists()
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 1
+    assert f"name={ORPHAN_NAME} measured={measured} expected={expected}" in lines[0]
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1"
+    assert fields["orphans_kept"] == "0"
+
+
 def test_a_removal_never_precedes_the_verified_archive_copy(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:

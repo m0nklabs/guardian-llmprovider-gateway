@@ -1483,29 +1483,60 @@ def scan_archive_media_index(
 
 def manifest_media_digests(
     archive: pathlib.Path,
-) -> dict[str, frozenset[str]] | None:
+) -> tuple[dict[str, frozenset[str]] | None, str]:
     """``media/<name>`` -> digest(s) from the archive's own ``SHA256SUMS``.
 
     A union source for "the archive describes these bytes": the manifest is where
     every verified media copy is registered, and a stale line (whose file is gone)
-    still records that those bytes once travelled to the archive.  ``None`` when a
-    manifest exists but cannot be read — that is doubt, not an empty manifest.
+    still records that those bytes once travelled to the archive.
+
+    Returns ``(digests, "")`` for a manifest that was read, and ``(None, reason)``
+    for one that exists but cannot be read *or understood* — that is doubt.  Only a
+    provably absent manifest is an empty evidence set: "the archive records
+    nothing" and "I could not read the record" are opposite answers, and only the
+    first may ever authorise a removal.
     """
     manifest = archive / SUMS_NAME
-    if not manifest.exists():
-        return {}
     try:
-        text = manifest.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+        # ``Path.exists()`` follows the link and turns every error into ``False``,
+        # so a dangling symlink and a failed inspection both pass for "no
+        # manifest".  ``lstat`` answers the question that matters: is anything here?
+        os.lstat(str(manifest))
+    except FileNotFoundError:
+        return {}, ""
+    except OSError as exc:
+        return None, f"{manifest} cannot be inspected ({exc})"
+    try:
+        # Strict decoding on purpose: with ``errors="replace"`` a corrupt byte
+        # silently invents a *different* file name, so the row that names these
+        # bytes is lost while the rest of the manifest still parses cleanly.
+        text = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return None, f"{manifest} cannot be read ({exc})"
     digests: dict[str, set[str]] = {}
+    rejected: list[str] = []
     prefix = f"{MEDIA_SUBDIR}/"
     for raw in text.splitlines():
         parsed = _parse_sums_line(raw)
-        if parsed is None or not parsed[0].startswith(prefix):
+        if parsed is None:
+            if raw.strip():
+                rejected.append(raw.strip())
+            continue
+        if not parsed[0].startswith(prefix):
             continue
         digests.setdefault(parsed[0][len(prefix) :], set()).add(parsed[1])
-    return {name: frozenset(values) for name, values in digests.items()}
+    if rejected:
+        # A rejected row may be the one that names a candidate's bytes, and an
+        # unparsable row cannot be attributed to any name — so the manifest is
+        # unusable as a whole rather than partially trusted.  Named, never
+        # swallowed: the operator has to be able to see what could not be read.
+        listed = ", ".join(repr(row) for row in rejected[:3])
+        if len(rejected) > 3:
+            listed += f" and {len(rejected) - 3} more"
+        return None, (
+            f"{manifest} has {len(rejected)} row(s) that cannot be parsed ({listed})"
+        )
+    return {name: frozenset(values) for name, values in digests.items()}, ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1539,9 +1570,9 @@ def archived_media_facts(
     mtime_ns)`` the operator saw — a segment that changed is doubt again.
     """
     digests = {name: set(values) for name, values in index.references.items()}
-    manifest = manifest_media_digests(archive)
-    if manifest is None:
-        return ArchivedMediaFacts(doubt=f"{archive / SUMS_NAME} cannot be read")
+    manifest, doubt = manifest_media_digests(archive)
+    if doubt:
+        return ArchivedMediaFacts(doubt=doubt)
     for name, values in manifest.items():
         digests.setdefault(name, set()).update(values)
     unreadable = tuple(
