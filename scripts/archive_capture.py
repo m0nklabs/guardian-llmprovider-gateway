@@ -3094,6 +3094,7 @@ class Archiver:
             )
         fresh = collect_local_media_references(self.source)
         if fresh.unreadable:
+            reason = "a local segment that stays cannot be read"
             self._line(
                 FAIL,
                 f"{fresh.unreadable[0]}: a local segment that stays cannot be read — "
@@ -3101,10 +3102,22 @@ class Archiver:
             )
             for name in sorted(self._orphan_media):
                 self.outcome.orphans_kept += 1
-                self._orphan_kept.append(
-                    (name, "a local segment that stays cannot be read")
-                )
-            return [], 0, 0
+                self._orphan_kept.append((name, reason))
+            # Withholding the removals is the safe answer; reporting ``ok`` over it
+            # is not.  The reference check that authorises a removal could not be
+            # made, so the run is a media failure and `_finalize_result` turns that
+            # into ``result=media-failed`` and a non-zero exit — a green run here
+            # would hide exactly the defect this path exists to prevent.
+            listed = ", ".join(fresh.unreadable[:3])
+            if len(fresh.unreadable) > 3:
+                listed += f" and {len(fresh.unreadable) - 3} more"
+            self._media_failures.append(
+                f"{len(self._orphan_media)} orphan media file(s) kept — {reason} "
+                f"({listed}), so no removal was made"
+            )
+            return [
+                self._orphan_media[name].rel for name in sorted(self._orphan_media)
+            ], 0, 0
         staying = set(fresh.names)
         media_root = pathlib.Path(os.path.realpath(self.source / MEDIA_SUBDIR))
         failures: list[str] = []

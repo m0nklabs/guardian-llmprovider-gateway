@@ -4368,3 +4368,58 @@ def test_a_removal_whose_record_name_cannot_be_made_durable_keeps_the_file(
     fields = audit_fields(sandbox)
     assert fields["orphans_removed"] == "0"
     assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A withheld removal is a failed run, never a clean one
+#
+# The removal path re-measures the three conditions immediately before the
+# ``unlink``, because minutes pass in a run and a new local segment can rotate
+# in after planning.  An unreadable one means the reference set that
+# authorises the removals is unknown, so every removal is withheld — and that
+# withholding is a failure of this run's reference check, not a success:
+# an exit code of 0 over it is exactly the green timer that hides a media
+# defect.  Keeping the bytes is right; reporting ``ok`` over it is not.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_a_local_segment_that_becomes_unreadable_mid_run_fails_the_run(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A removal withheld by a late unreadable segment may not exit 0.
+
+    The file itself must stay — an unknown reference set authorises nothing — but
+    the run ends as ``media-failed``: it could not establish what it set out to
+    check, and only the exit code and the audit line carry that verdict.
+    """
+    image, _segment, _measured, _expected = orphan_fixture(sandbox)
+    late = "guardian_capture_1800000000_9.jsonl.gz"
+    real_collect = archive.collect_local_media_references
+
+    def collect_with_a_late_unreadable(source, *, excluded=()):
+        if excluded:
+            # The planning pass: the real tree, as the run itself sees it.
+            return real_collect(source, excluded=excluded)
+        # The re-measure at step 8: a segment rotated in after planning cannot be
+        # read, so the reference set is unknown at exactly the wrong moment.
+        return archive.MediaScan(unreadable=(late,))
+
+    monkeypatch.setattr(
+        archive, "collect_local_media_references", collect_with_a_late_unreadable
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert image.is_file(), "an unknown reference set authorises no removal"
+    assert late in output and "cannot be read" in output, output
+    assert code == archive.EXIT_FAILURE, (
+        "a withheld removal is a failed reference check, not a successful run"
+    )
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists(), "nothing was removed"
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
