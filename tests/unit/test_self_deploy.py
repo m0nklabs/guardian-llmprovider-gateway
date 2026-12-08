@@ -791,6 +791,29 @@ def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal
     assert "rollback_failed" in capsys.readouterr().out
 
 
+def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, capsys):
+    """A healthy previous commit does not make a lost local delta a good outcome."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "2", "--health-interval", "0"]
+    patch_path = pathlib.Path(load_state(deployment)["runs"][-1]["local_delta"]["path"])
+    assert patch_path.is_file()
+    patch_path.write_text("this is not a git patch\n")  # e.g. a corrupted capture
+    world = FakeWorld(deployment, restart_rcs=[0, 0], health_rcs=[1, 1, 0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    assert record["execution"]["rollback"]["head"] == deployment.base
+    assert record["execution"]["rollback"]["patch_applied"] is False
+    assert record["execution"]["rollback_health"]["ok"] is True
+    output = capsys.readouterr().out
+    assert "rollback_failed" in output
+    assert "delta restored: False" in output
+
+
 # ── Status ───────────────────────────────────────────────────────────
 
 

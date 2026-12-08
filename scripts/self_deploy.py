@@ -1367,8 +1367,14 @@ def _recover(
     rollback_result = rollback(spec, Git(spec.repo, run))
     restart = _restart(spec, run)
     health = poll_health(spec, run, sleep=sleep) if rollback_result.head_matches_previous else None
-    healthy = rollback_result.head_matches_previous and restart.returncode == 0 and bool(
-        health and health.ok
+    # ``patch_applied`` is None when there was no delta to restore; only an
+    # actual failure to re-apply it makes the recovery incomplete.
+    delta_restored = rollback_result.patch_applied is not False
+    healthy = (
+        rollback_result.head_matches_previous
+        and restart.returncode == 0
+        and bool(health and health.ok)
+        and delta_restored
     )
     status = "rolled_back" if healthy else "rollback_failed"
     existing = store.find(spec.run_id) or {}
@@ -1381,11 +1387,15 @@ def _recover(
         "rollback": dataclasses.asdict(rollback_result),
         "rollback_restart": dataclasses.asdict(restart),
         "rollback_health": dataclasses.asdict(health) if health else None,
+        "delta_restored": delta_restored,
     }
     execution.update(dict(extra or {}))
     store.update(spec.run_id, status=status, finished_at=utc_now(), execution=execution)
     print(f"rollback outcome: {status} (head {rollback_result.head[:12]}, "
-          f"restart exit {restart.returncode}, health {'ok' if health and health.ok else 'failed'})")
+          f"restart exit {restart.returncode}, health {'ok' if health and health.ok else 'failed'}, "
+          f"delta restored: {delta_restored})")
+    if rollback_result.patch_applied is False:
+        print("the captured local delta could not be re-applied; restore it by hand")
     return EXIT_OK if status == "rolled_back" else EXIT_ERROR
 
 
