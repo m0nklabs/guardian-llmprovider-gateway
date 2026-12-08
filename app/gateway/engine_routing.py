@@ -1,0 +1,264 @@
+"""Engine-suffix routing for local models — ``<model-id>@<engine>``.
+
+Caretaker owns the local model catalogue and may declare **engine variants**
+per model in its ``models:`` block, e.g.::
+
+    models:
+      qwen4-35b-a3b:
+        brand: qwen
+        engines:
+          strata: {context: 262144}
+
+Guardian shows and routes those variants. The local provider document maps each
+engine to its own OpenAI-compatible API base (the same shape as ``base_url``)::
+
+    engine_urls:
+      llama:  http://127.0.0.1:11440/v1
+      strata: http://127.0.0.1:11460/v1
+
+Contract (operator decision, 2026-12-08):
+
+* the separator is ``@`` at the end of the id, and only the **last** ``@`` can
+  start a suffix: ``a@b@strata`` selects model ``a@b`` on engine ``strata``;
+* a tail is a suffix only when it names a **configured** engine. Otherwise the
+  whole string is the model id, so ``naam@vllm`` keeps the pre-existing
+  ``404 model_not_served`` path instead of silently falling back to
+  ``base_url``;
+* without ``engine_urls`` nothing changes: no suffix ids are advertised and
+  every request is routed exactly as before;
+* the suffix is stripped before the upstream hop — an engine never sees it.
+
+The provider document is read from the live ``CONFIG`` mapping, so
+``POST /api/config/reload`` applies without a restart. Everything here is
+fail-open for *this feature only*: an unreadable or invalid ``engine_urls``
+block means "no engine routing", never a broken local path.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Collection, Mapping
+from typing import Any
+
+from app.paths import local_models_file
+
+logger = logging.getLogger("Guardian.EngineRouting")
+
+#: Separator between the advertised model id and the engine name.
+SUFFIX_SEPARATOR = "@"
+
+#: Provider documents are ``config/providers/<name>.settings.yaml``.
+_PROVIDER_DOCUMENT_SUFFIX = ".settings.yaml"
+
+#: An engine name is a config key that ends up in a public model id: it must
+#: not contain the separator (or anything else that would split the id).
+_ENGINE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: Provider-name sets already warned about as ambiguous (log once per set).
+_ambiguous_warned: set[tuple[str, ...]] = set()
+
+
+# ── configuration read ───────────────────────────────────────────────
+
+
+def _providers_section() -> Mapping[str, Any]:
+    """Return the provider documents of the live configuration."""
+    from app.config_loader import CONFIG  # local import: avoids an import cycle
+
+    providers = CONFIG.get("providers")
+    return providers if isinstance(providers, Mapping) else {}
+
+
+def _owner_provider_name() -> str | None:
+    """Name of the provider document that owns the local model registry."""
+    try:
+        name = local_models_file().name
+    except Exception as exc:  # noqa: BLE001 — discovery must never break
+        logger.debug("could not resolve the local registry document: %s", exc)
+        return None
+    if not name:
+        return None
+    if name.endswith(_PROVIDER_DOCUMENT_SUFFIX):
+        name = name[: -len(_PROVIDER_DOCUMENT_SUFFIX)]
+    return name or None
+
+
+def clean_engine_name(value: Any) -> str:
+    """A log-safe rendering of an engine name (never the URL)."""
+    if isinstance(value, str):
+        return value.strip()[:64]
+    return type(value).__name__
+
+
+def parse_engine_urls(raw: Any) -> dict[str, str]:
+    """Return ``{engine: base_url}`` from an ``engine_urls:`` block.
+
+    Invalid entries are skipped with a warning (fail-open for this feature):
+    the engine simply has no configured URL and is therefore not routable.
+    The configured URL is never echoed into the log — only the engine name and
+    the reason.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        logger.warning(
+            "engine_urls must be a mapping of engine -> API base URL; ignoring %s",
+            type(raw).__name__,
+        )
+        return {}
+
+    urls: dict[str, str] = {}
+    for engine, value in raw.items():
+        name = engine.strip() if isinstance(engine, str) else ""
+        if not name or not _ENGINE_NAME_PATTERN.match(name):
+            logger.warning(
+                "engine_urls entry ignored: engine name %r is not a plain id",
+                clean_engine_name(engine),
+            )
+            continue
+        url = value.strip() if isinstance(value, str) else ""
+        scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+        if scheme not in ("http", "https"):
+            logger.warning(
+                "engine_urls entry ignored: engine '%s' needs an http(s) API base URL",
+                name,
+            )
+            continue
+        urls[name] = url.rstrip("/")
+    return urls
+
+
+def configured_engine_urls() -> dict[str, str]:
+    """Engine URL map of the local provider (empty when not configured).
+
+    The document that owns the local model registry wins. When that document
+    carries no ``engine_urls`` key at all, a single provider declaring one is
+    still unambiguous (the provider file may have been renamed). Ambiguous
+    declarations are refused: two engine maps cannot both own a bare
+    ``@engine`` suffix, so the feature stays off until exactly one remains.
+    """
+    documents = _providers_section()
+    owner = _owner_provider_name()
+    owner_document = documents.get(owner) if owner else None
+    if isinstance(owner_document, Mapping) and "engine_urls" in owner_document:
+        return parse_engine_urls(owner_document.get("engine_urls"))
+
+    declared: list[tuple[str, dict[str, str]]] = []
+    for name, document in documents.items():
+        if not isinstance(document, Mapping):
+            continue
+        urls = parse_engine_urls(document.get("engine_urls"))
+        if urls:
+            declared.append((str(name), urls))
+    if len(declared) == 1:
+        return declared[0][1]
+    if len(declared) > 1:
+        names = tuple(sorted(name for name, _ in declared))
+        if names not in _ambiguous_warned:
+            _ambiguous_warned.add(names)
+            logger.warning(
+                "engine_urls is declared by more than one provider (%s); "
+                "engine-suffix routing stays disabled until one of them owns it",
+                ", ".join(names),
+            )
+    return {}
+
+
+# ── model-side declaration ───────────────────────────────────────────
+
+
+def declared_engines(model_entry: Any) -> tuple[str, ...]:
+    """Engine names a caretaker model entry declares in its ``engines:`` block.
+
+    Accepts the mapping form (``{engine: {...}}``) and the list form; anything
+    else declares nothing. Names keep their declaration order, deduped.
+    """
+    if not isinstance(model_entry, Mapping):
+        return ()
+    raw = model_entry.get("engines")
+    if isinstance(raw, Mapping):
+        candidates: Collection[Any] = list(raw.keys())
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        candidates = list(raw)
+    else:
+        return ()
+    names: list[str] = []
+    for candidate in candidates:
+        name = candidate.strip() if isinstance(candidate, str) else ""
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def model_engines(models: Any, model_name: str | None) -> tuple[str, ...]:
+    """Declared engines of one model, safe for missing/opaque managers."""
+    if not model_name or not isinstance(models, Mapping):
+        return ()
+    return declared_engines(models.get(model_name))
+
+
+# ── suffix selection ─────────────────────────────────────────────────
+
+
+def split_engine_suffix(
+    model_id: str, known_engines: Collection[str]
+) -> tuple[str, str | None]:
+    """Split ``<model-id>@<engine>`` at its LAST ``@``.
+
+    Returns ``(model_id, None)`` when there is no suffix: no ``@``, no known
+    engine at the tail, an empty model part (``"@strata"``) or an empty engine
+    part. The caller then treats the returned value as the model id exactly as
+    before — an unknown tail is never a silent engine selection.
+    """
+    if not isinstance(model_id, str) or not known_engines:
+        return model_id, None
+    if SUFFIX_SEPARATOR not in model_id:
+        return model_id, None
+    name, separator, engine = model_id.rpartition(SUFFIX_SEPARATOR)
+    if separator and name and engine in known_engines:
+        return name, engine
+    return model_id, None
+
+
+def engine_target_url(engine_base_url: str) -> str:
+    """The proxy-target form of an engine API base (``…/v1`` → ``…``).
+
+    ``engine_urls`` values have the same shape as a provider ``base_url`` — an
+    OpenAI-compatible API base, normally ending in ``/v1``. The local transport
+    builder appends ``/v1/{path}`` itself, so the API suffix is normalized away
+    here instead of being duplicated on the wire.
+    """
+    base = (engine_base_url or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")].rstrip("/")
+    return base
+
+
+class EngineVariantNotServed(LookupError):
+    """The selected engine is configured, but this model does not serve it."""
+
+    def __init__(self, *, engine: str, model: str) -> None:
+        self.engine = engine
+        self.model = model
+        super().__init__(
+            f"Model '{model}' does not declare engine '{engine}'"
+        )
+
+
+def served_engine_url(
+    engine: str,
+    canonical_model: str,
+    model_entry: Any,
+    engine_urls: Mapping[str, str],
+) -> str:
+    """Return the engine's base URL when *canonical_model* declares that variant.
+
+    Raises :class:`EngineVariantNotServed` when the engine has no configured
+    URL or the model does not declare it — the caller turns that into the
+    established ``404 model_not_served`` shape, never a default-engine fallback.
+    """
+    base_url = engine_urls.get(engine) if isinstance(engine_urls, Mapping) else None
+    if not base_url or engine not in declared_engines(model_entry):
+        raise EngineVariantNotServed(engine=engine, model=canonical_model)
+    return base_url

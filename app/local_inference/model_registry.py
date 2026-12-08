@@ -36,6 +36,8 @@ MISMATCH_MODEL_NAME = "__MISMATCH__"
 # Fields owned by the caretaker's models file (phase B, 2026-10-25): the
 # caretaker launches llama-server from its own settings, so this registry
 # adopts these per-model values at read time instead of carrying copies.
+# ``engines`` is the per-model engine-variant block that engine-suffix routing
+# (``<model-id>@<engine>``) advertises and routes; absent means no variants.
 # Identity fields (canonical name, ``brand``) stay registry-owned.
 _LAUNCH_SOURCED_FIELDS: frozenset[str] = frozenset({
     "path",
@@ -59,6 +61,7 @@ _LAUNCH_SOURCED_FIELDS: frozenset[str] = frozenset({
     "grammar_decoding",
     "benchmark_context_limit",
     "model_type",
+    "engines",
 })
 
 
