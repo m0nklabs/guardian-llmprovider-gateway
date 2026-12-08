@@ -2803,6 +2803,25 @@ class Archiver:
             return ArchivedMediaFacts(doubt=f"the archive {self.dest} cannot be listed")
         index_path = self.dest / MEDIA_REF_INDEX_NAME
         loaded = load_archive_media_index(index_path)
+        retried: list[str] = []
+        if loaded is not None:
+            # ``scan_archive_media_index`` stamps every segment it walked, including
+            # one whose body never opened, because the stamp is what a later run
+            # reads as "already in the index".  For a segment that *was* read that
+            # is the whole point; for one that only *failed to open* it turns a
+            # transient cause into a permanent answer — access can come back (an I/O
+            # error passes, a permission is fixed) without the file changing at all,
+            # so no later run would retry the read and every orphan would stay
+            # withheld behind a doubt whose cause is long gone.  A failed read is
+            # therefore not coverage; only an acceptance — the operator naming that
+            # exact version as unreadable — buys it a pass on the retry.
+            for name in tuple(loaded.unreadable):
+                if (
+                    name in inventory
+                    and loaded.accepted.get(name) != inventory[name]
+                ):
+                    loaded.segments.pop(name, None)
+                    retried.append(name)
         uncovered = [
             name
             for name, stamp in inventory.items()
@@ -2811,6 +2830,14 @@ class Archiver:
         if uncovered:
             if loaded is None:
                 why = "first use — one full pass over the archive"
+            elif retried:
+                listed = ", ".join(sorted(retried)[:3])
+                if len(retried) > 3:
+                    listed += f" and {len(retried) - 3} more"
+                why = (
+                    f"a previous read of {listed} failed and the file is unchanged "
+                    "since, so that coverage claim is not final"
+                )
             else:
                 why = f"{len(uncovered)} segment(s) not in the index yet"
             self._line(

@@ -4423,3 +4423,86 @@ def test_a_local_segment_that_becomes_unreadable_mid_run_fails_the_run(
     assert fields["orphans_removed"] == "0"
     assert fields["orphans_kept"] == "1"
     assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A failed read is not coverage
+#
+# ``scan_archive_media_index`` stamps every segment it walked, because the
+# stamp is what a later run reads as "already in the index".  That is right
+# for a segment that was *read*; for one that only *failed to open* it turns
+# a transient cause into a permanent answer: access can return (an I/O error
+# passes, a permission is fixed) without the file changing at all, so the
+# stamp still matches, no run retries the read, and every orphan stays
+# withheld behind a doubt whose cause is long gone.  Only an acceptance —
+# the operator naming that exact version as unreadable — may keep a failed
+# read covered.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_a_failed_read_is_retried_once_access_returns_unchanged(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Recovery on the same size/mtime is a retry, not a permanently covered read.
+
+    The archive is never touched between the two runs: same bytes, same size,
+    same mtime.  Only the open fails in the first one, exactly like a transient
+    I/O error or a permission the operator fixed afterwards.
+    """
+    image, segment, measured, expected = orphan_fixture(sandbox)
+    archived = sandbox.dest / ARCHIVED_NAME
+    stamp = (archived.stat().st_size, archived.stat().st_mtime_ns)
+    real_open = archive.open_segment_text
+
+    def open_denied(path):
+        if pathlib.Path(path) == archived:
+            # A permission failure on this one file; nothing about it changed.
+            raise PermissionError(13, "Permission denied")
+        return real_open(path)
+
+    monkeypatch.setattr(archive, "open_segment_text", open_denied)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_FAILURE
+    capsys.readouterr()
+
+    index = reference_index(sandbox)
+    assert index["unreadable"][ARCHIVED_NAME], "the failed read is recorded as doubt"
+    assert index["segments"][ARCHIVED_NAME] == list(stamp), (
+        "and the failed read claimed coverage of that exact version — which is the "
+        "premise: the error is stored next to a stamp that still matches"
+    )
+    assert image.is_file(), "doubt keeps the file while the archive cannot be read"
+    assert segment.is_file()
+
+    monkeypatch.setattr(archive, "open_segment_text", real_open)
+    assert (archived.stat().st_size, archived.stat().st_mtime_ns) == stamp, (
+        "the recovery must not be a changed file: same size, same mtime"
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_OK, (
+        "the read is retried and succeeds, so the doubt is gone and the run is clean"
+    )
+    assert not image.exists(), (
+        "the archive turned out to describe only the overwritten bytes, so the "
+        "orphan could go; a cached failure kept it forever instead"
+    )
+    assert not segment.exists(), "and the segment it blocked archives in this run"
+    assert "is not final" in output, "the retry is named, not silently paid for"
+
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1"
+    assert fields["orphans_kept"] == "0"
+    assert fields["archive_unreadable"] == "0", (
+        "a readable segment is no longer unreadable just because it once was"
+    )
+
+    recovered = reference_index(sandbox)
+    assert recovered["unreadable"] == {}, "the retried read replaced the failure"
+    assert recovered["references"][ORPHAN_NAME] == [expected], (
+        "with what the archive really records for the name"
+    )
+    assert measured not in recovered["references"][ORPHAN_NAME]
