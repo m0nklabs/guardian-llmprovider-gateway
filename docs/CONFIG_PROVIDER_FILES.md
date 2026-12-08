@@ -170,3 +170,81 @@ Sinds phase B is de taakverdeling voor de managed lokale provider:
 4. Catalog-refresh blijft werken; `credential_status` per provider klopt.
 5. Nieuwe provider toevoegen = één bestand in `config/providers/` + hot-
    reload (geen restart) — de pay-off van de nieuwe layout.
+
+## `engine_urls` — engine-suffix routing (2026-12-08)
+
+The local provider document may map **engines** to their own OpenAI-compatible
+API bases. This is the additive field that lets one model id select the engine
+that serves it:
+
+```yaml
+# config/providers/<local-provider>.settings.yaml
+base_url: http://127.0.0.1:11440/v1     # default engine (unchanged)
+engine_urls:
+  llama:  http://127.0.0.1:11440/v1    # same shape as base_url
+  strata: http://127.0.0.1:11460/v1
+```
+
+**Absent field = nothing changes.** No suffix ids are advertised, every request
+routes exactly as before, and `/api/status` reports an empty `engine_routing`
+block. The feature is opt-in per deployment.
+
+### Model-list contract
+
+For every local model whose caretaker catalogue entry declares an engine
+variant (`engines:` block — see below) **and** whose engine appears in
+`engine_urls`, `/v1/models` lists one extra entry next to the existing id:
+
+```
+<advertised-id>@<engine>          # e.g. qwen4-35b-a3b@strata
+```
+
+The advertised base id is whatever the list already shows (`{provider}/{brand}/
+{model}` for branded models, the bare name otherwise), so the suffix is always
+at the very end. The variant entry carries the same metadata as its base plus
+`"engine": "<engine>"`. A declared variant without a configured engine URL is
+not listed.
+
+### Request contract
+
+- The separator is `@` and only the **last** `@` can start a suffix:
+  `a@b@strata` selects model `a@b` on engine `strata`.
+- The tail is a suffix only when it names a **configured** engine. Otherwise the
+  whole string is the model id, so `naam@vllm` keeps the existing
+  `404 model_not_served` response — never a silent fallback to `base_url`.
+- A configured engine that the model does not declare is also
+  `404 model_not_served`; no upstream call is made.
+- The suffix is stripped before the upstream hop: the engine receives the bare
+  model name in the request body.
+- `/v1/models/{id}` resolves a listed suffixed id as well.
+
+### Caretaker catalogue contract
+
+Caretaker owns the model settings. An engine variant is declared per model in
+the document referenced by `launch_settings_file:`; Guardian adopts the block
+through the normal launch-field merge (`engines` is one of the adopted fields):
+
+```yaml
+models:
+  qwen4-35b-a3b:
+    engines:
+      strata: {context: 262144}   # mapping form; a list of names also works
+```
+
+### Operational notes
+
+- `engine_urls` is read from the provider document that owns the local model
+  registry (`config/providers/<local-provider>.settings.yaml`). If that
+  document has no `engine_urls` key, a single other provider declaring one is
+  used; two declarations are ambiguous and disable the feature with a warning.
+- Invalid entries (non-http(s) URL, engine name that is not a plain id) are
+  skipped with a warning; the engine is simply not routable.
+- The request-time **destination policy** is unchanged and still authoritative:
+  an engine URL must be an approved destination
+  (`destination_policy.allow` in `config/global.settings.yaml`, e.g. add
+  `127.0.0.1:11460`), otherwise the guarded transport refuses the hop with
+  `destination_denied`. `engine_urls` does not widen that allowlist.
+- `POST /api/config/reload` applies a changed `engine_urls` map without a
+  restart. `/api/status` reports `engine_routing.configured` (engine → API base)
+  and `engine_routing.current_model_engines` (the variants the catalogue
+  declares for the active model) so a measurement is traceable.
