@@ -231,6 +231,14 @@ class FakeWorld:
             return tool.CommandResult(tuple(argv), 0, self._show(argv), "")
 
         if argv[0] == "sudo":
+            if argv[1:3] == ["-n", "-l"]:
+                return tool.CommandResult(
+                    tuple(argv),
+                    0,
+                    "User flip may run the following commands on test-host:\n"
+                    "    (ALL : ALL) NOPASSWD: ALL\n",
+                    "",
+                )
             if "systemd-run" in argv:
                 self.schedule_calls.append(argv)
                 return tool.CommandResult(tuple(argv), self.schedule_rc, "", "")
@@ -498,7 +506,7 @@ def test_refuses_when_non_interactive_sudo_is_unavailable(tmp_path, capsys):
     class NoSudo(FakeWorld):
         def __call__(self, argv, *, cwd=None, timeout=None, env=None):
             argv = [str(part) for part in argv]
-            if argv[:3] == ["sudo", "-n", "true"]:
+            if argv[:3] == ["sudo", "-n", "-l"]:
                 return tool.CommandResult(tuple(argv), 1, "", "a password is required")
             return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
 
@@ -507,6 +515,61 @@ def test_refuses_when_non_interactive_sudo_is_unavailable(tmp_path, capsys):
 
     assert code == tool.EXIT_REFUSED
     assert "REFUSED [sudo_unavailable]" in capsys.readouterr().err
+    assert world.schedule_calls == []
+
+
+def test_refuses_a_cached_sudo_ticket_the_detached_worker_cannot_use(tmp_path, capsys):
+    """``sudo -n true`` passes on a terminal ticket the worker never inherits."""
+    deployment = make_deployment(tmp_path)
+
+    class CachedTicket(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[:3] == ["sudo", "-n", "-l"]:
+                return tool.CommandResult(
+                    tuple(argv),
+                    0,
+                    "User flip may run the following commands on test-host:\n"
+                    "    (ALL : ALL) ALL\n",
+                    "",
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = CachedTicket(deployment)
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemd-run" in error and "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
+def test_refuses_passwordless_sudo_that_does_not_cover_the_restart(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+
+    class PartialSudo(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[:3] == ["sudo", "-n", "-l"]:
+                return tool.CommandResult(
+                    tuple(argv),
+                    0,
+                    "User flip may run the following commands on test-host:\n"
+                    "    (root) NOPASSWD: /usr/bin/systemd-run\n"
+                    "    (root) /usr/bin/systemctl restart guardian-llmprovider-gateway\n",
+                    "",
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = PartialSudo(deployment)
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
     assert world.schedule_calls == []
 
 

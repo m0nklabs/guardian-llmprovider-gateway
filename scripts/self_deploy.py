@@ -573,6 +573,41 @@ def systemctl_show(prop: str, name: str, run: CommandRunner = run_command) -> st
     return result.stdout.strip()
 
 
+#: Commands the detached worker runs as root; both must be covered by a
+#: ``NOPASSWD`` sudoers rule, because the worker inherits no terminal ticket.
+PASSWORDLESS_SUDO_COMMANDS = ("systemd-run", "systemctl")
+
+
+def _nopasswd_covers(listing: str, command: str) -> bool:
+    """Whether a ``sudo -n -l`` listing grants *command* without a password.
+
+    ``sudo -n true`` only proves that this terminal's cached ticket works; the
+    transient unit runs without that terminal, so the policy itself is what
+    counts.  Output that cannot be parsed grants nothing: this fails closed.
+    """
+    granted_all = False
+    granted = False
+    denied = False
+    for line in listing.replace("\\\n", " ").splitlines():
+        if "NOPASSWD:" not in line:
+            continue
+        clause = line.split("NOPASSWD:", 1)[1]
+        for token in clause.replace(",", " ").split():
+            token = token.strip()
+            if not token:
+                continue
+            negated = token.startswith("!")
+            name = token.lstrip("!").rsplit("/", 1)[-1]
+            if name == command:
+                if negated:
+                    denied = True
+                else:
+                    granted = True
+            elif name == "ALL" and not negated:
+                granted_all = True
+    return (granted or granted_all) and not denied
+
+
 def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> None:
     """Prove the checkout is the deployed tree, the unit exists and nothing is pending."""
     load_state = systemctl_show("LoadState", plan.unit, run)
@@ -617,12 +652,26 @@ def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> N
                 {"unit": name, "state": active, "load_state": load},
             )
 
-    sudo = run(["sudo", "-n", "true"], timeout=SUDO_TIMEOUT_S)
-    if sudo.returncode != 0:
-        detail = sudo.stderr.strip() or f"exit {sudo.returncode}"
+    listing = run(["sudo", "-n", "-l"], timeout=SUDO_TIMEOUT_S)
+    if listing.returncode != 0:
+        detail = listing.stderr.strip() or f"exit {listing.returncode}"
         raise Refusal(
             "sudo_unavailable",
-            f"non-interactive sudo is required to create the transient unit ({detail})",
+            f"non-interactive sudo policy cannot be read ({detail}); the detached unit needs "
+            f"passwordless {', '.join(PASSWORDLESS_SUDO_COMMANDS)}",
+        )
+    missing = [
+        command
+        for command in PASSWORDLESS_SUDO_COMMANDS
+        if not _nopasswd_covers(listing.stdout, command)
+    ]
+    if missing:
+        raise Refusal(
+            "sudo_password_required",
+            f"sudo requires a password for {', '.join(missing)}; a cached terminal ticket does "
+            "not reach the detached unit, so both restart attempts would fail after the "
+            "checkout had already advanced. Grant NOPASSWD for both commands",
+            {"missing": missing},
         )
 
 
