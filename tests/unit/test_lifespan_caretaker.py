@@ -7,12 +7,18 @@ tests pin:
 1. When idle + queue empty + no active requests + not already unloaded, the
    watcher calls ``caretaker_client.unload()`` (NOT ``model_manager.unload()``).
 2. Each guard (idle_minutes None, already unloaded, active requests, queue
-   non-empty, idle_secs below limit) prevents the caretaker unload call.
+   non-empty, idle_secs below limit) prevents the caretaker unload call and
+   now says WHY it skipped, with every guard input on one INFO line (throttled
+   per reason, immediate on a change).
 3. A missing caretaker client logs an error and does not claim unload state.
+4. A single failing iteration — including an exception raised inside an
+   ``except`` handler, which its sibling handlers do not catch — is logged with
+   the phase and never ends the task: the next cycle still runs.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from types import SimpleNamespace
 
@@ -110,9 +116,11 @@ def _install_globals(
     queue_waiting: int = 0,
     last_request_time: float | None = None,
     caretaker_client=_StubCaretakerClient,
+    iterations: int = 1,
 ):
     """Inject manager/queue/client globals into lifespan and patch sleep to
-    run exactly one watcher iteration (first sleep returns, second raises)."""
+    run exactly ``iterations`` watcher iterations (the sleep that follows the
+    last one raises, so the infinite loop is left at a known point)."""
     if last_request_time is None:
         last_request_time = time.time()
     manager = _FakeModelManager(
@@ -127,13 +135,13 @@ def _install_globals(
     monkeypatch.setattr(lifespan_mod, "_model_manager", manager)
     monkeypatch.setattr(lifespan_mod, "_inference_queue", queue)
     monkeypatch.setattr(lifespan_mod, "_caretaker_client", client)
-    # First sleep(60) returns immediately (enter the loop), the second raises to
-    # exit the infinite loop after one full iteration.
-    sleeps = [0]
+    # The first ``iterations`` sleep(60) calls return immediately (enter the
+    # loop that many times), the next one raises to exit the infinite loop.
+    sleeps_left = [iterations]
 
     async def _one_iteration_sleep(seconds: float):
-        if sleeps:
-            sleeps.pop()
+        if sleeps_left[0] > 0:
+            sleeps_left[0] -= 1
             return
         raise _StopWatcher
 
@@ -502,6 +510,259 @@ async def test_watcher_rolls_back_and_logs_on_definitive_refusal(
 def test_idle_unload_watcher_defined_in_lifespan() -> None:
     assert callable(lifespan_mod.idle_unload_watcher)
     assert hasattr(lifespan_mod, "_caretaker_client")
+
+
+# ---------------------------------------------------------------------------
+# Watcher resilience: one failing iteration must not kill the task
+# ---------------------------------------------------------------------------
+
+
+class _ExplodingQueue:
+    """Queue double whose FIRST ``active_count`` read raises (bad iteration)."""
+
+    def __init__(self) -> None:
+        self.waiting_count = 0
+        self.reads = 0
+
+    @property
+    def active_count(self) -> int:
+        self.reads += 1
+        if self.reads == 1:
+            raise RuntimeError("queue state unavailable")
+        return 0
+
+
+async def test_watcher_survives_raising_iteration_and_runs_next_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A guard read that raises must not end the task: the iteration is logged
+    (with its phase) and the NEXT cycle still runs and decides normally."""
+    caplog.set_level(logging.INFO)
+    # Interrupting the task via the sleep sentinel proves the loop kept going;
+    # an escaping exception would abort with that exception instead.
+    client = _install_globals(
+        monkeypatch, last_request_time=time.time() - 600, iterations=2
+    )
+    exploding_queue = _ExplodingQueue()
+    monkeypatch.setattr(lifespan_mod, "_inference_queue", exploding_queue)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    # Cycle 2 read the queue again (and then performed the unload): the task
+    # was not dead after cycle 1 raised.
+    assert exploding_queue.reads == 2
+    assert client.unload_calls == 1
+    failures = [
+        r for r in caplog.records
+        if "idle-unload watcher iteration failed" in r.getMessage()
+    ]
+    assert len(failures) == 1
+    assert failures[0].levelno == logging.ERROR
+    assert "phase=guard-evaluation" in failures[0].getMessage()
+    assert failures[0].exc_info is not None  # logger.exception, not logger.error
+
+
+class _ExplodingRollbackManager(_FakeModelManager):
+    """Manager whose rollback raises inside the except-handler.
+
+    This is the exact silent-death signature: an exception raised inside an
+    ``except`` clause is not caught by that try's sibling handlers, so before
+    the per-iteration guard it terminated the whole watcher task.
+    """
+
+    def rollback_unload_if_unchanged(self, prev_state: dict) -> bool:
+        raise RuntimeError("rollback exploded")
+
+
+async def test_watcher_survives_exception_raised_inside_except_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising rollback (in an except-handler) is logged with the phase and
+    the loop continues instead of dying permanently and silently."""
+    caplog.set_level(logging.INFO)
+
+    class _UnavailableClient:
+        async def unload(self) -> dict:
+            from app.gateway.caretaker_client import CaretakerUnavailable
+
+            raise CaretakerUnavailable("http://127.0.0.1:11441")
+
+    _install_globals(
+        monkeypatch,
+        last_request_time=time.time() - 600,
+        caretaker_client=_UnavailableClient,
+        iterations=2,
+    )
+    exploding = _ExplodingRollbackManager(
+        idle_unload_minutes=5,
+        is_unloaded=False,
+        active_requests=0,
+        last_request_time=time.time() - 600,
+    )
+    monkeypatch.setattr(lifespan_mod, "_model_manager", exploding)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    failures = [
+        r.getMessage() for r in caplog.records
+        if "idle-unload watcher iteration failed" in r.getMessage()
+    ]
+    assert len(failures) == 1
+    assert "phase=caretaker-rollback" in failures[0]
+    # The unrolled-back optimistic mark made cycle 2 skip for that reason: the
+    # loop reached its guards again instead of being dead.
+    assert exploding.mark_unloaded_calls == 1
+    assert any(
+        "reason=already_unloaded" in r.getMessage() for r in caplog.records
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skip diagnostics: which guard held the unload back, with its inputs
+# ---------------------------------------------------------------------------
+
+
+def _skip_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "idle-unload skipped" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("install_kwargs", "idle_offset_s", "expected_reason"),
+    [
+        ({"idle_minutes": None}, 600, "disabled"),
+        ({"is_unloaded": True}, 600, "already_unloaded"),
+        ({"active_requests": 2}, 600, "active_requests"),
+        ({"queue_active": 1}, 600, "queue_pending"),
+        ({"queue_waiting": 1}, 600, "queue_pending"),
+        ({}, 120, "below_threshold"),
+    ],
+)
+async def test_watcher_logs_skip_reason_with_all_guard_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    install_kwargs: dict,
+    idle_offset_s: int,
+    expected_reason: str,
+) -> None:
+    """Every skip names its branch and carries all five guard inputs, so a
+    silent ``continue`` can no longer be confused with a dead task."""
+    caplog.set_level(logging.INFO)
+    install_kwargs = dict(install_kwargs)
+    install_kwargs["last_request_time"] = time.time() - idle_offset_s
+    _install_globals(monkeypatch, **install_kwargs)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    lines = _skip_lines(caplog)
+    assert len(lines) == 1
+    line = lines[0]
+    assert f"reason={expected_reason}" in line
+    # All five fields, with the values the failing guard actually saw.
+    assert f"idle_secs={idle_offset_s}." in line
+    assert f"idle_minutes={install_kwargs.get('idle_minutes', 5)}" in line
+    assert f"active_requests={install_kwargs.get('active_requests', 0)}" in line
+    assert f"queue.active_count={install_kwargs.get('queue_active', 0)}" in line
+    assert f"queue.waiting_count={install_kwargs.get('queue_waiting', 0)}" in line
+
+
+async def test_watcher_throttles_identical_skips(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two identical skips inside the window produce ONE line (the 60s tick
+    must not become 1440 informative-but-noisy lines a day)."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(lifespan_mod, "_IDLE_SKIP_LOG_INTERVAL_S", 3600.0)
+    _install_globals(monkeypatch, is_unloaded=True, iterations=2)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    assert len(_skip_lines(caplog)) == 1
+
+
+async def test_watcher_throttle_lets_a_changed_reason_through_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A changed reason is logged immediately, even inside the window: a
+    transition must never be hidden by the throttle."""
+
+    class _ReasonChangingManager:
+        """Guard-facing state only: ``active_requests`` flips after the first
+        read, so the blocking guard changes between two consecutive cycles.
+        The unload API is deliberately absent — neither cycle may reach it."""
+
+        def __init__(self, sequence=(0, 2)) -> None:
+            self.idle_unload_minutes = 5
+            self.is_unloaded = False
+            self.last_request_time = time.time() - 600
+            self._sequence = sequence
+            self._reads = 0
+
+        @property
+        def active_requests(self) -> int:
+            value = self._sequence[min(self._reads, len(self._sequence) - 1)]
+            self._reads += 1
+            return value
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(lifespan_mod, "_IDLE_SKIP_LOG_INTERVAL_S", 3600.0)
+    _install_globals(monkeypatch, queue_active=1, iterations=2)
+    monkeypatch.setattr(lifespan_mod, "_model_manager", _ReasonChangingManager())
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    lines = _skip_lines(caplog)
+    assert len(lines) == 2
+    assert "reason=queue_pending" in lines[0]
+    assert "reason=active_requests" in lines[1]
+
+
+async def test_watcher_throttle_window_expires(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After the window elapses the same reason is logged again — the throttle
+    delays repetition, it does not suppress a reason forever."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(lifespan_mod, "_IDLE_SKIP_LOG_INTERVAL_S", 0.0)
+    _install_globals(monkeypatch, is_unloaded=True, iterations=2)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    assert len(_skip_lines(caplog)) == 2
+
+
+async def test_watcher_idle_unload_line_shape_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The existing 💤 line keeps its form and still precedes the unload."""
+    caplog.set_level(logging.INFO)
+    client = _install_globals(monkeypatch, last_request_time=time.time() - 600)
+
+    with pytest.raises(_StopWatcher):
+        await lifespan_mod.idle_unload_watcher()
+
+    idle_lines = [
+        r.getMessage() for r in caplog.records if "💤 Idle for" in r.getMessage()
+    ]
+    assert len(idle_lines) == 1
+    assert idle_lines[0].startswith("💤 Idle for 10.0m (limit 5m) — auto-unloading to free VRAM")
+    assert client.unload_calls == 1
+    assert _skip_lines(caplog) == []  # the unload path is not a skip
 
 
 # ---------------------------------------------------------------------------

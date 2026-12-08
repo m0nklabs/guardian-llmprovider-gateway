@@ -266,7 +266,7 @@ class TestGzipReaderRoundTripWithWriter:
     async def test_writer_rotate_then_read_completed(self, tmp_path):
         from app.capture.config import CaptureConfig
         from app.capture.sink import CaptureEvent, CaptureSink
-        from app.capture.wal_writer import ACTIVE_FILENAME, CaptureWALWriter
+        from app.capture.wal_writer import ACTIVE_FILENAME, CaptureWALWriter, RotationStatus
 
         cfg = CaptureConfig(
             enabled=True, local_capture=True, cloud_capture=False,
@@ -284,7 +284,8 @@ class TestGzipReaderRoundTripWithWriter:
             for i in expected_seqs:
                 sink.try_put(CaptureEvent(data={"seq": i, "event_type": "test"}))
             # Wait on the writer's real state instead of fixed sleeps (issue #122:
-            # under load the buffer was still empty, so rotate() returned None).
+            # under load the buffer was still empty, so rotate() found nothing
+            # to rotate and the read below saw no segment).
             await _wait_for_captured_records(
                 writer, sink, tmp_path / ACTIVE_FILENAME, expected_seqs
             )
@@ -293,6 +294,8 @@ class TestGzipReaderRoundTripWithWriter:
             # The wait raises on its deadline, which is the supported way this
             # test fails; the started writer must still be stopped.
             await writer.stop()
-        assert rotated is not None
-        recs = list(iter_events(rotated))
+        # Issue #168: the outcome is explicit — EMPTY is a no-op, not a segment.
+        assert rotated.status is RotationStatus.ROTATED, rotated
+        assert rotated.path
+        recs = list(iter_events(rotated.path))
         assert [r["seq"] for r in recs] == expected_seqs

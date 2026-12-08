@@ -75,7 +75,7 @@ Preflight is read-only apart from fetching remote refs and recording evidence:
    Use isolated worktrees from current `origin/main`; claim expected write scope
    and stage explicit paths only (never `git add -A`, `git add .`, `commit -a`).
 2. Check Guardian service health without restarting: `systemctl is-active
-   llama-guardian` plus an unauthenticated `/v1/models` probe (expected 401 on the
+   guardian-llmprovider-gateway` plus an unauthenticated `/v1/models` probe (expected 401 on the
    configured local endpoint). Distinguish HTTP liveness from inference readiness.
    If unhealthy, report evidence and recovery need; no new code changes this run.
 3. Read targeted current handoff and roadmap sections for the intended task, not
