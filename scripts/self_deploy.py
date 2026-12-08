@@ -370,6 +370,45 @@ def _matches_prefix(path: str, prefixes: Sequence[str]) -> bool:
     return any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in prefixes)
 
 
+def _untracked_under_deleted_paths(facts: RepoFacts) -> list[str]:
+    """Untracked data that a rollback's ``git reset --hard`` would destroy.
+
+    The checkout can delete a tracked path and put a directory in its place
+    (or replace a tracked directory with a file).  Git then reports the tracked
+    deletion plus untracked entries, and :func:`capture_local_delta` captures
+    only the deletion: restoring the previous commit would remove the untracked
+    content.  Both directions are detected so either shape is refused.
+    """
+    deleted = sorted(
+        {
+            path
+            for entry in facts.status
+            if "D" in entry.code
+            for path in (entry.path, entry.old_path)
+            if path
+        }
+    )
+    if not deleted:
+        return []
+    obstructed: set[str] = set()
+    for entry in facts.status:
+        if not entry.untracked or not entry.path:
+            continue
+        for path in deleted:
+            if (
+                entry.path == path
+                or entry.path.startswith(path.rstrip("/") + "/")
+                or path.startswith(entry.path.rstrip("/") + "/")
+            ):
+                obstructed.add(entry.path)
+    for path in deleted:
+        # An empty directory is invisible to ``git status`` but still blocks
+        # the rollback's checkout of the tracked file.
+        if (pathlib.Path(facts.repo) / path).is_dir():
+            obstructed.add(path)
+    return sorted(obstructed)
+
+
 def validate_preconditions(
     facts: RepoFacts,
     deployment_code_paths: Sequence[str],
@@ -387,6 +426,18 @@ def validate_preconditions(
             "unmerged_paths",
             f"the checkout has unresolved merge conflicts: {shown}",
             {"paths": list(facts.unmerged)},
+        )
+
+    obstructed = _untracked_under_deleted_paths(facts)
+    if obstructed:
+        shown = ", ".join(obstructed[:5])
+        more = f" (+{len(obstructed) - 5} more)" if len(obstructed) > 5 else ""
+        raise Refusal(
+            "untracked_under_deleted_path",
+            f"the checkout replaces tracked path(s) with untracked content: {shown}{more}; "
+            "the captured patch records only the tracked deletion, so a rollback's "
+            "`git reset --hard` would delete that content. Move it out of the checkout first",
+            {"paths": obstructed},
         )
 
     dirty_code = sorted(

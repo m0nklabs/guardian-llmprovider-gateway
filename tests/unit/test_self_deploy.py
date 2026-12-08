@@ -815,3 +815,28 @@ def test_refuses_when_the_fast_forward_would_overwrite_an_untracked_file(tmp_pat
     assert "REFUSED [untracked_would_be_overwritten]" in error
     assert "docs/new.md" in error
     assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_a_tracked_file_replaced_by_a_directory_of_untracked_data(tmp_path, capsys):
+    """A rollback's ``reset --hard`` would delete the untracked contents.
+
+    ``git diff --binary HEAD`` only records the tracked deletion of
+    ``README.md``; the directory that replaced it is invisible to the patch, so
+    restoring the previous commit destroys what is inside it.
+    """
+    deployment = make_deployment(tmp_path)
+    readme = deployment.work / "README.md"
+    readme.unlink()
+    readme.mkdir()
+    (readme / "notes.txt").write_text("operator data no patch captures\n")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [untracked_under_deleted_path]" in error
+    assert "README.md" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert not state_path(deployment).exists()
+    assert world.gate_calls == [] and world.schedule_calls == []
