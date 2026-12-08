@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from app.capture.wal_writer import RotationStatus
 from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
+from app.gateway import engine_routing as _engine_routing
 from app.gateway.context_metadata import enrich_model_context_metadata
 from app.gateway.metadata_enrichment import attach_parity_metadata
 from app.log_safety import clean_log_value
@@ -497,6 +498,18 @@ async def get_server_status(client_id: str) -> Any:
         "idle_seconds": round(idle_secs),
         "idle_unload_minutes": idle_minutes,
         "backend_url": _llama_server_url,
+        # Engine-suffix routing (additive): the configured engine→API-base map
+        # and the engines the caretaker catalogue declares for the ACTIVE
+        # model, so a `<model>@<engine>` measurement is traceable from this
+        # body. Both are empty when `engine_urls` is not configured.
+        "engine_routing": {
+            "configured": _engine_routing.configured_engine_urls(),
+            "current_model_engines": list(
+                _engine_routing.model_engines(
+                    getattr(_model_manager, "models", None), current_model
+                )
+            ),
+        },
         "total_crashes": len(_model_manager.crash_history),
         "last_crash": _model_manager.last_crash.to_dict() if _model_manager.last_crash else None,
         "vram": vram,

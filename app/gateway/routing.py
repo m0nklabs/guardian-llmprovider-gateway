@@ -32,8 +32,10 @@ from app.capture.schema import BuildContext, _utc_now_iso
 from app.capture.stream_assembler import StreamResponseAssembler
 from app.engine.manager import ActiveRequestSlot, ModelLoadError
 from app.gateway import caretaker_runtime as _caretaker_runtime
+from app.gateway import engine_routing as _engine_routing
 from app.gateway.normalization import openai_error_response
 from app.gateway.streaming import StreamProgressWatchdog
+from app.local_inference.models import reject_unserved_inference_model
 from app.log_safety import clean_log_value
 from app.proxy.anthropic_bridge import _format_sse_event
 from app.proxy.responses_bridge import (
@@ -314,6 +316,18 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     if not _is_cloud_or_guardian_route(requested_model):
         _enforce_key_model_allowed(request, requested_model)
 
+    # ── Engine-suffixed local ids: <model-id>@<engine> ─────────────────
+    # Decided on the id AS SENT (the allowlist above already matched it),
+    # before model resolution: only a tail that names a configured engine is a
+    # suffix. An unknown tail keeps the whole string as the model id and dies
+    # in the normal unserved-model path below — never a silent base_url
+    # fallback. Without `engine_urls` configured this block is a no-op.
+    engine_urls = _engine_routing.configured_engine_urls()
+    engine_requested_id = requested_model
+    requested_model, engine = _engine_routing.split_engine_suffix(
+        requested_model, engine_urls
+    )
+
     # Client may request a smaller context window than configured. Header is
     # preferred (no OpenAI-spec clash); body field is a fallback for clients
     # that can't set custom headers.
@@ -331,6 +345,32 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     current_model = await _model_manager.get_current_model()
     requested_model = _resolve_or_reject_inference_model(requested_model, current_model)
     json_body["model"] = requested_model
+
+    # Selected engine variant: the model must actually declare it in the
+    # caretaker catalogue AND the engine must have a configured URL, otherwise
+    # the request is "not served" (404 model_not_served, no upstream call).
+    # The suffix was already stripped from ``json_body["model"]`` above, so the
+    # engine never receives an id it does not know; the upstream URL is built
+    # with the same validated ``/v1`` builder as the default hop (#75).
+    if engine is not None:
+        try:
+            engine_base_url = _engine_routing.served_engine_url(
+                engine,
+                requested_model,
+                _model_manager.models.get(requested_model),
+                engine_urls,
+            )
+        except _engine_routing.EngineVariantNotServed:
+            reject_unserved_inference_model(engine_requested_id)
+        upstream_url = backend_v1_url(
+            _engine_routing.engine_target_url(engine_base_url), path
+        )
+        logger.info(
+            "🔀 Engine route '%s': model '%s' via engine '%s'",
+            clean_log_value(engine_requested_id),
+            clean_log_value(requested_model),
+            clean_log_value(engine),
+        )
 
     # ── Detect image inputs early (needed for cloud vision fallback + local path) ──
     has_image_inputs = False

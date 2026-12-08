@@ -20,8 +20,12 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from app.gateway import engine_routing
 from app.gateway.metadata_enrichment import attach_parity_metadata
-from app.local_inference.models import strip_namespaced_local_address
+from app.local_inference.models import (
+    reject_unserved_inference_model,
+    strip_namespaced_local_address,
+)
 from app.paths import local_models_file
 
 logger = logging.getLogger("Guardian")
@@ -265,6 +269,10 @@ async def list_models(request: Request, client_id: str) -> dict[str, Any]:
     models_list = []
     try:
         namespaced = _local_namespaced_addresses()
+        # Engine-suffix routing (additive): empty unless the local provider
+        # document maps at least one engine to its own URL. Without it this
+        # loop produces exactly the pre-feature list.
+        engine_urls = engine_routing.configured_engine_urls()
         seen_canonical: set[str] = set()
         for public_name, canonical_name in _model_manager.get_public_model_map().items():
             # Namespaced-only advertising (operator decision 2026-10-22): the
@@ -277,9 +285,28 @@ async def list_models(request: Request, client_id: str) -> dict[str, Any]:
                 if canonical_name in seen_canonical:
                     continue
                 seen_canonical.add(canonical_name)
-                models_list.append(await build_model_metadata_entry(addr, canonical_name, client_id))
+                advertised_id = addr
             else:
-                models_list.append(await build_model_metadata_entry(public_name, canonical_name, client_id))
+                advertised_id = public_name
+            models_list.append(
+                await build_model_metadata_entry(advertised_id, canonical_name, client_id)
+            )
+            # One extra entry per engine variant the caretaker declares AND the
+            # provider can route: ``<advertised-id>@<engine>``. The variant id
+            # is what a client sends to select that engine; the bare id keeps
+            # the default route.
+            for engine in engine_routing.model_engines(
+                _model_manager.models, canonical_name
+            ):
+                if engine not in engine_urls:
+                    continue
+                variant = await build_model_metadata_entry(
+                    f"{advertised_id}{engine_routing.SUFFIX_SEPARATOR}{engine}",
+                    canonical_name,
+                    client_id,
+                )
+                variant["engine"] = engine
+                models_list.append(variant)
     except Exception as e:
         logger.error(f"Failed to list models: {e}")
 
@@ -386,16 +413,33 @@ async def model_metadata(model_id: str, request: Request, client_id: str) -> dic
             )
             return entry
 
+    # Engine-suffixed local ids (``<model-id>@<engine>``): advertised by
+    # list_models, so metadata must resolve them too. Cloud addresses were
+    # resolved (and returned) above; an unknown tail is not a suffix at all and
+    # keeps the pre-existing unknown-model path.
+    engine_urls = engine_routing.configured_engine_urls()
+    lookup_id, engine = engine_routing.split_engine_suffix(model_id, engine_urls)
+
     public_models = _model_manager.get_public_model_map()
-    canonical_name = public_models.get(model_id)
+    canonical_name = public_models.get(lookup_id)
     if canonical_name is None:
         try:
-            stripped = strip_namespaced_local_address(model_id)
+            stripped = strip_namespaced_local_address(lookup_id)
             canonical_name = _model_manager.resolve_model(
-                stripped if stripped is not None else model_id
+                stripped if stripped is not None else lookup_id
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if engine is not None:
+        try:
+            engine_routing.served_engine_url(
+                engine,
+                canonical_name,
+                _model_manager.models.get(canonical_name),
+                engine_urls,
+            )
+        except engine_routing.EngineVariantNotServed:
+            reject_unserved_inference_model(model_id)
     return await build_model_metadata_entry(model_id, canonical_name, client_id)
 
 
