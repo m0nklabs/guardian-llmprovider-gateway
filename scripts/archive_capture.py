@@ -389,7 +389,10 @@ LOCK_NAME = ".archive.lock"
 #: describes the archive, and it is only read or written with
 #: ``--remove-orphan-media`` — a default run leaves the archive untouched.
 MEDIA_REF_INDEX_NAME = "MEDIA_REF_INDEX.json"
-MEDIA_REF_INDEX_VERSION = 1
+#: Version 2 added ``provenance``: the removal record has to name the archived
+#: segment (or the manifest) that recorded each digest it failed, and a version-1
+#: index cannot answer that.  Mismatch means one full re-read, never a guess.
+MEDIA_REF_INDEX_VERSION = 2
 
 #: The one-line-per-file record of orphan-media removals (issue #175).  It is
 #: append-only, fsynced — the file **and** the directory entry that names it —
@@ -1209,10 +1212,143 @@ class MediaScan:
     unnamed: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class _LocalSegmentScan:
+    """One local segment's parsed references, cached under its version stamp."""
+
+    stamp: tuple[int, int]
+    names: frozenset[str] = frozenset()
+    mentioned: frozenset[str] = frozenset()
+    unreadable: bool = False
+    unnamed: bool = False
+
+
+class LocalReferenceCache:
+    """The media references of the segments that stay local, read incrementally.
+
+    The plan establishes this set once, before any write; step 8 must establish it
+    again immediately before **every** unlink, because a run takes minutes and a
+    segment that rotates in while an earlier file is hashed or its removal record
+    is fsynced names a file that is still in the plan (review finding "Stale
+    protections").  Re-reading every segment per removal would decompress the whole
+    source tree once per file, so each segment's parsed references are cached under
+    its ``(size, mtime_ns)`` stamp: a refresh costs one directory pass plus the
+    segments that are new or changed, and never the ones already read.
+
+    The answer is exactly what one full pass over the current directory state
+    yields: a segment that is gone no longer protects anything, an unreadable one
+    and a record that names no file both stay doubt, and a name a segment mentions
+    is protected even when the digest it recorded cannot be compared.
+    """
+
+    def __init__(self, source: pathlib.Path) -> None:
+        self._source = source
+        self._scans: dict[str, _LocalSegmentScan] = {}
+
+    def refresh(self, *, excluded: Collection[pathlib.Path] = ()) -> MediaScan:
+        """Scan the source directory again; only new or changed segments are read."""
+        excluded_paths = {str(path) for path in excluded}
+        names: set[str] = set()
+        mentioned: set[str] = set()
+        segments = 0
+        unreadable: list[str] = []
+        unnamed: list[str] = []
+        seen: dict[str, _LocalSegmentScan] = {}
+        try:
+            with os.scandir(self._source) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink() or not entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            continue
+                    except OSError:
+                        # A rotation race can drop an entry between ``scandir`` and
+                        # this check: a segment that is provably gone cannot protect
+                        # anything.  Every other failure leaves its kind *unknown*,
+                        # and skipping it would drop its references out of the set
+                        # that protects media — so that is doubt, and doubt withholds
+                        # the media deletes.
+                        if inspect_path(pathlib.Path(entry.path)).absent:
+                            continue
+                        unreadable.append(entry.name)
+                        continue
+                    if entry.name.startswith("."):
+                        continue
+                    if not entry.name.endswith(LOCAL_REF_SUFFIXES):
+                        continue
+                    path = pathlib.Path(entry.path)
+                    if str(path) in excluded_paths:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        # Its version cannot be established, so a cached scan may be
+                        # stale; re-reading is the only honest answer, and a failed
+                        # inspection is doubt rather than an empty reference set.
+                        if inspect_path(path).absent:
+                            continue
+                        unreadable.append(entry.name)
+                        continue
+                    stamp = (info.st_size, info.st_mtime_ns)
+                    cached = self._scans.get(entry.name)
+                    if cached is not None and cached.stamp == stamp:
+                        scan = cached
+                    else:
+                        scan = self._read(path, stamp)
+                    seen[entry.name] = scan
+                    if scan.unreadable:
+                        unreadable.append(entry.name)
+                        continue
+                    if scan.names:
+                        segments += 1
+                    names.update(scan.names)
+                    mentioned.update(scan.mentioned)
+                    if scan.unnamed:
+                        unnamed.append(entry.name)
+        except OSError:
+            # An unreadable source directory was already refused by the source
+            # guard; reaching here means it vanished mid-run.
+            unreadable.append(str(self._source))
+        # A segment that vanished — or whose version could not be established and
+        # was reported as doubt — no longer answers for anything, so its cache
+        # entry must not survive this refresh.
+        self._scans = seen
+        return MediaScan(
+            names=frozenset(names),
+            mentioned=frozenset(mentioned),
+            segments=segments,
+            unreadable=tuple(unreadable),
+            unnamed=tuple(unnamed),
+        )
+
+    @staticmethod
+    def _read(path: pathlib.Path, stamp: tuple[int, int]) -> _LocalSegmentScan:
+        """Read one segment once, into the shape a refresh merges."""
+        mentions = segment_mentions_media(path)
+        if mentions is None:
+            return _LocalSegmentScan(stamp=stamp, unreadable=True)
+        if not mentions:
+            return _LocalSegmentScan(stamp=stamp)
+        references, problems, _digests, error = read_segment_references(path)
+        if error:
+            return _LocalSegmentScan(stamp=stamp, unreadable=True)
+        return _LocalSegmentScan(
+            stamp=stamp,
+            names=frozenset(reference.name for reference in references),
+            mentioned=frozenset(
+                [reference.name for reference in references]
+                + [problem.name for problem in problems if problem.name]
+            ),
+            unnamed=any(not problem.name for problem in problems),
+        )
+
+
 def collect_local_media_references(
     source: pathlib.Path,
     *,
     excluded: Collection[pathlib.Path] = (),
+    cache: LocalReferenceCache | None = None,
 ) -> MediaScan:
     """Collect the media files referenced by every segment that stays local.
 
@@ -1229,63 +1365,14 @@ def collect_local_media_references(
     A record that names no file is reported the same way in
     :attr:`MediaScan.unnamed`, and a *named* record with an unusable digest still
     contributes its name through :attr:`MediaScan.mentioned`.
+
+    ``cache`` is for a caller that asks this question repeatedly — the removal
+    loop, once per file, immediately before each unlink — so it pays only for the
+    segments that changed since its previous answer.  Without one, every call is a
+    full pass.
     """
-    excluded_paths = {str(path) for path in excluded}
-    names: set[str] = set()
-    mentioned: set[str] = set()
-    segments = 0
-    unreadable: list[str] = []
-    unnamed: list[str] = []
-    try:
-        with os.scandir(source) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                        continue
-                except OSError:
-                    # A rotation race can drop an entry between ``scandir`` and this
-                    # check: a segment that is provably gone cannot protect
-                    # anything.  Every other failure leaves its kind *unknown*, and
-                    # skipping it would drop its references out of the set that
-                    # protects media — so that is doubt, and doubt withholds the
-                    # media deletes.
-                    if inspect_path(pathlib.Path(entry.path)).absent:
-                        continue
-                    unreadable.append(entry.name)
-                    continue
-                if entry.name.startswith("."):
-                    continue
-                if not entry.name.endswith(LOCAL_REF_SUFFIXES):
-                    continue
-                path = pathlib.Path(entry.path)
-                if str(path) in excluded_paths:
-                    continue
-                mentions = segment_mentions_media(path)
-                if mentions is None:
-                    unreadable.append(entry.name)
-                    continue
-                if not mentions:
-                    continue
-                references, problems, _digests, error = read_segment_references(path)
-                if error:
-                    unreadable.append(entry.name)
-                    continue
-                segments += 1
-                names.update(reference.name for reference in references)
-                mentioned.update(reference.name for reference in references)
-                mentioned.update(problem.name for problem in problems if problem.name)
-                if any(not problem.name for problem in problems):
-                    unnamed.append(entry.name)
-    except OSError:
-        # An unreadable source directory was already refused by the source guard;
-        # reaching here means it vanished mid-run.
-        unreadable.append(str(source))
-    return MediaScan(
-        names=frozenset(names),
-        mentioned=frozenset(mentioned),
-        segments=segments,
-        unreadable=tuple(unreadable),
-        unnamed=tuple(unnamed),
+    return (cache if cache is not None else LocalReferenceCache(source)).refresh(
+        excluded=excluded
     )
 
 
@@ -1475,10 +1562,21 @@ class ArchiveMediaIndex:
     usable digest (so "does the archive describe these bytes" cannot be answered);
     ``unreadable`` maps a segment that could not be fully read to its error — its
     references are unknown, which is doubt, not an empty answer.
+
+    ``provenance`` is what makes a removal record honest: per media name, per
+    digest, the archived segments that recorded it.  Without it the record of a
+    file only the *archive* names had ``segments=none`` while archived segments
+    were exactly the evidence that authorised the removal (review finding "Missing
+    provenance").  The manifest's own rows are added at read time, naming
+    ``SHA256SUMS`` as their origin.
     """
 
     segments: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     references: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    #: media name -> digest -> the archived segment names that recorded it.
+    provenance: dict[str, dict[str, set[str]]] = dataclasses.field(
+        default_factory=dict
+    )
     opaque: dict[str, str] = dataclasses.field(default_factory=dict)
     unreadable: dict[str, str] = dataclasses.field(default_factory=dict)
     #: ``segment -> (size, mtime_ns)`` the operator explicitly accepted as
@@ -1497,6 +1595,11 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
     digest: filtering the invalid ones out would silently shrink the evidence the
     archive is known to describe, and the matching segment stamps would keep the
     archive from ever being read again.
+
+    ``provenance`` is validated against ``references`` for the same reason: the
+    two must name exactly the same (name, digest) pairs, or the index is rejected
+    and rebuilt instead of letting a removal record cite an origin that is not in
+    the evidence (or lose the origin of a digest that is).
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1537,6 +1640,40 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
         ):
             return None
         index.references[name] = {value.lower() for value in values}
+    raw_provenance = data.get("provenance")
+    if not isinstance(raw_provenance, dict):
+        # Missing provenance is an unusable index, not an index without origins:
+        # the removal record must name the segment that recorded each digest, and a
+        # version-1 cache cannot say.  One full re-read rebuilds it.
+        return None
+    for name, by_digest in raw_provenance.items():
+        if not isinstance(name, str) or safe_media_name(f"{MEDIA_SUBDIR}/{name}") is None:
+            return None
+        if not isinstance(by_digest, dict) or not by_digest:
+            return None
+        origins: dict[str, set[str]] = {}
+        for digest, segments in by_digest.items():
+            if not isinstance(digest, str) or not is_hex_digest(digest.lower()):
+                return None
+            if (
+                not isinstance(segments, list)
+                or not segments
+                or not all(
+                    isinstance(segment, str) and is_segment_name(segment)
+                    for segment in segments
+                )
+            ):
+                return None
+            origins[digest.lower()] = {str(segment) for segment in segments}
+        index.provenance[name] = origins
+    # The two maps describe the same evidence.  An index that disagrees with itself
+    # would let a record name an origin the reference does not have, or lose the
+    # origin of a digest it does have — so it is unusable as a whole.
+    if set(index.provenance) != set(index.references):
+        return None
+    for name, digests in index.provenance.items():
+        if set(digests) != index.references[name]:
+            return None
     for key, target in (("opaque", index.opaque), ("unreadable", index.unreadable)):
         raw = data.get(key, {})
         if not isinstance(raw, dict) or not all(
@@ -1576,6 +1713,13 @@ def write_archive_media_index(
                 "references": {
                     name: sorted(values)
                     for name, values in sorted(index.references.items())
+                },
+                "provenance": {
+                    name: {
+                        digest: sorted(segments)
+                        for digest, segments in sorted(by_digest.items())
+                    }
+                    for name, by_digest in sorted(index.provenance.items())
                 },
                 "opaque": dict(sorted(index.opaque.items())),
                 "unreadable": dict(sorted(index.unreadable.items())),
@@ -1635,6 +1779,10 @@ def scan_archive_media_index(
     if base is not None:
         index.segments = dict(base.segments)
         index.references = {name: set(values) for name, values in base.references.items()}
+        index.provenance = {
+            name: {digest: set(segments) for digest, segments in by_digest.items()}
+            for name, by_digest in base.provenance.items()
+        }
         index.opaque = dict(base.opaque)
         index.unreadable = dict(base.unreadable)
         index.accepted = dict(base.accepted)
@@ -1650,6 +1798,12 @@ def scan_archive_media_index(
         _references, problems, digests, error = read_segment_references(path)
         for name, values in digests.items():
             index.references.setdefault(name, set()).update(values)
+            for digest in values:
+                # The record of a removal must name the record it failed; this is
+                # where that origin is learned, per digest, from the segment itself.
+                index.provenance.setdefault(name, {}).setdefault(
+                    digest, set()
+                ).add(segment_name)
         for problem in problems:
             # A *named* problem is doubt about that name's bytes even when another
             # segment records a usable digest for it: the unusable record may still
@@ -1730,6 +1884,13 @@ class ArchivedMediaFacts:
     """Everything the archive itself records about media bytes, ready to consult."""
 
     digests: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
+    #: media name -> digest -> every record that supplied it: an archived segment
+    #: name, or ``SHA256SUMS`` for a row of the archive's own manifest.  A removal
+    #: record cites these, so an archive-only removal can name its real origin
+    #: instead of ``segments=none``.
+    provenance: dict[str, dict[str, frozenset[str]]] = dataclasses.field(
+        default_factory=dict
+    )
     opaque: dict[str, str] = dataclasses.field(default_factory=dict)
     #: Archived segments whose references could not be read.  No removal is
     #: provably safe while one is *unaccepted*.
@@ -1756,11 +1917,20 @@ def archived_media_facts(
     mtime_ns)`` the operator saw — a segment that changed is doubt again.
     """
     digests = {name: set(values) for name, values in index.references.items()}
+    provenance = {
+        name: {digest: set(segments) for digest, segments in by_digest.items()}
+        for name, by_digest in index.provenance.items()
+    }
     manifest, doubt = manifest_media_digests(archive)
     if doubt:
         return ArchivedMediaFacts(doubt=doubt)
     for name, values in manifest.items():
         digests.setdefault(name, set()).update(values)
+        for value in values:
+            # A manifest row is an archive reference too, and it is the only one a
+            # name can have when no archived segment recorded it: the record names
+            # the file it was read from rather than inventing a segment.
+            provenance.setdefault(name, {}).setdefault(value, set()).add(SUMS_NAME)
     unreadable = tuple(
         sorted(name for name in index.unreadable if name in inventory)
     )
@@ -1773,6 +1943,13 @@ def archived_media_facts(
     )
     return ArchivedMediaFacts(
         digests={name: frozenset(values) for name, values in digests.items()},
+        provenance={
+            name: {
+                digest: frozenset(segments)
+                for digest, segments in sorted(by_digest.items())
+            }
+            for name, by_digest in sorted(provenance.items())
+        },
         opaque=dict(index.opaque),
         unreadable=unreadable,
         accepted_unreadable=accepted,
@@ -1840,13 +2017,14 @@ class RunOutcome:
 class OrphanMedia:
     """One media file that fails its reference but no record describes its bytes.
 
-    ``expected`` is the evidence for the block: digest -> the frozen segments that
-    recorded it for this name.  It is kept in the removal record, because that
-    record must say which row of evidence this file failed, not just that some
-    check failed.  A file that only the *archive* names has no frozen segment at
-    all: ``expected`` and ``segments`` are then empty and the record says
-    ``none``, while ``archived`` carries the archive's own references — the
-    evidence that was failed.
+    ``expected`` is the evidence for the block: digest -> the records that recorded
+    it for this name, and those records are kept in the removal record because it
+    must say which row of evidence this file failed, not just that some check
+    failed.  A frozen candidate's records are its frozen segments; a file only the
+    *archive* names has archived segments (or the archive's own ``SHA256SUMS``) as
+    its records — naming them is the whole point of :attr:`origin` (review finding
+    "Missing provenance").  ``segments`` is therefore never empty for a removal
+    that may happen: a candidate no record names at all is doubt and is kept.
     """
 
     name: str
@@ -1858,6 +2036,10 @@ class OrphanMedia:
     #: none of them (that is condition 2), and the record says so explicitly, so a
     #: removal can be audited from its own line.
     archived: tuple[str, ...] = ()
+    #: ``"frozen"`` when a frozen segment's reference is what the file failed (that
+    #: segment still has to verify before the removal); ``"archive"`` when only the
+    #: archive's own record names it (nothing of this run's has to verify first).
+    origin: str = "frozen"
 
     @property
     def rel(self) -> str:
@@ -1878,10 +2060,16 @@ class OrphanMedia:
 
         Comma-joined fields are unambiguous because neither a segment name nor a
         media name can contain a comma (see :data:`_MEDIA_NAME_CHARS` and the
-        writer's ``guardian_capture_<timestamp>_<seq>.jsonl.gz`` shape).  An
-        empty field is written as ``none``: the archive-only population has no
-        frozen segment to name, and the record has to say that on purpose rather
-        than look like a field that was dropped.
+        writer's ``guardian_capture_<timestamp>_<seq>.jsonl.gz`` shape), and
+        ``SHA256SUMS`` cannot collide with a segment name.
+
+        ``expected`` and ``segments`` describe the comparison that was made and the
+        record that supplied it: the frozen segment(s) for a file that failed its
+        own reference, and the archived segment(s) — or ``SHA256SUMS`` — for the
+        population only the archive names.  ``none`` in ``segments`` therefore means
+        "no record named this file at all", which is doubt: such a file never
+        reaches this method.  ``archived`` carries every digest the archive records,
+        which is a superset of ``expected`` for an archive-only removal.
         """
         return (
             f"{stamp} {status} name={self.name} measured={self.measured} "
@@ -1998,6 +2186,10 @@ class Archiver:
         self._orphan_blocked_segments: set[str] = set()
         #: The index this run read (and maybe topped up); written back in step 9.
         self._archive_index: ArchiveMediaIndex | None = None
+        #: The references of the segments that stay local, cached per segment
+        #: version: the plan asks once, and step 8 asks again immediately before
+        #: every unlink so a segment that rotated in mid-run still protects its file.
+        self._local_references = LocalReferenceCache(self.source)
         self._use_rsync = self.copier == "rsync" or (
             self.copier == "auto" and shutil.which("rsync") is not None
         )
@@ -2786,7 +2978,9 @@ class Archiver:
 
         # The protected set: every media file a segment that stays local refers to.
         scan = collect_local_media_references(
-            self.source, excluded=[candidate.path for candidate in self._frozen]
+            self.source,
+            excluded=[candidate.path for candidate in self._frozen],
+            cache=self._local_references,
         )
         # ``mentioned``, not ``names``: a segment that names a file keeps it even
         # when the digest it recorded cannot be compared with the bytes on disk.
@@ -3248,7 +3442,7 @@ class Archiver:
                 f"{orphan.measured[:16]}… and no local segment references it; "
                 + (
                     "removed after the segment(s) naming it verify in the archive"
-                    if orphan.expected
+                    if orphan.origin == "frozen"
                     else "nothing has to verify first, the archive's own record was "
                     "read"
                 ),
@@ -3277,6 +3471,14 @@ class Archiver:
         reported, not silently skipped.  The digest is measured here because
         condition 2 needs the bytes on disk, and a file that cannot be read is
         doubt about that file: it stays and the run fails.
+
+        The evidence each candidate failed is carried into the plan as ``expected``
+        — digest -> the archived segment(s) or ``SHA256SUMS`` row that recorded it,
+        read from :attr:`ArchivedMediaFacts.provenance` — so the removal record can
+        name its real origin instead of writing ``segments=none`` over archived
+        segments that were exactly what authorised the removal.  A name the archive
+        records a digest for but not an origin is doubt: it is kept and the run
+        fails, because no auditable record could be written for its removal.
         """
         names = [
             name
@@ -3318,11 +3520,33 @@ class Archiver:
             if measured in facts.digests.get(name, frozenset()):
                 matched += 1
                 continue
+            provenance = facts.provenance.get(name, {})
+            recorded = facts.digests.get(name, frozenset())
+            if recorded and not provenance:
+                # The archive records a digest for the name but not where it read
+                # it: the evidence cannot be audited, and a removal record that said
+                # ``segments=none`` would hide exactly that.  Doubt keeps the file.
+                self._line(
+                    FAIL,
+                    f"{MEDIA_SUBDIR}/{name}: the archive records a digest for this "
+                    "name but not the record it came from — kept",
+                )
+                self._media_failures.append(
+                    f"{MEDIA_SUBDIR}/{name}: archive provenance unknown, kept"
+                )
+                continue
             self._orphan_media[name] = OrphanMedia(
                 name=name,
                 size=probe.info.st_size,
                 measured=measured,
-                expected=(),
+                # The digest comparison that authorised this candidate, and the
+                # record that supplied each digest: the archived segment that
+                # recorded it, or the archive's own SHA256SUMS row.
+                expected=tuple(
+                    (digest, tuple(sorted(segments)))
+                    for digest, segments in sorted(provenance.items())
+                ),
+                origin="archive",
             )
             planned += 1
         self._detail(
@@ -3350,6 +3574,13 @@ class Archiver:
             return (
                 "an archived reference to this name cannot be compared "
                 f"({facts.opaque[orphan.name]})"
+            )
+        if not orphan.expected and not orphan.archived:
+            # Nothing named these bytes, so there is no comparison to record and no
+            # evidence a removal record could cite: doubt, never a delete.
+            return (
+                "no record names these bytes at all, so no digest comparison can "
+                "authorise a removal"
             )
         archived = facts.digests.get(orphan.name, frozenset())
         if orphan.measured in archived:
@@ -3404,8 +3635,17 @@ class Archiver:
         Called after the segments verified (step 7) and after they were deleted, so
         a removal can never precede the archive copy it depends on, and a segment
         whose unlink failed is still on disk and protects its media again.  The
-        three conditions are re-measured immediately before the ``unlink``: minutes
-        pass in a run, and a new local segment may have arrived in the meantime.
+        three conditions are re-measured in the loop: the bytes are re-read, the
+        path is re-checked, and — immediately before the removal record and again
+        immediately before the ``unlink`` — the protected set is re-established
+        from the directory as it is *now*.  A run takes minutes, and a segment that
+        rotates in while an earlier file is hashed or its record fsynced names a
+        file that is still in the plan; one scan before the whole loop would delete
+        it anyway (review finding "Stale protections").  The second check closes the
+        record's own fsync window: the record is already durable there, so a keep is
+        spelled out by a second, additive line — a record without a removal is the
+        allowed direction.
+
         The record is appended **before** the unlink — a crash can leave a record
         without a removal, never a removal without a record.
         """
@@ -3427,65 +3667,24 @@ class Archiver:
                 self.outcome.orphan_bytes,
                 self.outcome.orphans_removed,
             )
-        fresh = collect_local_media_references(self.source)
-        # An unreadable segment *and* a record that names no file both leave the
-        # reference set unknown: the file may be one a staying segment needs, and
-        # the archive-only population is defined by "no local segment mentions it".
-        unknown = fresh.unreadable or fresh.unnamed
-        if unknown:
-            reason = "a local segment that stays cannot be read"
-            if fresh.unreadable:
-                self._line(
-                    FAIL,
-                    f"{fresh.unreadable[0]}: a local segment that stays cannot be "
-                    "read — no orphan media file is removed in this run",
-                )
-            else:
-                reason = (
-                    "a local segment that stays carries a media record that names "
-                    "no file"
-                )
-                self._line(
-                    FAIL,
-                    f"{fresh.unnamed[0]}: a local segment that stays carries a media "
-                    "record that names no file — no orphan media file is removed in "
-                    "this run",
-                )
-            for name in sorted(self._orphan_media):
-                self.outcome.orphans_kept += 1
-                self._orphan_kept.append((name, reason))
-            # Withholding the removals is the safe answer; reporting ``ok`` over it
-            # is not.  The reference check that authorises a removal could not be
-            # made, so the run is a media failure and `_finalize_result` turns that
-            # into ``result=media-failed`` and a non-zero exit — a green run here
-            # would hide exactly the defect this path exists to prevent.
-            listed = ", ".join(unknown[:3])
-            if len(unknown) > 3:
-                listed += f" and {len(unknown) - 3} more"
-            self._media_failures.append(
-                f"{len(self._orphan_media)} orphan media file(s) kept — {reason} "
-                f"({listed}), so no removal was made"
-            )
-            return [
-                self._orphan_media[name].rel for name in sorted(self._orphan_media)
-            ], 0, 0
-        staying = set(fresh.mentioned)
         media_root = pathlib.Path(os.path.realpath(self.source / MEDIA_SUBDIR))
+        fresh = self._local_references.refresh()
+        if fresh.unreadable or fresh.unnamed:
+            # An unreadable segment *and* a record that names no file both leave the
+            # reference set unknown: which files stay local cannot be established,
+            # so nothing is removed and the run says so.
+            return self._withhold_orphan_removals(
+                fresh, sorted(self._orphan_media)
+            )
         failures: list[str] = []
         freed = 0
         removed = 0
-        for name in sorted(self._orphan_media):
+        pending = sorted(self._orphan_media)
+        for index, name in enumerate(pending):
             orphan = self._orphan_media[name]
             source_path = self._media_source_path(name)
-            if name in staying:
-                self._line(
-                    SKIP,
-                    f"{orphan.rel}: kept — a segment that stays local references it",
-                )
-                self.outcome.orphans_kept += 1
-                self._orphan_kept.append(
-                    (name, "a segment that stays local references it")
-                )
+            if name in fresh.mentioned:
+                self._keep_orphan_for_a_local_reference(orphan)
                 continue
             if not self._deletable(source_path, media_root):
                 self._line(
@@ -3509,6 +3708,21 @@ class Archiver:
                 )
                 failures.append(orphan.rel)
                 continue
+            # Hashing took time.  Re-establish the protected set before the record is
+            # written: the common case — a segment that appeared mid-run — then
+            # leaves no "removed" line to correct.
+            fresh = self._local_references.refresh()
+            if fresh.unreadable or fresh.unnamed:
+                return self._withhold_orphan_removals(
+                    fresh,
+                    pending[index:],
+                    failures=failures,
+                    freed=freed,
+                    removed=removed,
+                )
+            if name in fresh.mentioned:
+                self._keep_orphan_for_a_local_reference(orphan)
+                continue
             stamp = utc_stamp(self._now())
             record = orphan.record(ORPHAN_REMOVED, stamp)
             try:
@@ -3520,6 +3734,38 @@ class Archiver:
                     "nothing removed",
                 )
                 failures.append(orphan.rel)
+                continue
+            # ... and once more immediately before the unlink.  Writing the record
+            # is fsync'd time as well, so the window it opens is the last one a
+            # protection check can close.
+            fresh = self._local_references.refresh()
+            if fresh.unreadable or fresh.unnamed:
+                reason = "the reference set became unknown while the record was written"
+                recorded = self._append_orphan_abort(
+                    orphan, "withheld-unknown-reference-set"
+                )
+                self._line(FAIL, f"{orphan.rel}: kept — {reason}")
+                self.outcome.orphans_kept += 1
+                self._orphan_kept.append((name, reason))
+                # The removal is withheld, so this run could not make the check it
+                # set out to make: that is a media failure either way.  When the
+                # additive line could not be written the log over-reports a delete,
+                # which is reported as a removal failure on top of it.
+                failures.append(orphan.rel)
+                if not recorded:
+                    self._line(
+                        FAIL,
+                        f"{orphan.rel}: the withheld removal could not be recorded "
+                        "in addition to its removal line",
+                    )
+                continue
+            if name in fresh.mentioned:
+                recorded = self._append_orphan_abort(
+                    orphan, "withheld-new-local-reference"
+                )
+                if not recorded:
+                    failures.append(orphan.rel)
+                self._keep_orphan_for_a_local_reference(orphan)
                 continue
             try:
                 os.unlink(str(source_path))
@@ -3538,6 +3784,70 @@ class Archiver:
         self.outcome.orphans_removed = removed
         self.outcome.orphan_bytes = freed
         return failures, freed, removed
+
+    def _keep_orphan_for_a_local_reference(self, orphan: OrphanMedia) -> None:
+        """Keep a candidate that a segment on disk now names; report it as a keep."""
+        reason = "a segment that stays local references it"
+        self._line(SKIP, f"{orphan.rel}: kept — {reason}")
+        self.outcome.orphans_kept += 1
+        self._orphan_kept.append((orphan.name, reason))
+
+    def _withhold_orphan_removals(
+        self,
+        fresh: MediaScan,
+        names: Collection[str],
+        *,
+        failures: Collection[str] = (),
+        freed: int = 0,
+        removed: int = 0,
+    ) -> tuple[list[str], int, int]:
+        """Keep every remaining candidate: the reference set cannot be established.
+
+        Reached both before the loop and mid-loop, when a segment that rotated in
+        turns unreadable (or carries a record that names no file) *after* planning.
+        The removals are withheld — that is the only safe answer — but reporting
+        ``ok`` over them is not: the reference check that authorises a removal could
+        not be made, so the run is a media failure and ``_finalize_result`` turns
+        that into ``result=media-failed`` and a non-zero exit.
+        """
+        reason = "a local segment that stays cannot be read"
+        unknown = fresh.unreadable
+        if fresh.unreadable:
+            self._line(
+                FAIL,
+                f"{fresh.unreadable[0]}: a local segment that stays cannot be "
+                "read — no orphan media file is removed in this run",
+            )
+        else:
+            reason = (
+                "a local segment that stays carries a media record that names no file"
+            )
+            self._line(
+                FAIL,
+                f"{fresh.unnamed[0]}: a local segment that stays carries a media "
+                "record that names no file — no orphan media file is removed in "
+                "this run",
+            )
+            unknown = fresh.unnamed
+        kept = sorted(names)
+        for name in kept:
+            self.outcome.orphans_kept += 1
+            self._orphan_kept.append((name, reason))
+        listed = ", ".join(unknown[:3])
+        if len(unknown) > 3:
+            listed += f" and {len(unknown) - 3} more"
+        self._media_failures.append(
+            f"{len(kept)} orphan media file(s) kept — {reason} "
+            f"({listed}), so no removal was made"
+        )
+        # The removals that already happened keep their counters, and the earlier
+        # per-file failures keep their report: a mid-loop withhold may not reset
+        # what this run really did.
+        for name in failures:
+            self._media_failures.append(f"{name}: orphan removal failed")
+        self.outcome.orphans_removed = removed
+        self.outcome.orphan_bytes = freed
+        return [self._orphan_media[name].rel for name in kept] + list(failures), freed, removed
 
     def _append_orphan_record(self, line: str) -> None:
         """Append one removal record to ``ORPHAN-MEDIA.log`` and make it durable.
@@ -3561,6 +3871,24 @@ class Archiver:
             os.chmod(str(log), self.file_mode)
         except OSError:
             pass
+
+    def _append_orphan_abort(self, orphan: OrphanMedia, code: str) -> bool:
+        """Say in the record that the removal the recorded line claims did not happen.
+
+        ``orphan-media-removed`` is written before the unlink by design, so the one
+        case that can contradict it afterwards — a segment that appeared while that
+        record was being fsynced — is recorded additively, exactly like a failed
+        unlink.  Returns whether the correction itself could be made durable.
+        """
+        try:
+            self._append_orphan_record(
+                orphan.record(ORPHAN_REMOVE_FAILED, utc_stamp(self._now()))
+                + f" error={code}"
+            )
+        except OSError:
+            self._line(FAIL, f"{orphan.rel}: could not record the withheld removal")
+            return False
+        return True
 
     def _append_orphan_failure(self, orphan: OrphanMedia, exc: OSError) -> None:
         """Say in the record that the removal the line above claims did not happen."""

@@ -4396,18 +4396,18 @@ def test_a_local_segment_that_becomes_unreadable_mid_run_fails_the_run(
     """
     image, _segment, _measured, _expected = orphan_fixture(sandbox)
     late = "guardian_capture_1800000000_9.jsonl.gz"
-    real_collect = archive.collect_local_media_references
+    real_refresh = archive.LocalReferenceCache.refresh
 
-    def collect_with_a_late_unreadable(source, *, excluded=()):
+    def refresh_with_a_late_unreadable(cache, *, excluded=()):
         if excluded:
             # The planning pass: the real tree, as the run itself sees it.
-            return real_collect(source, excluded=excluded)
+            return real_refresh(cache, excluded=excluded)
         # The re-measure at step 8: a segment rotated in after planning cannot be
         # read, so the reference set is unknown at exactly the wrong moment.
         return archive.MediaScan(unreadable=(late,))
 
     monkeypatch.setattr(
-        archive, "collect_local_media_references", collect_with_a_late_unreadable
+        archive.LocalReferenceCache, "refresh", refresh_with_a_late_unreadable
     )
 
     code = sandbox.archiver(remove_orphan_media=True).run()
@@ -4617,6 +4617,10 @@ def test_archived_reference_only_files_are_planned_by_the_same_path(
     assert tree["unarchived"].is_file(), (
         "no archive record names it, so it is not this population"
     )
+    assert not any(UNARCHIVED_LOCAL in line for line in orphan_lines(sandbox)), (
+        "a file no record names is never in the plan: nothing was compared, so "
+        "there is no evidence a removal record could cite"
+    )
     assert not tree["frozen"].is_file(), "the frozen segment archived as usual"
     assert (sandbox.dest / PLAIN_FROZEN).is_file()
 
@@ -4634,10 +4638,15 @@ def test_archived_reference_only_files_are_planned_by_the_same_path(
             name for name in expected if re.search(rf"name={re.escape(name)} ", line)
         )
         measured, gone, recorded_size = expected[name]
+        # ``segments=`` names the archived segment that recorded the digest this
+        # file failed, instead of the ``segments=none`` it used to write over the
+        # evidence that authorised the removal (review finding "Missing
+        # provenance"); ``expected=`` carries that same digest as the comparison.
         assert re.fullmatch(
             r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ orphan-media-removed "
             + rf"name={re.escape(name)} measured={measured} "
-            + rf"expected=none archived={gone} segments=none size={recorded_size}",
+            + rf"expected={gone} archived={gone} "
+            + rf"segments={re.escape(ARCHIVED_NAME)} size={recorded_size}",
             line,
         ), line
     assert lines[0].split("name=")[1].split(" ")[0] == min(
@@ -4808,6 +4817,311 @@ def test_archived_reference_only_files_are_swept_with_nothing_to_archive(
     assert fields["orphan_bytes"] == str(size)
     assert fields["result"] == archive.RESULT_NOTHING
     assert int(fields["freed"]) == int(fields["orphan_bytes"])
+
+
+MANIFEST_ONLY = "req-manifest-only_1.png"
+
+
+OPAQUE_ONLY = "req-opaque-only_1.png"
+
+
+def test_an_archive_only_name_with_only_an_unusable_reference_is_doubt(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name the archive records only without a usable digest is doubt, not a plan.
+
+    No digest can be compared with the bytes on disk, so there is nothing a removal
+    record could cite as the comparison that authorised the delete.  The file stays,
+    the reason says the record cannot be compared, and the run fails — the same
+    "doubt keeps everything" rule the frozen-candidate population already has.
+    """
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    image = make_media(sandbox.source, OPAQUE_ONLY, b"\x89PNG-opaque-only")
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [reference_block(f"media/{OPAQUE_ONLY}", "not-a-sha256")],
+        mtime=COLD,
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), "an uncomparable archived reference keeps the file"
+    assert "an archived reference to this name cannot be compared" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    assert OPAQUE_ONLY in reference_index(sandbox)["opaque"]
+    fields = audit_fields(sandbox)
+    assert fields["orphans_kept"] == "1"
+    assert fields["orphans_removed"] == "0"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_an_archive_only_record_names_the_manifest_when_that_is_its_origin(
+    sandbox: Sandbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name only ``SHA256SUMS`` records must cite the manifest, not a segment.
+
+    The manifest is an archive reference on its own: the media copy of a segment
+    that is gone leaves only its row.  The removal record has to name that origin —
+    inventing a segment and writing ``segments=none`` would both misreport the
+    evidence the removal was authorised by (review finding "Missing provenance").
+    """
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    image = make_media(sandbox.source, MANIFEST_ONLY, b"\x89PNG-manifest-only")
+    gone = hashlib.sha256(b"gone-manifest-only").hexdigest()
+    (sandbox.dest / archive.SUMS_NAME).write_text(
+        f"{gone}  {archive.MEDIA_SUBDIR}/{MANIFEST_ONLY}\n", encoding="utf-8"
+    )
+    measured = hashlib.sha256(image.read_bytes()).hexdigest()
+    size = image.stat().st_size
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    capsys.readouterr()
+
+    assert not image.exists(), "the manifest records other bytes for this name"
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 1, lines
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ orphan-media-removed "
+        + rf"name={re.escape(MANIFEST_ONLY)} measured={measured} "
+        + rf"expected={gone} archived={gone} segments={archive.SUMS_NAME} "
+        + rf"size={size}",
+        lines[0],
+    ), lines[0]
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1"
+    assert fields["result"] == archive.RESULT_NOTHING
+
+
+# ══════════════════════════════════════════════════════════════════════
+# The protected set is established again before every unlink
+#
+# ``staying`` used to be one scan before the whole removal loop.  A run takes
+# minutes, and a segment that rotates in while an earlier candidate is hashed
+# (or its removal record fsynced) names a file that is still in the plan; the
+# per-file digest check cannot see a *new reference*, so the file was deleted
+# anyway.  Both windows are pinned here, one test each, because the fix has a
+# check at each: before the record (the common case leaves no line to correct)
+# and again immediately before the unlink (the record's own fsync is time too).
+# ══════════════════════════════════════════════════════════════════════
+
+LATE_BY_HASH = "guardian_capture_1799000000_4.jsonl.gz"
+LATE_BY_FSYNC = "guardian_capture_1799100000_5.jsonl.gz"
+
+
+def test_a_segment_that_appears_while_an_earlier_file_is_hashed_keeps_the_later_one(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A segment that rotates in mid-run protects the file it names.
+
+    The hook fires inside the re-hash of the *first* candidate, which is the exact
+    window the review names ("while an earlier file is being hashed").  The new
+    segment names the *later* candidate, whose own digest still matches nothing and
+    whose removal was approved at plan time: with a stale protected set it was
+    deleted.  It must stay, and — because the check runs before the record — no
+    "removed" line may be written for it.
+    """
+    tree = archived_reference_only_fixture(sandbox)
+    first, second = tree["a"], tree["b"]
+    frozen = tree["frozen"]
+    real_sha256 = archive.sha256_file
+    fired: list[str] = []
+
+    def hash_with_a_late_segment(path):
+        path = pathlib.Path(path)
+        if path == first and not fired and not frozen.exists():
+            # Step 8 is in its removal loop: the frozen segment is gone and the
+            # first candidate is being re-hashed.  A segment now rotates in and
+            # names the *later* candidate.
+            make_media_segment(
+                sandbox.source,
+                LATE_BY_HASH,
+                [media_block(sandbox.source, second.name)],
+                mtime=WARM,
+            )
+            fired.append(LATE_BY_HASH)
+        return real_sha256(path)
+
+    monkeypatch.setattr(archive, "sha256_file", hash_with_a_late_segment)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert fired, "the segment must appear between the hash and the unlink"
+    assert not first.exists(), "its own reference still authorises the removal"
+    assert second.is_file(), "the later file stays — a segment on disk now names it"
+    assert "kept — a segment that stays local references it" in output, output
+    lines = orphan_lines(sandbox)
+    assert [line for line in lines if first.name in line], "the removal is recorded"
+    assert [line for line in lines if second.name in line] == [], (
+        "the keep happens before the record, so no 'removed' line is written for it"
+    )
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_OK
+
+
+LATE_NAMES_THE_HASHED_FILE = "guardian_capture_1799050000_7.jsonl.gz"
+
+
+def test_a_reference_that_appears_during_the_hash_is_seen_before_the_record(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The check before the record is what keeps the log honest.
+
+    Same window, but the segment that appears names the file whose digest is being
+    re-read.  The keep must be decided before ``orphan-media-removed`` is written:
+    a record that a second line has to contradict is allowed, but only for the
+    window no check can close — the record's own fsync.
+    """
+    tree = archived_reference_only_fixture(sandbox)
+    first, second = tree["a"], tree["b"]
+    frozen = tree["frozen"]
+    real_sha256 = archive.sha256_file
+    fired: list[str] = []
+
+    def hash_with_a_late_segment(path):
+        path = pathlib.Path(path)
+        if path == first and not fired and not frozen.exists():
+            make_media_segment(
+                sandbox.source,
+                LATE_NAMES_THE_HASHED_FILE,
+                [media_block(sandbox.source, first.name)],
+                mtime=WARM,
+            )
+            fired.append(LATE_NAMES_THE_HASHED_FILE)
+        return real_sha256(path)
+
+    monkeypatch.setattr(archive, "sha256_file", hash_with_a_late_segment)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert fired, "the segment must appear while the first file is re-read"
+    assert first.is_file(), "the file the new segment names is never unlinked"
+    assert not second.exists(), "the other candidate's evidence still stands"
+    assert "kept — a segment that stays local references it" in output, output
+    lines = orphan_lines(sandbox)
+    assert len(lines) == 1 and second.name in lines[0], (
+        "only the removal that really happened is recorded; the kept file got its "
+        "answer before the record was written"
+    )
+    assert orphan_lines(sandbox, archive.ORPHAN_REMOVE_FAILED) == [], (
+        "no record had to be corrected for the hash window"
+    )
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1"
+    assert fields["orphans_kept"] == "1"
+
+
+def test_a_segment_that_appears_while_the_record_is_fsynced_keeps_the_file(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The last window is the record's own fsync; the check is repeated there too.
+
+    ``orphan-media-removed`` is written and fsynced *before* the unlink, which is
+    time in which a segment can appear.  It names the file whose record was just
+    made durable, so the unlink is refused and the log gains an additive second
+    line: a record without a removal is the allowed direction, never the reverse.
+    """
+    tree = archived_reference_only_fixture(sandbox)
+    first, second = tree["a"], tree["b"]
+    frozen = tree["frozen"]
+    real_fsync_directory = archive.fsync_directory
+    fired: list[str] = []
+
+    def fsync_with_a_late_segment(path):
+        real_fsync_directory(path)
+        if not fired and not frozen.exists():
+            # The record of the first candidate is durable by now.
+            make_media_segment(
+                sandbox.source,
+                LATE_BY_FSYNC,
+                [media_block(sandbox.source, first.name)],
+                mtime=WARM,
+            )
+            fired.append(LATE_BY_FSYNC)
+
+    monkeypatch.setattr(archive, "fsync_directory", fsync_with_a_late_segment)
+
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    output = capsys.readouterr().out
+
+    assert fired, "the segment must appear while the record is being fsynced"
+    assert first.is_file(), "the file a new segment names is never unlinked"
+    assert not second.exists(), "the other candidate is unaffected"
+    assert "kept — a segment that stays local references it" in output, output
+    removed = orphan_lines(sandbox)
+    assert len(removed) == 2, "a record exists for both candidates"
+    aborted = orphan_lines(sandbox, archive.ORPHAN_REMOVE_FAILED)
+    assert len(aborted) == 1 and first.name in aborted[0], aborted
+    assert "error=withheld-new-local-reference" in aborted[0], aborted[0]
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1", (
+        "the aborted removal is not counted as removed"
+    )
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_OK
+
+
+def test_a_segment_that_becomes_unreadable_after_a_removal_withholds_the_rest(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The check runs per file, so doubt can appear *between* two removals.
+
+    The first candidate is already gone when a segment rotates in that cannot be
+    read: the reference set for the remaining candidate is unknown, so it stays,
+    the run is a media failure, and the counters still say what really happened
+    (one removal, one keep) instead of resetting to the pre-loop answer.
+    """
+    tree = archived_reference_only_fixture(sandbox)
+    first, second = tree["a"], tree["b"]
+    frozen = tree["frozen"]
+    first_size = first.stat().st_size
+    late = "guardian_capture_1799200000_6.jsonl.gz"
+    real_refresh = archive.LocalReferenceCache.refresh
+    fired: list[str] = []
+
+    def refresh_with_a_late_unreadable(cache, *, excluded=()):
+        if not fired and not excluded and not first.exists():
+            # One removal happened; now a segment appears that cannot be read.
+            make_segment(sandbox.source, late, mtime=WARM)
+            fired.append(late)
+            return archive.MediaScan(unreadable=(late,))
+        return real_refresh(cache, excluded=excluded)
+
+    monkeypatch.setattr(
+        archive.LocalReferenceCache, "refresh", refresh_with_a_late_unreadable
+    )
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert not frozen.exists(), "the frozen segment archived in this run"
+    assert fired, "the doubt must appear after the first removal"
+    assert not first.exists(), "the removal that already happened stands"
+    assert second.is_file(), "an unknown reference set authorises no further removal"
+    assert late in output and "cannot be read" in output, output
+    assert code == archive.EXIT_FAILURE, "a withheld removal is a failed check"
+    assert [line for line in orphan_lines(sandbox) if second.name in line] == [], (
+        "the kept candidate has no removal record"
+    )
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "1", "what already happened is still counted"
+    assert fields["orphan_bytes"] == str(first_size)
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
 
 
 def test_a_media_directory_that_cannot_be_listed_withholds_the_sweep(
