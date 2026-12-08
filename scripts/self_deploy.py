@@ -555,7 +555,13 @@ def deployment_code_dirt(
     status_proc = Git(repo, run).exec("status", "--porcelain", "--untracked-files=all")
     if status_proc.returncode != 0:
         return None
-    prefixes = deployment_code_paths(repo)
+    try:
+        prefixes = deployment_code_paths(repo)
+    except Exception:
+        # The gate's list is the authority; an unloadable module means the
+        # deployment-code paths cannot be proven, so let the caller record an
+        # unverifiable refusal instead of crashing before the restart.
+        return None
     return tuple(
         sorted(
             {

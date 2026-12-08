@@ -905,6 +905,28 @@ def test_worker_refuses_to_restart_when_the_tree_cannot_be_inspected(tmp_path, c
     assert "cannot inspect" in capsys.readouterr().out
 
 
+def test_worker_refuses_to_restart_when_the_gate_path_list_cannot_be_loaded(
+    tmp_path, capsys, monkeypatch
+):
+    """An unloadable gate module must be a recorded refusal, not a crash before restart."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    def broken_paths(repo):
+        raise RuntimeError("the gate module cannot be loaded")
+
+    monkeypatch.setattr(tool, "deployment_code_paths", broken_paths)
+    world = FakeWorld(deployment, restart_rcs=[0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == [] and world.health_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "cleanliness_unverifiable"
+
+
 def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal(
     tmp_path, capsys
 ):
