@@ -113,6 +113,9 @@ delete, so it is reported as ``[SKIP]`` and the segment still archives.
 **Never touched.**  The active WAL, ``*.tmp`` leftovers (the writer's startup sweep
 owns those), and anything outside the source directory.  ``media/`` is entered only
 for a file a frozen segment references: no directory walk, no unreferenced file.
+The one exception is the opt-in below: ``--remove-orphan-media`` lists ``media/``
+one level deep to find the files only the *archive* names, and then only to
+compare their bytes with the archive's own record.
 A segment's ``.sha256`` sidecar travels with it (copied, verified, removed
 together) because nothing else would ever prune it: retention is disabled, and
 an orphaned sidecar is exactly what the manual run of 2026-11-30 left behind.
@@ -142,8 +145,22 @@ serve as evidence for the segment that lists them.  Operator decision 2026-12-04
 delete them — not with ``rm``, as a recorded tool behaviour.
 
 ``--remove-orphan-media`` is **off by default**; without it this script behaves
-exactly as it did before.  With it, a file that fails its reference is removed
-only when **all three** facts are measured:
+exactly as it did before.  With it, **both** populations of orphaned bytes are
+planned, judged and removed by the same code:
+
+* a file a **frozen segment** names but whose digest matches the reference (the
+  41 blocked segments above — the removal unblocks them in the same run);
+* a file **only the archive names** (the 5 171): no local segment mentions it,
+  and the archive's own record names it but describes other bytes.  The
+  frozen-candidate path never sees these files, so they are collected by listing
+  ``media/`` one level deep and comparing them with the archive's record.  That
+  population does not depend on any segment of the run, so it is swept even when
+  there is nothing to archive.  Comparing costs one digest measurement per file
+  whose name the archive records and that no local segment mentions: the
+  archive's record holds the digests it *expects*, and condition 2 is about the
+  bytes on disk, so there is nothing cheaper that is still an answer.
+
+A file is removed only when **all three** facts are measured:
 
 1. it is a regular file directly under ``media/`` (never a symlink, never a
    path that resolves elsewhere);
@@ -151,18 +168,21 @@ only when **all three** facts are measured:
    of the references recorded by the archive's own segments (an index, see
    below), the ``SHA256SUMS`` entries under ``media/``, and the digest of any
    file at that name in ``<archive>/media/``;
-3. no local segment that **stays local** references it (the same protected set
-   the media deletion already uses).
+3. no local segment references it — for the frozen-candidate population: no
+   segment that **stays local**; for the archive-only population: no segment at
+   all, which is what makes it that population.
 
-Anything else keeps the file **and its segment** local and says why.  A file
-whose bytes match *some* archived reference is never removed: those are the
-bytes a backfill can still move, and deleting them is the #157 loss class.
-Removal happens only after the segments that reference the file are verified in
-the archive (step 7) and deleted, so this run archives them too — the removal
-unblocks them in the same run.  A segment whose own ``unlink`` failed is still on
-disk, so the run's fresh reference scan protects its media again; a failed
-orphan ``unlink`` is recorded as failed (the log gets a second line saying so)
-and leaves the bytes where they are.
+Anything else keeps the file **and, for a file a frozen segment names, its
+segment** local and says why.  A file whose bytes match *some* archived
+reference is never removed: those are the bytes a backfill can still move, and
+deleting them is the #157 loss class.  Removal of a frozen-candidate file happens
+only after the segments that reference it are verified in the archive (step 7)
+and deleted, so this run archives them too.  A segment whose own ``unlink``
+failed is still on disk, so the run's fresh reference scan protects its media
+again; a failed orphan ``unlink`` is recorded as failed (the log gets a second
+line saying so) and leaves the bytes where they are.  Every removal — either
+population — is re-measured immediately before the ``unlink``: a file whose bytes
+changed, or that a segment which appeared mid-run now names, is kept.
 
 **The archive's own reference index.**  Answering condition 2 needs every digest
 the archive records for a name, and the archive's segments are gzip: there is no
@@ -193,8 +213,11 @@ record::
 segment(s) in ``segments=`` recorded for that name (the reason it blocked),
 ``archived=`` every digest the archive records for it (``none`` when it records
 none — ``measured`` is never among them, that is condition 2), and ``size=`` the
-bytes freed.  ``--dry-run`` prints the same list with
-``orphan-media-would-remove`` and writes nothing.  The audit line counts them
+bytes freed.  An archive-only removal has no frozen segment to name, so its
+``expected=`` and ``segments=`` read ``none`` and ``archived=`` carries the
+evidence that was failed — the archive's own references for that name.
+``--dry-run`` prints the same list with ``orphan-media-would-remove`` and writes
+nothing.  The audit line counts them
 (``orphans_removed=``/``orphan_bytes=``/``orphans_kept=``) and so does ``--json``;
 ``freed=`` includes their bytes, so with the opt-in
 ``freed == bytes + media_bytes + orphan_bytes``.  The bytes are **gone**: no
@@ -1168,11 +1191,22 @@ class MediaScan:
     """The media names referenced by the segments that stay local."""
 
     names: frozenset[str] = frozenset()
+    #: Every media name a staying segment *mentions*, including a record whose
+    #: digest is unusable.  A name is a reason to keep the file even when its
+    #: bytes cannot be compared, so the archive-only sweep filters on this
+    #: stricter set: "no local segment references it" has to mean no local
+    #: segment names it at all, not just no comparable record of it.
+    mentioned: frozenset[str] = frozenset()
     #: Segments that really contributed references (not merely scanned).
     segments: int = 0
     #: Local files whose reference set could not be read.  Their references are
     #: unknown, so no media file may be deleted while one exists.
     unreadable: tuple[str, ...] = ()
+    #: Local segments carrying a record that names no file (an unparsable line,
+    #: a path outside ``media/``).  Which media files they reference is unknown,
+    #: which is doubt for the same reason an unreadable segment is: the file on
+    #: disk may be exactly the one that record describes.
+    unnamed: tuple[str, ...] = ()
 
 
 def collect_local_media_references(
@@ -1192,11 +1226,16 @@ def collect_local_media_references(
     An unreadable local file is named in :attr:`MediaScan.unreadable` rather than
     silently contributing an empty set: "this segment references nothing" and "I
     could not read this segment" are opposite answers with opposite consequences.
+    A record that names no file is reported the same way in
+    :attr:`MediaScan.unnamed`, and a *named* record with an unusable digest still
+    contributes its name through :attr:`MediaScan.mentioned`.
     """
     excluded_paths = {str(path) for path in excluded}
     names: set[str] = set()
+    mentioned: set[str] = set()
     segments = 0
     unreadable: list[str] = []
+    unnamed: list[str] = []
     try:
         with os.scandir(source) as entries:
             for entry in entries:
@@ -1227,19 +1266,88 @@ def collect_local_media_references(
                     continue
                 if not mentions:
                     continue
-                references, _problems, error = read_segment_media(path)
+                references, problems, _digests, error = read_segment_references(path)
                 if error:
                     unreadable.append(entry.name)
                     continue
                 segments += 1
                 names.update(reference.name for reference in references)
+                mentioned.update(reference.name for reference in references)
+                mentioned.update(problem.name for problem in problems if problem.name)
+                if any(not problem.name for problem in problems):
+                    unnamed.append(entry.name)
     except OSError:
         # An unreadable source directory was already refused by the source guard;
         # reaching here means it vanished mid-run.
         unreadable.append(str(source))
     return MediaScan(
-        names=frozenset(names), segments=segments, unreadable=tuple(unreadable)
+        names=frozenset(names),
+        mentioned=frozenset(mentioned),
+        segments=segments,
+        unreadable=tuple(unreadable),
+        unnamed=tuple(unnamed),
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class UnreferencedMedia:
+    """Local media files no local segment references, and what could not be read."""
+
+    #: ``name -> size`` for every regular file directly under ``media/`` that the
+    #: caller's reference set does not mention.
+    files: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: Directory entries whose kind or size could not be established.  Each one
+    #: may be a regular file the archive describes, so the sweep is incomplete
+    #: while one exists — and an incomplete sweep is reported, never skipped.
+    unreadable: tuple[str, ...] = ()
+    #: Non-empty when the media directory itself could not be inspected or
+    #: listed: then the population is unknown, which is doubt about every file.
+    error: str = ""
+
+
+def collect_unreferenced_media(
+    source: pathlib.Path, *, referenced: Collection[str]
+) -> UnreferencedMedia:
+    """List ``media/`` one level deep and keep the files *referenced* does not name.
+
+    This is where the archive-only population starts.  Until this finding the
+    orphan plan was filled only while processing a frozen candidate, so a file
+    that only the *archive* names — measured 2026-12-08: 5 171 of 12 530 archived
+    names — could never enter it.  The same name-level rule as the media copy path
+    applies: a file whose name any local segment mentions is not this population.
+    A symlink, a directory and a nested path are never candidates (condition 1),
+    and neither is an entry whose kind or size could not be inspected — that one
+    is reported instead.
+    """
+    media_dir = source / MEDIA_SUBDIR
+    probe = inspect_path(media_dir)
+    if probe.absent:
+        return UnreferencedMedia()
+    if probe.unreadable:
+        return UnreferencedMedia(
+            error=f"{media_dir} cannot be inspected ({probe.error})"
+        )
+    files: dict[str, int] = {}
+    unreadable: list[str] = []
+    try:
+        with os.scandir(media_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    if inspect_path(pathlib.Path(entry.path)).absent:
+                        continue
+                    unreadable.append(entry.name)
+                    continue
+                name = safe_media_name(f"{MEDIA_SUBDIR}/{entry.name}")
+                if name is None or name in referenced:
+                    continue
+                files[name] = size
+    except OSError as exc:
+        return UnreferencedMedia(error=f"{media_dir} cannot be listed ({exc})")
+    return UnreferencedMedia(files=files, unreadable=tuple(unreadable))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1735,7 +1843,10 @@ class OrphanMedia:
     ``expected`` is the evidence for the block: digest -> the frozen segments that
     recorded it for this name.  It is kept in the removal record, because that
     record must say which row of evidence this file failed, not just that some
-    check failed.
+    check failed.  A file that only the *archive* names has no frozen segment at
+    all: ``expected`` and ``segments`` are then empty and the record says
+    ``none``, while ``archived`` carries the archive's own references — the
+    evidence that was failed.
     """
 
     name: str
@@ -1767,13 +1878,16 @@ class OrphanMedia:
 
         Comma-joined fields are unambiguous because neither a segment name nor a
         media name can contain a comma (see :data:`_MEDIA_NAME_CHARS` and the
-        writer's ``guardian_capture_<timestamp>_<seq>.jsonl.gz`` shape).
+        writer's ``guardian_capture_<timestamp>_<seq>.jsonl.gz`` shape).  An
+        empty field is written as ``none``: the archive-only population has no
+        frozen segment to name, and the record has to say that on purpose rather
+        than look like a field that was dropped.
         """
         return (
             f"{stamp} {status} name={self.name} measured={self.measured} "
-            f"expected={','.join(self.expected_digests)} "
+            f"expected={','.join(self.expected_digests) or 'none'} "
             f"archived={','.join(sorted(self.archived)) or 'none'} "
-            f"segments={','.join(self.segments)} size={self.size}"
+            f"segments={','.join(self.segments) or 'none'} size={self.size}"
         )
 
 
@@ -1867,6 +1981,13 @@ class Archiver:
         self._media_delete_withheld: str = ""
         #: Media failures: reported, and never allowed to pass as a clean run.
         self._media_failures: list[str] = []
+        #: Every media name a frozen candidate mentions, comparable or not.  The
+        #: archive-only sweep must not touch a file one of them names.
+        self._frozen_media_names: set[str] = set()
+        #: Regular files directly under ``media/`` that no local segment mentions
+        #: (name -> size).  The archive-only population is this set intersected
+        #: with the names the archive records (flag only).
+        self._archive_only_media: dict[str, int] = {}
         #: media name -> the measured orphan file this run may remove (flag only).
         self._orphan_media: dict[str, OrphanMedia] = {}
         #: media name -> why a doubt kept it: the record is the answer, not silence.
@@ -2049,6 +2170,11 @@ class Archiver:
             f"ignored: {scan.ignored_files} non-segment file(s), "
             f"{scan.ignored_dirs} directory(ies) — media/ is entered only for a "
             "file a frozen segment references"
+            + (
+                ", and listed one level deep by the archive-only sweep"
+                if self.remove_orphan_media
+                else "; no directory walk, no unreferenced file"
+            )
         )
         self._record("candidates", PASS)
 
@@ -2096,11 +2222,18 @@ class Archiver:
         self._record("free-space", PASS)
 
         if not scan.candidates:
+            # "Nothing to copy" is not "nothing to reclaim": the files only the
+            # archive names depend on no segment of this run, so the sweep still
+            # runs — and is still recorded through the one removal path.
+            orphan_failures, orphan_freed, _orphan_removed = (
+                self._remove_orphan_media()
+            )
+            self.outcome.bytes_freed += orphan_freed
             self._line(PASS, "nothing to archive — copy, verify and delete skipped")
             self.outcome.result = RESULT_NOTHING
             self._record("copy", PASS)
             self._record("verify", PASS)
-            self._record("delete", PASS)
+            self._record("delete", FAIL if orphan_failures else PASS)
             return self._finish(self._record_run())
 
         # 6. copy
@@ -2600,6 +2733,13 @@ class Archiver:
                 continue
             if problems:
                 self._block_segment(candidate.name, "unusable media reference")
+                # A record that names no file may describe *any* media file: which
+                # files this segment needs is unknown, so "no local segment
+                # references it" cannot be established for any candidate and no
+                # media file may be deleted in this run.
+                self._frozen_media_names.update(
+                    problem.name for problem in problems if problem.name
+                )
                 for problem in problems:
                     self._line(
                         FAIL,
@@ -2608,6 +2748,11 @@ class Archiver:
                 self._media_failures.append(
                     f"{candidate.name}: unusable media reference"
                 )
+                if any(not problem.name for problem in problems):
+                    self._media_delete_withheld = (
+                        f"{candidate.name} carries a media record that names no file, "
+                        "so which media files stay local is unknown"
+                    )
 
         wanted: dict[str, MediaReference] = {}
         order: list[str] = []
@@ -2633,14 +2778,19 @@ class Archiver:
                     self._media_failures.append(
                         f"{reference.rel}: conflicting sha256 between references"
                     )
-        if not order:
+        # A frozen candidate must reference a file for the copy plan to have work,
+        # but the archive-only population does not: a run with nothing to archive
+        # still owes that sweep an answer when the opt-in is on.
+        if not order and not self.remove_orphan_media:
             return
 
         # The protected set: every media file a segment that stays local refers to.
         scan = collect_local_media_references(
             self.source, excluded=[candidate.path for candidate in self._frozen]
         )
-        self._protected_media = scan.names
+        # ``mentioned``, not ``names``: a segment that names a file keeps it even
+        # when the digest it recorded cannot be compared with the bytes on disk.
+        self._protected_media = scan.mentioned
         if scan.unreadable:
             self._media_delete_withheld = (
                 f"{scan.unreadable[0]}"
@@ -2656,6 +2806,24 @@ class Archiver:
                     FAIL,
                     f"{name}: local segment cannot be read — its media references "
                     "are unknown, so no media file is deleted in this run",
+                )
+        if scan.unnamed:
+            self._media_delete_withheld = (
+                f"{scan.unnamed[0]}"
+                + (
+                    f" and {len(scan.unnamed) - 1} other local file(s)"
+                    if len(scan.unnamed) > 1
+                    else ""
+                )
+                + " carries a media record that names no file, so which media files "
+                "stay local is unknown"
+            )
+            for name in scan.unnamed:
+                self._line(
+                    FAIL,
+                    f"{name}: a media record in this local segment names no file — "
+                    "its media references are unknown, so no media file is deleted "
+                    "in this run",
                 )
         if scan.names:
             self._detail(
@@ -2749,8 +2917,52 @@ class Archiver:
             )
         self._media_transfers = tuple(transfers)
         self.outcome.media_references = len(self._media_transfers)
-        if self._orphan_media:
+        if self.remove_orphan_media:
+            self._collect_archive_only_media(scan.mentioned)
+        # One plan, one judging pass: the frozen-candidate population and the
+        # archive-only population go through the same function.
+        if self._orphan_media or self._archive_only_media:
             self._judge_orphan_media()
+
+    def _collect_archive_only_media(self, staying_mentioned: frozenset[str]) -> None:
+        """Find the local files only the *archive* names (issue #175, 2026-12-08).
+
+        The population the frozen-candidate path cannot reach: a media file on
+        disk whose name an archived segment (or the archive's manifest) records,
+        while no local segment names it.  Measured 2026-12-05 on the real trees:
+        5 171 of 12 530 archived names are exactly that.  Nothing is decided here
+        — which of them the archive describes is read from the index in
+        :meth:`_judge_orphan_media` — but the plan cannot be complete without the
+        candidate list, and an incomplete plan is the defect this closes.
+        """
+        referenced = set(staying_mentioned) | self._frozen_media_names
+        referenced.update(
+            reference.name
+            for references in self._candidate_media.values()
+            for reference in references
+        )
+        population = collect_unreferenced_media(self.source, referenced=referenced)
+        if population.error:
+            self._line(
+                FAIL,
+                f"{population.error} — the files only the archive names cannot be "
+                "swept in this run",
+            )
+            self._media_failures.append(
+                f"{MEDIA_SUBDIR}/: the archive-only sweep could not be prepared "
+                f"({population.error})"
+            )
+            return
+        for entry in population.unreadable:
+            self._line(
+                FAIL,
+                f"{MEDIA_SUBDIR}/{entry}: cannot be inspected — it may be a file the "
+                "archive describes, so the sweep is incomplete",
+            )
+            self._media_failures.append(
+                f"{MEDIA_SUBDIR}/{entry}: unreadable during the archive-only sweep"
+            )
+        self._archive_only_media = population.files
 
     def _expected_digests(
         self, media_name: str
@@ -2923,7 +3135,7 @@ class Archiver:
         return applied
 
     def _judge_orphan_media(self) -> None:
-        """Decide whether all three conditions hold for each mismatching file.
+        """Decide whether all three conditions hold for each candidate.
 
         Runs only with the opt-in, after every reference has been read (so the
         evidence for a name is complete) and before anything is copied.  Every
@@ -2932,10 +3144,15 @@ class Archiver:
         backfill can still move it), a segment that stays local still needs the
         file, an archived reference that cannot be read is doubt about every name.
         Nothing is removed here — step 8 does that, after the segments verified.
+
+        Two populations meet here and are judged by the same function: a file a
+        frozen segment names but no record describes, and a file only the archive
+        names (see :meth:`_add_archived_reference_only_media`).
         """
         self._detail(
             f"{len(self._orphan_media)} media file(s) fail their reference — judging "
-            "whether any archive record describes their bytes"
+            "whether any archive record describes their bytes, plus the files only "
+            "the archive names"
         )
         facts = self._archived_media_facts()
         self.outcome.archive_unreadable = len(facts.unreadable)
@@ -2977,6 +3194,9 @@ class Archiver:
                 "their exact size/mtime: their readable prefix is the whole reference "
                 "set they contribute — " + ", ".join(facts.unreadable),
             )
+
+        # The second population, into the same plan and the same pass below.
+        self._add_archived_reference_only_media(facts)
 
         # The archive-side evidence, per candidate: what it records for the name.
         for name, orphan in list(self._orphan_media.items()):
@@ -3024,15 +3244,92 @@ class Archiver:
             orphan = self._orphan_media[name]
             self._line(
                 SKIP,
-                f"{orphan.rel}: orphaned bytes — no archived reference and no local "
-                f"segment describes {orphan.measured[:16]}…; removed after the "
-                "segment(s) referencing it verify in the archive",
+                f"{orphan.rel}: orphaned bytes — no archive record describes "
+                f"{orphan.measured[:16]}… and no local segment references it; "
+                + (
+                    "removed after the segment(s) naming it verify in the archive"
+                    if orphan.expected
+                    else "nothing has to verify first, the archive's own record was "
+                    "read"
+                ),
             )
         self._orphan_media = {
             name: orphan
             for name, orphan in self._orphan_media.items()
             if name not in kept
         }
+
+    def _add_archived_reference_only_media(self, facts: ArchivedMediaFacts) -> None:
+        """Add the files only the *archive* names to the one orphan plan.
+
+        These are the measured 5 171: the archive records a digest for the name,
+        no local segment names the file, and the bytes on disk match none of the
+        recorded digests.  No frozen candidate references them, so the copy path
+        above never sees them; they are added here, before the single judging
+        pass, and then go through exactly the same three conditions, the same
+        keep reasons and the same durable removal record.
+
+        A file whose bytes *do* match an archived reference is counted and left
+        alone: those are the bytes a backfill can still move (the #157 class), so
+        it never enters the plan at all.  A file whose name only appears as an
+        opaque record stays in the plan and is kept by
+        :meth:`_orphan_keep_reason` with that reason — an unanswerable question is
+        reported, not silently skipped.  The digest is measured here because
+        condition 2 needs the bytes on disk, and a file that cannot be read is
+        doubt about that file: it stays and the run fails.
+        """
+        names = [
+            name
+            for name in sorted(self._archive_only_media)
+            if name in facts.digests or name in facts.opaque
+        ]
+        if not names:
+            return
+        matched = 0
+        planned = 0
+        for name in names:
+            path = self._media_source_path(name)
+            probe = inspect_path(path)
+            if probe.absent:
+                continue
+            if probe.unreadable:
+                self._line(
+                    FAIL,
+                    f"{MEDIA_SUBDIR}/{name}: cannot be inspected ({probe.error}) — "
+                    "kept",
+                )
+                self._media_failures.append(
+                    f"{MEDIA_SUBDIR}/{name}: unreadable, kept"
+                )
+                continue
+            if not probe.regular:
+                # Condition 1: a symlink or a directory is never a candidate.
+                continue
+            try:
+                measured = sha256_file(path)
+            except OSError as exc:
+                self._line(
+                    FAIL, f"{MEDIA_SUBDIR}/{name}: cannot be read ({exc}) — kept"
+                )
+                self._media_failures.append(
+                    f"{MEDIA_SUBDIR}/{name}: unreadable, kept"
+                )
+                continue
+            if measured in facts.digests.get(name, frozenset()):
+                matched += 1
+                continue
+            self._orphan_media[name] = OrphanMedia(
+                name=name,
+                size=probe.info.st_size,
+                measured=measured,
+                expected=(),
+            )
+            planned += 1
+        self._detail(
+            f"{len(names)} media file(s) the archive records are referenced by no "
+            f"local segment: {matched} match an archived reference and are never "
+            f"removed, {planned} enter the orphan plan"
+        )
 
     def _orphan_keep_reason(
         self, orphan: OrphanMedia, facts: ArchivedMediaFacts, staying: set[str]
@@ -3082,12 +3379,23 @@ class Archiver:
     def _keep_all_orphans(self, reason: str) -> None:
         """Keep every candidate for one global doubt: report it once, with a count."""
         total = len(self._orphan_media)
-        self._line(FAIL, f"{total} orphan candidate(s) kept — {reason}")
+        if total:
+            self._line(FAIL, f"{total} orphan candidate(s) kept — {reason}")
+        else:
+            # The archive-only population is established *from* the record that
+            # could not be read, so a doubt can leave the plan empty: saying
+            # "0 kept" would read as "nothing to do", which is the opposite of
+            # what an unreadable record means.
+            self._line(FAIL, f"no orphan removal could be judged — {reason}")
         for name in sorted(self._orphan_media):
             self._orphan_kept.append((name, reason))
             self._block_referencing(name, reason)
         self.outcome.orphans_kept = total
-        self._media_failures.append(f"{total} media file(s) kept — {reason}")
+        self._media_failures.append(
+            f"{total} media file(s) kept — {reason}"
+            if total
+            else f"the orphan sweep could not be judged — {reason}"
+        )
         self._orphan_media = {}
 
     def _remove_orphan_media(self) -> tuple[list[str], int, int]:
@@ -3120,13 +3428,29 @@ class Archiver:
                 self.outcome.orphans_removed,
             )
         fresh = collect_local_media_references(self.source)
-        if fresh.unreadable:
+        # An unreadable segment *and* a record that names no file both leave the
+        # reference set unknown: the file may be one a staying segment needs, and
+        # the archive-only population is defined by "no local segment mentions it".
+        unknown = fresh.unreadable or fresh.unnamed
+        if unknown:
             reason = "a local segment that stays cannot be read"
-            self._line(
-                FAIL,
-                f"{fresh.unreadable[0]}: a local segment that stays cannot be read — "
-                "no orphan media file is removed in this run",
-            )
+            if fresh.unreadable:
+                self._line(
+                    FAIL,
+                    f"{fresh.unreadable[0]}: a local segment that stays cannot be "
+                    "read — no orphan media file is removed in this run",
+                )
+            else:
+                reason = (
+                    "a local segment that stays carries a media record that names "
+                    "no file"
+                )
+                self._line(
+                    FAIL,
+                    f"{fresh.unnamed[0]}: a local segment that stays carries a media "
+                    "record that names no file — no orphan media file is removed in "
+                    "this run",
+                )
             for name in sorted(self._orphan_media):
                 self.outcome.orphans_kept += 1
                 self._orphan_kept.append((name, reason))
@@ -3135,9 +3459,9 @@ class Archiver:
             # made, so the run is a media failure and `_finalize_result` turns that
             # into ``result=media-failed`` and a non-zero exit — a green run here
             # would hide exactly the defect this path exists to prevent.
-            listed = ", ".join(fresh.unreadable[:3])
-            if len(fresh.unreadable) > 3:
-                listed += f" and {len(fresh.unreadable) - 3} more"
+            listed = ", ".join(unknown[:3])
+            if len(unknown) > 3:
+                listed += f" and {len(unknown) - 3} more"
             self._media_failures.append(
                 f"{len(self._orphan_media)} orphan media file(s) kept — {reason} "
                 f"({listed}), so no removal was made"
@@ -3145,7 +3469,7 @@ class Archiver:
             return [
                 self._orphan_media[name].rel for name in sorted(self._orphan_media)
             ], 0, 0
-        staying = set(fresh.names)
+        staying = set(fresh.mentioned)
         media_root = pathlib.Path(os.path.realpath(self.source / MEDIA_SUBDIR))
         failures: list[str] = []
         freed = 0
@@ -4076,13 +4400,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--remove-orphan-media",
         action="store_true",
         help=(
-            "OFF by default (issue #175). Remove a media file that fails its "
-            "reference only when all three hold: it is a regular file directly "
-            "under media/, its own digest matches NO archived reference for that "
-            "name, and no segment that stays local references it. Each removal is "
-            "recorded in <dest>/ORPHAN-MEDIA.log and counted in ARCHIVE.log and "
-            "--json; the bytes are UNRECOVERABLE. Without this flag a mismatching "
-            "file and the segment that names it stay local exactly as before"
+            "OFF by default (issue #175). Remove an orphaned media file only when "
+            "all three hold: it is a regular file directly under media/, its own "
+            "digest matches NO archived reference for that name, and no local "
+            "segment references it. Covers both populations: files a frozen segment "
+            "names but no record describes, and files only the archive names (no "
+            "local segment mentions them), which are swept even in a run with "
+            "nothing to archive. Each removal is recorded in <dest>/ORPHAN-MEDIA.log "
+            "and counted in ARCHIVE.log and --json; the bytes are UNRECOVERABLE. "
+            "Without this flag a mismatching file and the segment that names it stay "
+            "local exactly as before"
         ),
     )
     return parser
