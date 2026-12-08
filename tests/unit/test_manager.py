@@ -1500,9 +1500,20 @@ models:
         assert written_config["extra_args"] == "--no-warmup --temp 0.6"
 
     @pytest.mark.asyncio
-    async def test_startup_forces_reload_on_drift(self, tmp_path: Path):
+    async def test_startup_forces_reload_on_drift(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """A live-but-stale backend (persisted sig != current config) is NOT adopted;
-        startup_check forces a switch even though backend verification passes."""
+        startup_check forces a switch even though backend verification passes.
+
+        The forced-switch fall-through is what ``GUARDIAN_STARTUP_ADOPT_ONLY``
+        disables (the cut-over kill-switch). Pin it OFF here: ``app.main`` calls
+        ``load_dotenv(.env)`` at import during collection of the full suite, so
+        a production host carrying the flag must not silently flip this
+        assertion into "adopt/abstain" (2026-12-08: the pre-restart gate failed
+        only on hosts with the flag in ``.env``).
+        """
+        monkeypatch.delenv("GUARDIAN_STARTUP_ADOPT_ONLY", raising=False)
         kv_yaml = """\
 models:
     GLM-4.7-Flash:
