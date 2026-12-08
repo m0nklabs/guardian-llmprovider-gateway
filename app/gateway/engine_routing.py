@@ -26,7 +26,13 @@ Contract (operator decision, 2026-12-08):
   ``base_url``;
 * without ``engine_urls`` nothing changes: no suffix ids are advertised and
   every request is routed exactly as before;
-* the suffix is stripped before the upstream hop — an engine never sees it.
+* the suffix is stripped before the upstream hop — an engine never sees it;
+* an ``engine_urls`` value must be a **real API base**, not merely a string
+  that starts with ``http``: an ``http``/``https`` scheme, a non-empty host, a
+  parseable port, and none of the parts that mean nothing in a base URL
+  (userinfo, query, fragment). A value that fails is refused with a warning —
+  that engine is not routable at all, instead of being advertised and then
+  failing on the first request.
 
 The provider document is read from the live ``CONFIG`` mapping, so
 ``POST /api/config/reload`` applies without a restart. Everything here is
@@ -40,6 +46,7 @@ import logging
 import re
 from collections.abc import Collection, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.paths import local_models_file
 
@@ -54,6 +61,9 @@ _PROVIDER_DOCUMENT_SUFFIX = ".settings.yaml"
 #: An engine name is a config key that ends up in a public model id: it must
 #: not contain the separator (or anything else that would split the id).
 _ENGINE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: Transport schemes an engine API base may use.
+_ENGINE_URL_SCHEMES = frozenset({"http", "https"})
 
 #: Provider-name sets already warned about as ambiguous (log once per set).
 _ambiguous_warned: set[tuple[str, ...]] = set()
@@ -91,11 +101,58 @@ def clean_engine_name(value: Any) -> str:
     return type(value).__name__
 
 
+def _engine_url_rejection(url: str) -> str | None:
+    """Why *url* cannot be an engine API base, or ``None`` when it can.
+
+    An engine base is **published**: discovery advertises ``<model>@<engine>``
+    and inference builds an upstream hop from it, so a value that is only a
+    string starting with ``http`` turns a configuration typo into a request-time
+    failure on a model the operator was told was available. Everything the
+    string itself can settle is settled here — the scheme, a real host, a
+    parseable port, and the parts that carry no meaning in an API base
+    (userinfo, query, fragment).
+
+    The returned reason is safe to log: it never contains the value, which is
+    what keeps a credential inside a malformed URL out of the log.
+    """
+    if not url:
+        return "the URL is empty"
+    if any(char.isspace() for char in url):
+        return "the URL contains whitespace"
+    if "?" in url or "#" in url:
+        return "an API base must not carry a query or fragment"
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "the URL cannot be parsed"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in _ENGINE_URL_SCHEMES:
+        if not scheme:
+            return "the URL has no scheme (expected http or https)"
+        # ``urlsplit`` only accepts a scheme token here, so echoing it is
+        # bounded and diagnostic — it is the scheme, never the URL.
+        return f"scheme '{scheme[:16]}' is not http or https"
+    if parts.username or parts.password or "@" in (parts.netloc or ""):
+        return "a URL with userinfo is not an API base"
+    if not parts.hostname:
+        return "the URL has no host"
+    try:
+        _ = parts.port  # the accessor is the check: a bad port raises ValueError
+    except ValueError:
+        return "the port is not a number"
+    return None
+
+
 def parse_engine_urls(raw: Any) -> dict[str, str]:
     """Return ``{engine: base_url}`` from an ``engine_urls:`` block.
 
     Invalid entries are skipped with a warning (fail-open for this feature):
-    the engine simply has no configured URL and is therefore not routable.
+    the engine simply has no configured URL and is therefore not routable — not
+    advertised by discovery, not selectable by a suffix, never a half-built map
+    or an exception on the request path. A value is only accepted when it is a
+    usable API base (:func:`_engine_url_rejection`), because a hostless or
+    otherwise unusable one would otherwise surface as a failed request long
+    after the configuration looked fine.
     The configured URL is never echoed into the log — only the engine name and
     the reason.
     """
@@ -117,12 +174,22 @@ def parse_engine_urls(raw: Any) -> dict[str, str]:
                 clean_engine_name(engine),
             )
             continue
-        url = value.strip() if isinstance(value, str) else ""
-        scheme = url.split("://", 1)[0].lower() if "://" in url else ""
-        if scheme not in ("http", "https"):
+        if not isinstance(value, str):
             logger.warning(
-                "engine_urls entry ignored: engine '%s' needs an http(s) API base URL",
+                "engine_urls entry ignored: engine '%s' — the URL is not a "
+                "string (%s); engine-suffix routing stays off for that engine",
                 name,
+                type(value).__name__,
+            )
+            continue
+        url = value.strip()
+        reason = _engine_url_rejection(url)
+        if reason is not None:
+            logger.warning(
+                "engine_urls entry ignored: engine '%s' — %s; "
+                "engine-suffix routing stays off for that engine",
+                name,
+                reason,
             )
             continue
         urls[name] = url.rstrip("/")
@@ -228,8 +295,20 @@ def engine_target_url(engine_base_url: str) -> str:
     OpenAI-compatible API base, normally ending in ``/v1``. The local transport
     builder appends ``/v1/{path}`` itself, so the API suffix is normalized away
     here instead of being duplicated on the wire.
+
+    The value is re-validated through the same check the map is built with, so
+    this normalization can never manufacture a target out of an unusable URL —
+    a caller that skipped :func:`parse_engine_urls` gets the empty base, which
+    the ``/v1`` builder already refuses as ``502 invalid_base_url``, instead of
+    a hop to a nonsense destination.
     """
     base = (engine_base_url or "").strip().rstrip("/")
+    reason = _engine_url_rejection(base)
+    if reason is not None:
+        logger.error(
+            "refusing an engine target URL: %s (the engine is not routable)", reason
+        )
+        return ""
     if base.endswith("/v1"):
         base = base[: -len("/v1")].rstrip("/")
     return base

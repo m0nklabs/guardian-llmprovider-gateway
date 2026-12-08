@@ -8,12 +8,17 @@ the provider-document read directly, including the invalid-configuration paths
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 import app.gateway.engine_routing as engine_routing
 
 LLAMA_URL = "http://127.0.0.1:11440/v1"
 STRATA_URL = "http://127.0.0.1:11460/v1"
+
+#: The logger whose warnings name the refused engine and the reason.
+ENGINE_LOGGER = "Guardian.EngineRouting"
 
 
 # ── provider-document parsing ────────────────────────────────────────
@@ -47,6 +52,78 @@ class TestParseEngineUrls:
             }
         )
         assert urls == {"llama": LLAMA_URL}
+
+
+class TestEngineUrlValidity:
+    """A published engine URL must be a usable API base, not a prefix match.
+
+    Discovery advertises ``@<engine>`` *because* the map has an entry and
+    inference builds the hop from that entry, so a value that only fails on the
+    wire (``http://`` normalized to ``http:``) surfaces as a request-time
+    failure on a model that looked available. Every case below is refused at the
+    configuration boundary instead: the engine is left unconfigured, which is
+    the same state as not declaring it at all.
+    """
+
+    @pytest.mark.parametrize(
+        ("declared", "reason"),
+        [
+            ("http://", "has no host"),
+            ("http://:11460", "has no host"),
+            ("http:///v1", "has no host"),
+            ("ftp://127.0.0.1:11460", "not http or https"),
+            ("", "is empty"),
+            ("   ", "is empty"),
+            ("127.0.0.1:11460/v1", "has no scheme"),
+            ("http://127.0.0.1:11460/v1?probe=1", "query or fragment"),
+            ("http://127.0.0.1:11460/v1#frag", "query or fragment"),
+            ("http://user:pw@127.0.0.1:11460/v1", "userinfo"),
+            ("http://127.0.0.1:port/v1", "port is not a number"),
+            ("http://127.0.0.1 :11460/v1", "whitespace"),
+            ("http://[::1/v1", "cannot be parsed"),
+        ],
+    )
+    def test_an_unusable_url_leaves_the_engine_unconfigured(
+        self, declared, reason, caplog
+    ):
+        with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER):
+            urls = engine_routing.parse_engine_urls({"strata": declared})
+
+        assert urls == {}
+        assert "strata" in caplog.text
+        assert reason in caplog.text
+
+    def test_usable_bases_are_kept(self):
+        """The strictness above never rejects a real API base."""
+        assert engine_routing.parse_engine_urls(
+            {
+                "llama": LLAMA_URL,
+                "strata": STRATA_URL,
+                "secure": "https://engine.internal:11460/v1",
+                "ipv6": "http://[::1]:11460/v1",
+            }
+        ) == {
+            "llama": LLAMA_URL,
+            "strata": STRATA_URL,
+            "secure": "https://engine.internal:11460/v1",
+            "ipv6": "http://[::1]:11460/v1",
+        }
+
+    def test_one_unusable_entry_does_not_discard_the_others(self):
+        """No half map in either direction: valid engines stay, invalid ones go."""
+        assert engine_routing.parse_engine_urls(
+            {"llama": LLAMA_URL, "strata": "http://"}
+        ) == {"llama": LLAMA_URL}
+
+    def test_the_refused_value_is_never_echoed(self, caplog):
+        """The reason reaches the log; the value may carry a credential."""
+        secret = "http://guardian:sup3r-s3cret@127.0.0.1:11460/v1"
+        with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER):
+            assert engine_routing.parse_engine_urls({"strata": secret}) == {}
+
+        assert "strata" in caplog.text
+        assert "userinfo" in caplog.text
+        assert "sup3r-s3cret" not in caplog.text
 
 
 class TestConfiguredEngineUrls:
@@ -191,6 +268,34 @@ class TestEngineTargetUrl:
     )
     def test_api_base_is_normalized_to_the_proxy_target(self, configured, target):
         assert engine_routing.engine_target_url(configured) == target
+
+    @pytest.mark.parametrize(
+        "configured",
+        ["", "http:", "http://", "http://:11460", "ftp://127.0.0.1:11460"],
+    )
+    def test_no_target_is_built_from_an_unusable_base(self, configured, caplog):
+        """The other normalization site shares the check: no target, no crash.
+
+        ``engine_target_url`` cannot skip a request the way the map can skip an
+        engine, so it refuses to *invent* a destination: the empty base is the
+        documented configuration-error shape of the ``/v1`` builder.
+        """
+        with caplog.at_level(logging.ERROR, logger=ENGINE_LOGGER):
+            assert engine_routing.engine_target_url(configured) == ""
+        assert "not routable" in caplog.text
+
+    def test_an_unusable_base_keeps_the_established_502(self):
+        """The refusal lands on ``invalid_base_url``, not on a silent hop."""
+        from fastapi import HTTPException
+
+        from app.upstream_url import backend_v1_url
+
+        with pytest.raises(HTTPException) as excinfo:
+            backend_v1_url(
+                engine_routing.engine_target_url("http://"), "chat/completions"
+            )
+        assert excinfo.value.status_code == 502
+        assert excinfo.value.detail["path_reason"] == "invalid_base_url"
 
 
 class TestServedEngineUrl:

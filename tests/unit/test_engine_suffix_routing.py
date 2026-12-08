@@ -144,6 +144,23 @@ async def test_b_declared_variant_without_configured_engine_is_not_advertised(
     assert [entry["id"] for entry in data] == [MODEL, f"{MODEL}@llama"]
 
 
+async def test_b_an_unusable_engine_url_is_not_advertised(monkeypatch):
+    """A hostless URL is not an engine: ``http://`` never becomes ``@strata``.
+
+    Pins the finding: the scheme check alone accepted ``http://``, normalized
+    it to ``http:`` and published ``@strata`` — an advertised id that failed
+    only once a request used it. The usable engine next to it stays.
+    """
+    _install_engine_urls(monkeypatch, {"strata": "http://", "llama": LLAMA_URL})
+    data = await _list_ids(
+        monkeypatch,
+        {MODEL: MODEL},
+        {MODEL: {"engines": {"strata": {}, "llama": {}}}},
+    )
+
+    assert [entry["id"] for entry in data] == [MODEL, f"{MODEL}@llama"]
+
+
 async def test_b_namespaced_address_carries_the_engine_suffix(monkeypatch):
     """The advertised namespaced id gets the suffix at its end."""
     _install_engine_urls(monkeypatch, {"strata": STRATA_URL})
