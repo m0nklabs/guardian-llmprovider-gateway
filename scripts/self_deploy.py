@@ -220,6 +220,7 @@ class RepoFacts:
     head_is_ancestor: bool
     status: tuple[StatusEntry, ...]
     changed_paths: tuple[str, ...]
+    staged_paths: tuple[str, ...]
     unmerged: tuple[str, ...]
 
 
@@ -353,6 +354,11 @@ def collect_repo_facts(
         detail = unmerged_proc.stderr.strip() or f"exit {unmerged_proc.returncode}"
         raise SelfDeployError(f"could not list unmerged paths: {detail}")
 
+    staged_proc = git.exec("diff", "--cached", "--name-only", "--no-renames")
+    if staged_proc.returncode != 0:
+        detail = staged_proc.stderr.strip() or f"exit {staged_proc.returncode}"
+        raise SelfDeployError(f"could not list staged paths: {detail}")
+
     return RepoFacts(
         repo=repo,
         head=head,
@@ -362,6 +368,7 @@ def collect_repo_facts(
         head_is_ancestor=head_is_ancestor,
         status=_parse_status(status_proc.stdout),
         changed_paths=tuple(line for line in changed_proc.stdout.splitlines() if line),
+        staged_paths=tuple(line for line in staged_proc.stdout.splitlines() if line),
         unmerged=tuple(line for line in unmerged_proc.stdout.splitlines() if line),
     )
 
@@ -438,6 +445,17 @@ def validate_preconditions(
             "the captured patch records only the tracked deletion, so a rollback's "
             "`git reset --hard` would delete that content. Move it out of the checkout first",
             {"paths": obstructed},
+        )
+
+    if facts.staged_paths:
+        shown = ", ".join(facts.staged_paths[:5])
+        more = f" (+{len(facts.staged_paths) - 5} more)" if len(facts.staged_paths) > 5 else ""
+        raise Refusal(
+            "staged_changes_not_preserved",
+            f"the index holds staged change(s) the delta capture does not represent: "
+            f"{shown}{more}; `git diff HEAD` sees only the working tree and a rollback "
+            "resets the index, so commit or unstage them first",
+            {"paths": list(facts.staged_paths)},
         )
 
     dirty_code = sorted(

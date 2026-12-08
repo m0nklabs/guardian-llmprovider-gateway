@@ -840,3 +840,28 @@ def test_refuses_a_tracked_file_replaced_by_a_directory_of_untracked_data(tmp_pa
     assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
     assert not state_path(deployment).exists()
     assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_staged_changes_the_delta_patch_cannot_capture(tmp_path, capsys):
+    """``git diff HEAD`` sees the worktree, not the index.
+
+    A staged edit whose working copy is back at ``HEAD`` produces an empty
+    delta, and a rollback's ``git reset --hard`` then discards the index.
+    """
+    deployment = make_deployment(tmp_path)
+    readme = deployment.work / "README.md"
+    readme.write_text("# staged operator edit\n")
+    git(deployment.work, "add", "README.md")
+    readme.write_text("# deploy fixture\n")  # working copy restored to HEAD
+    assert "MM README.md" in git(deployment.work, "status", "--porcelain").splitlines()
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [staged_changes_not_preserved]" in error
+    assert "README.md" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert git(deployment.work, "diff", "--cached", "--name-only") == "README.md"
+    assert world.gate_calls == [] and world.schedule_calls == []
