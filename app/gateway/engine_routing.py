@@ -32,7 +32,8 @@ Contract (operator decision, 2026-12-08):
   parseable port, and none of the parts that mean nothing in a base URL
   (userinfo, query, fragment). A value that fails is refused with a warning —
   that engine is not routable at all, instead of being advertised and then
-  failing on the first request.
+  failing on the first request. The ``/v1`` API suffix is normalized away from
+  the parsed **path**; a host that happens to be named ``v1`` is a host.
 
 The provider document is read from the live ``CONFIG`` mapping, so
 ``POST /api/config/reload`` applies without a restart. Everything here is
@@ -46,7 +47,7 @@ import logging
 import re
 from collections.abc import Collection, Mapping
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from app.paths import local_models_file
 
@@ -300,17 +301,27 @@ def engine_target_url(engine_base_url: str) -> str:
     this normalization can never manufacture a target out of an unusable URL —
     a caller that skipped :func:`parse_engine_urls` gets the empty base, which
     the ``/v1`` builder already refuses as ``502 invalid_base_url``, instead of
-    a hop to a nonsense destination.
+    a hop to a nonsense destination. The same holds for its *result*: the API
+    suffix is stripped from the parsed **path**, never from the string, because
+    a root base may legitimately be a single-label host named ``v1``
+    (``http://v1``) and a string suffix test would cut the authority there.
     """
     base = (engine_base_url or "").strip().rstrip("/")
     reason = _engine_url_rejection(base)
+    if reason is None:
+        parts = urlsplit(base)
+        path = parts.path.rstrip("/")
+        if path.endswith("/v1"):
+            path = path[: -len("/v1")].rstrip("/")
+        base = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        # Validate what this function returns, not only what it was given: the
+        # output is what the ``/v1`` builder hops to.
+        reason = _engine_url_rejection(base)
     if reason is not None:
         logger.error(
             "refusing an engine target URL: %s (the engine is not routable)", reason
         )
         return ""
-    if base.endswith("/v1"):
-        base = base[: -len("/v1")].rstrip("/")
     return base
 
 

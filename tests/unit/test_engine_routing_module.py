@@ -9,6 +9,7 @@ the provider-document read directly, including the invalid-configuration paths
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -264,10 +265,38 @@ class TestEngineTargetUrl:
             (STRATA_URL, "http://127.0.0.1:11460"),
             ("http://127.0.0.1:11460", "http://127.0.0.1:11460"),
             ("http://host:8000/api/v1", "http://host:8000/api"),
+            # The API suffix lives in the path: a *host* named ``v1`` is a host.
+            # ``http://v1`` has no path to strip — a string suffix test would cut
+            # the authority and leave ``http:`` (PR-Piet, #190 round 2).
+            ("http://v1", "http://v1"),
+            ("http://v1/v1", "http://v1"),
+            ("http://v1:11460", "http://v1:11460"),
+            ("https://engine.internal", "https://engine.internal"),
+            ("http://[::1]:11460/v1", "http://[::1]:11460"),
+            ("http://host/llama%20cpp/v1", "http://host/llama%20cpp"),
         ],
     )
     def test_api_base_is_normalized_to_the_proxy_target(self, configured, target):
         assert engine_routing.engine_target_url(configured) == target
+
+    @pytest.mark.parametrize(
+        "configured",
+        [
+            STRATA_URL,
+            "http://v1",
+            "http://v1/v1",
+            "http://host:8000/api/v1",
+            "http://[::1]:11460/v1",
+            "https://engine.internal/v1",
+            "http://host/llama%20cpp/v1",
+        ],
+    )
+    def test_the_normalized_target_is_still_a_usable_base(self, configured):
+        """A normalization may not turn a valid base into an unusable one."""
+        parts = urlsplit(engine_routing.engine_target_url(configured))
+        assert parts.scheme in ("http", "https")
+        assert bool(parts.hostname)
+        _ = parts.port  # must not raise for a target this function returns
 
     @pytest.mark.parametrize(
         "configured",
