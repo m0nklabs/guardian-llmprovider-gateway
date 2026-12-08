@@ -385,7 +385,9 @@ The procedure, from a checkout that tracks `main`:
 
 1. **Preflight (no checkout/state/service change).**
    `./venv/bin/python scripts/self_deploy.py preflight` proves the tree is the one the unit runs, that the unit is loaded,
-   that sudo is non-interactive and that no self-deploy is pending, then runs
+   that sudo is passwordless for `systemd-run` and `systemctl restart` (a cached
+   terminal ticket does not reach the detached worker) and that no self-deploy
+   is pending, then runs
    `scripts/pre_restart_check.py` in that tree with `--expect-head
    <origin/main>`. It refuses when the checkout is not on `origin/main`; `run`
    fast-forwards first and gates the result.
@@ -394,27 +396,33 @@ The procedure, from a checkout that tracks `main`:
    - fetches `origin/main` and refuses unless the target is exactly that tip;
    - refuses when `app/` or `scripts/` is dirty, when the checkout has diverged
      from `main`, when a local change or untracked file would be overwritten,
+     when the index holds staged changes the delta capture cannot represent,
+     when untracked data sits under a tracked path a rollback would restore,
      when the tree is not the unit's `WorkingDirectory`, or when
      `guardian-self-deploy.timer`/`.service` is still active;
    - captures the tracked-but-uncommitted local delta (notably
      `config/global.settings.yaml`) as
      `data/self-deploy/local-delta-<run>.patch`;
    - fast-forwards with `git merge --ff-only <origin/main>`;
-   - runs the gate in the deployed tree, pinned with `--expect-head`; a red gate
-     rolls the checkout back and schedules nothing;
+   - runs the gate in the deployed tree, pinned with `--expect-head`; a red gate,
+     an interrupted gate or an unwritable gate log restores the previous commit
+     and the captured delta, and schedules nothing;
    - re-fetches `origin/main` after the gate, so a main that moved mid-run
      cannot be scheduled;
    - submits `sudo -n systemd-run --unit=guardian-self-deploy --on-active=+5s
      --collect --uid=<user> --gid=<group> --working-directory=<checkout>
      <venv-python> scripts/self_deploy.py execute ...` and prints exactly what
      will fire. The agent turn ends before the timer fires.
-3. **The transient unit.** After the delay it restarts
+3. **The transient unit.** After the delay it waits (bounded) for `run` to
+   release the state lock, rechecks that `HEAD` is the gated commit and that
+   `app/`/`scripts/` did not change after the gate, then restarts
    `guardian-llmprovider-gateway`, polls `scripts/verify_post_restart.py --json`
    (only exit `0` counts; `1`/`2`/`3` are not proof) and writes `deployed`,
    `rolled_back` or `rollback_failed` to the state file. On failure it runs
    `git reset --hard <previous>`, re-applies the captured local delta and
-   restarts the previous commit. If the rollback restart also fails it records
-   that and exits non-zero rather than claiming success.
+   restarts the previous commit. A rollback counts as complete only when the
+   checkout **and** the delta are restored; if either fails it records
+   `rollback_failed` and exits non-zero rather than claiming success.
 4. **Next run.** The current session usually does not survive the restart.
    `./venv/bin/python scripts/self_deploy.py status` reports the planned run,
    its gate, the health attempts and the final outcome; `--json` is the
@@ -427,9 +435,9 @@ State, logs and the delta patch live under `data/self-deploy/` (gitignored;
 the directory is created `0700`, files are `0600`, history is capped at 20 runs). The tool never
 pushes, never force-updates and never merges: a diverged checkout or a
 conflicting local change is a refusal, not something it repairs. Exit codes:
-`0` success, `1` refused / gate failed (worker: a completed rollback), `2`
-operational error / failed rollback, `3` another self-deploy is pending or holds
-the state lock.
+`0` success, `1` refused / gate failed (worker: a complete rollback), `2`
+operational error / failed or incomplete rollback, `3` another self-deploy is
+pending or holds the state lock.
 
 **What the tests do not prove.** The refusal logic and the exact transient-unit
 argv are tested against real throwaway git repositories; systemd, sudo and the

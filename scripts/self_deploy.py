@@ -17,7 +17,9 @@ Hard rules encoded here:
 * the target must be exactly the current ``origin/main`` tip (reviewed and
   merged; nothing unpushed and nothing old);
 * the checkout must fast-forward cleanly, with no uncommitted change under
-  ``app/`` or ``scripts/`` and no local change the fast-forward would clobber;
+  ``app/`` or ``scripts/`` and no local change the fast-forward would clobber,
+  no staged index and no untracked data under a path a rollback would restore
+  (the captured patch cannot represent those);
 * ``scripts/pre_restart_check.py`` must pass **in the deployed tree**, pinned
   with ``--expect-head``, before anything is scheduled; ``0`` is the gate's own
   "all blocking gates passed" verdict, and its WARN/SKIP lines stay visible in
@@ -25,9 +27,13 @@ Hard rules encoded here:
 * a restart is never executed in this process; ``systemd-run`` is the only
   path, and the unit is created with a short ``--on-active`` delay so the
   operator can see the plan before it fires;
+* the worker re-checks ``HEAD`` and the deployment-code paths immediately before
+  restarting, so code changed after the gate is neither restarted nor reported
+  as deployed;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
-  the code that was running and restore the operator's delta.
+  the code that was running and restore the operator's delta.  Recovery counts
+  as complete only when both the checkout and the delta are restored.
 
 State lives in ``data/self-deploy/`` (gitignored): ``state.json`` records every
 planned and executed deploy, ``gate-*.log`` keeps the gate output and
