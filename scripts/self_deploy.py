@@ -532,6 +532,30 @@ def deployment_code_paths(repo: pathlib.Path) -> tuple[str, ...]:
     return ("app/", "scripts/")
 
 
+def deployment_code_dirt(
+    repo: pathlib.Path, run: CommandRunner = run_command
+) -> tuple[str, ...] | None:
+    """Dirty deployment-code paths in *repo*, or ``None`` when unprovable.
+
+    The worker calls this immediately before restarting: the gate graded the
+    tree earlier, and a change made in between must not be deployed.
+    """
+    status_proc = Git(repo, run).exec("status", "--porcelain", "--untracked-files=all")
+    if status_proc.returncode != 0:
+        return None
+    prefixes = deployment_code_paths(repo)
+    return tuple(
+        sorted(
+            {
+                path
+                for entry in _parse_status(status_proc.stdout)
+                for path in (entry.path, entry.old_path)
+                if path and _matches_prefix(path, prefixes)
+            }
+        )
+    )
+
+
 # ── Environment and command construction ──────────────────────────────
 
 
@@ -1447,6 +1471,46 @@ def cmd_execute(
             status="executing",
             execution={"started_at": utc_now(), "target_head": head},
         )
+        dirt = deployment_code_dirt(repo, run)
+        if dirt is None:
+            store.update(
+                spec.run_id,
+                base=base,
+                status="failed_before_restart",
+                finished_at=utc_now(),
+                execution={
+                    "started_at": utc_now(),
+                    "finished_at": utc_now(),
+                    "failed_stage": "cleanliness_unverifiable",
+                    "detail": (
+                        "git status failed; cannot prove app/ and scripts/ are unchanged "
+                        "since the gate ran, so a restart could deploy ungated code"
+                    ),
+                },
+            )
+            print("refusing to restart: cannot inspect app/ and scripts/ since the gate")
+            return EXIT_REFUSED
+        if dirt:
+            shown = ", ".join(dirt[:5])
+            more = f" (+{len(dirt) - 5} more)" if len(dirt) > 5 else ""
+            store.update(
+                spec.run_id,
+                base=base,
+                status="failed_before_restart",
+                finished_at=utc_now(),
+                execution={
+                    "started_at": utc_now(),
+                    "finished_at": utc_now(),
+                    "failed_stage": "dirty_deployment_code",
+                    "paths": list(dirt[:20]),
+                    "detail": (
+                        f"{len(dirt)} deployment-code path(s) changed after the gate: "
+                        f"{shown}{more}"
+                    ),
+                },
+            )
+            print(f"refusing to restart: deployment code changed after the gate: {shown}{more}")
+            return EXIT_REFUSED
         restart = _restart(spec, run)
         if restart.returncode != 0:
             return _recover(

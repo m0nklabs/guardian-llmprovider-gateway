@@ -118,7 +118,7 @@ def make_deployment(
 
     seed = tmp_path / "seed"
     git(tmp_path, "init", "-b", "main", str(seed))
-    (seed / ".gitignore").write_text("data/\nvenv/\n")
+    (seed / ".gitignore").write_text("data/\nvenv/\n__pycache__/\n")
     (seed / "app").mkdir()
     (seed / "app" / "__init__.py").write_text("")
     (seed / "app" / "main.py").write_text("VALUE = 1\n")
@@ -731,6 +731,46 @@ def test_worker_refuses_to_restart_a_tree_that_is_not_on_the_gated_commit(tmp_pa
     assert record["status"] == "failed_before_restart"
     assert record["execution"]["failed_stage"] == "head_check"
     assert "refusing to restart" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_restart_code_changed_after_the_gate(tmp_path, capsys):
+    """The gate graded the tree, but the timer fires later: recheck right before restart."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    (deployment.work / "app" / "main.py").write_text("VALUE = 2\n")
+    world = FakeWorld(deployment, restart_rcs=[0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == [] and world.health_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "dirty_deployment_code"
+    assert "app/main.py" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_restart_when_the_tree_cannot_be_inspected(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    class Uninspectable(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if "status" in argv and "--porcelain" in argv:
+                return tool.CommandResult(tuple(argv), 128, "", "fatal: index file unreadable")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = Uninspectable(deployment, restart_rcs=[0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == [] and world.health_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "cleanliness_unverifiable"
+    assert "cannot inspect" in capsys.readouterr().out
 
 
 def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal(
