@@ -1236,11 +1236,30 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 f"checkout is back at {rollback_result.head[:12] or plan.previous[:12]}",
             )
 
-        gate = run_gate(plan, run, log_path=plan.gate_log)
-        store.update(
-            plan.run_id,
-            gate={"exit_code": gate.exit_code, "log": str(plan.gate_log), "passed": gate.passed},
-        )
+        try:
+            gate = run_gate(plan, run, log_path=plan.gate_log)
+            store.update(
+                plan.run_id,
+                gate={"exit_code": gate.exit_code, "log": str(plan.gate_log), "passed": gate.passed},
+            )
+        except BaseException:
+            # Ctrl-C or an error writing the gate log would otherwise exit with
+            # the checkout advanced, nothing scheduled and a retry refused as
+            # already_at_target.  Restore the previous tree and the delta first.
+            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            store.update(
+                plan.run_id,
+                status="gate_interrupted",
+                finished_at=utc_now(),
+                detail="the gate was interrupted before it produced a verdict",
+                rollback=dataclasses.asdict(rollback_result),
+            )
+            print(
+                f"gate interrupted; checkout restored to "
+                f"{rollback_result.head[:12] or plan.previous[:12]}; "
+                f"local delta re-applied: {rollback_result.patch_applied}"
+            )
+            raise
         if not gate.passed:
             rollback_result = rollback(_execution_spec(plan), Git(repo, run))
             store.update(
@@ -1886,7 +1905,11 @@ def main(
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:
-        print("interrupted; nothing further was done", file=sys.stderr)
+        print(
+            "interrupted; a deployment already in progress restores its checkout and is "
+            "recorded in the state file",
+            file=sys.stderr,
+        )
         return 130
     parser.error(f"unknown command {args.command!r}")
     return EXIT_ERROR

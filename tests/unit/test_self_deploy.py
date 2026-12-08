@@ -627,6 +627,50 @@ def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, c
     assert record["rollback"]["patch_applied"] is True
 
 
+def test_an_interrupted_gate_restores_the_checkout_and_the_local_delta(tmp_path, capsys):
+    """Ctrl-C after the fast-forward left the checkout advanced and nothing scheduled."""
+    deployment = make_deployment(tmp_path)
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    world = FakeWorld(deployment, after_gate=interrupt)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == 130
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "gate_interrupted"
+    assert record["rollback"]["head"] == deployment.base
+    assert record["rollback"]["patch_applied"] is True
+
+
+def test_a_gate_log_write_error_restores_the_checkout(tmp_path, monkeypatch, capsys):
+    deployment = make_deployment(tmp_path)
+    real_write = tool._write_private
+
+    def broken_write(path, text):
+        if str(path).endswith(".log"):
+            raise OSError("no space left on device")
+        return real_write(path, text)
+
+    monkeypatch.setattr(tool, "_write_private", broken_write)
+    world = FakeWorld(deployment)
+
+    with pytest.raises(OSError):
+        run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "gate_interrupted"
+    assert record["rollback"]["head"] == deployment.base
+
+
 def test_origin_main_moving_during_the_gate_stops_the_schedule(tmp_path, capsys):
     deployment = make_deployment(tmp_path)
 
