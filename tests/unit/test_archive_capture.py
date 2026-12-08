@@ -5153,3 +5153,202 @@ def test_a_media_directory_that_cannot_be_listed_withholds_the_sweep(
     fields = audit_fields(sandbox)
     assert fields["orphans_removed"] == "0"
     assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+# ══════════════════════════════════════════════════════════════════════
+# The index is one evidence set, written in one move
+#
+# ``MEDIA_REF_INDEX.json`` describes the same evidence twice: ``references``
+# (name -> digests) and ``provenance`` (name -> digest -> the archived segment
+# that recorded it).  ``load_archive_media_index`` rejects an index whose two maps
+# name different pairs, and that is right — a removal record has to cite an origin
+# that really exists.  The writer that folded a *newly archived* segment in
+# updated only ``references``, so any run that archived a media name or digest the
+# archive had not seen before wrote a cache its own loader refused, and the next
+# opt-in run paid the documented full-archive decompression again instead of
+# topping it up.  A valid archiving must not invalidate the index it updates.
+#
+# The evidence is therefore stored once (``provenance``) with one mutator
+# (``record_reference``), and ``references`` is derived from it.  The divergence is
+# not a rule a later writer has to remember; it is not representable.
+# ══════════════════════════════════════════════════════════════════════
+
+NEW_REFERENCE = "req-unseen-reference_1.png"
+NEW_REFERENCE_DIGEST = hashlib.sha256(b"gone-unseen-reference").hexdigest()
+ALSO_NEW_REFERENCE = "req-unseen-reference-b_1.png"
+THIRD_ORPHAN = "req-orphan-c_1.png"
+THIRD_FROZEN = "guardian_capture_1700010800_4.jsonl.gz"
+
+
+def unseen_reference_segment(
+    sandbox: Sandbox,
+    *,
+    segment_name: str = SECOND_FROZEN,
+    media_name: str = SECOND_ORPHAN,
+    reference_name: str = NEW_REFERENCE,
+) -> pathlib.Path:
+    """A cold segment recording a media reference the archive has never seen.
+
+    ``media_name`` is the mismatching file that makes the run consult the archive
+    index at all (the opt-in branch is only entered with a removal candidate), and
+    the new reference names a file that exists nowhere, so nothing is copied and
+    nothing deleted — the segment archives, and its references have to be folded
+    into the index with the segment that recorded them.
+    """
+    make_media(sandbox.source, media_name, b"\x89PNG-overwritten-later")
+    expected = hashlib.sha256(OVERWRITTEN + media_name.encode()).hexdigest()
+    return make_media_segment(
+        sandbox.source,
+        segment_name,
+        [
+            media_block(sandbox.source, media_name, digest=expected),
+            reference_block(f"media/{reference_name}", NEW_REFERENCE_DIGEST),
+        ],
+        mtime=COLD,
+    )
+
+
+def test_a_newly_archived_reference_keeps_the_index_loadable(
+    sandbox: Sandbox,
+) -> None:
+    """Run 2 archives a previously unseen ``(name, digest)``; the index still loads.
+
+    Run 1 is usable on both heads — the segment it archives only repeats the pair
+    the archived segment already recorded, which is exactly why the divergence went
+    unnoticed.  Run 2 introduces a pair nothing names yet, so the reference and its
+    origin have to be written together.
+    """
+    index_path = sandbox.dest / archive.MEDIA_REF_INDEX_NAME
+    orphan_fixture(sandbox)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    assert archive.load_archive_media_index(index_path) is not None, (
+        "baseline: the index run 1 wrote is usable"
+    )
+
+    unseen_reference_segment(sandbox)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    written = reference_index(sandbox)
+    assert written["references"][NEW_REFERENCE] == [NEW_REFERENCE_DIGEST]
+    assert written["provenance"][NEW_REFERENCE] == {
+        NEW_REFERENCE_DIGEST: [SECOND_FROZEN]
+    }, "the newly archived segment is the origin of the reference it recorded"
+
+    loaded = archive.load_archive_media_index(index_path)
+    assert loaded is not None, (
+        "a valid archiving invalidated the index: the next opt-in run would "
+        "decompress the whole archive again instead of topping it up"
+    )
+    assert set(loaded.references[NEW_REFERENCE]) == {NEW_REFERENCE_DIGEST}
+    assert loaded.provenance[NEW_REFERENCE][NEW_REFERENCE_DIGEST] == {SECOND_FROZEN}
+
+
+def test_the_index_is_topped_up_not_rebuilt_after_a_new_reference(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented cost: one full decompression, then incremental reuse.
+
+    A third run consults the index the second run wrote.  If that index was
+    invalidated by the run that introduced the reference, the loader refuses it and
+    the whole archive is read again — which is what the patched ``scan`` forbids.
+    """
+    orphan_fixture(sandbox)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+    unseen_reference_segment(sandbox)
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    def refuse_rescan(*args, **kwargs):
+        raise AssertionError("the archive was re-read although the index covered it")
+
+    monkeypatch.setattr(archive, "scan_archive_media_index", refuse_rescan)
+
+    unseen_reference_segment(
+        sandbox,
+        segment_name=THIRD_FROZEN,
+        media_name=THIRD_ORPHAN,
+        reference_name=ALSO_NEW_REFERENCE,
+    )
+    assert sandbox.archiver(remove_orphan_media=True).run() == archive.EXIT_OK
+
+    assert archive.load_archive_media_index(
+        sandbox.dest / archive.MEDIA_REF_INDEX_NAME
+    ) is not None, "and it is still loadable after a third run topped it up"
+    assert not (sandbox.source / "media" / THIRD_ORPHAN).exists()
+
+
+def test_the_evidence_has_one_store_and_one_read_only_view() -> None:
+    """A reference cannot be written without its origin, by any writer.
+
+    ``references`` is derived from ``provenance``, so "update both in the same
+    move" is not a convention: assigning a reference map is impossible, and the one
+    mutator refuses exactly the values the loader would reject later (an unsafe
+    name, an unusable digest, an origin that is not an archived segment).
+    """
+    declared = archive.ArchiveMediaIndex.__dict__["references"]
+    assert isinstance(declared, property), "references is derived, not a second store"
+    assert declared.fset is None, (
+        "there is no setter: a writer cannot assign a reference map at all"
+    )
+
+    index = archive.ArchiveMediaIndex()
+    origin = "guardian_capture_1600000000_1.jsonl.gz"
+    assert index.record_reference(NEW_REFERENCE, NEW_REFERENCE_DIGEST, origin) is True
+    assert index.record_reference(NEW_REFERENCE, NEW_REFERENCE_DIGEST, origin) is False, (
+        "the origin was already known"
+    )
+    assert set(index.references[NEW_REFERENCE]) == {NEW_REFERENCE_DIGEST}
+    assert index.provenance[NEW_REFERENCE] == {NEW_REFERENCE_DIGEST: {origin}}
+
+    with pytest.raises(TypeError):
+        index.references[NEW_REFERENCE] = {NEW_REFERENCE_DIGEST}
+    with pytest.raises(AttributeError):
+        index.references.setdefault(NEW_REFERENCE, set())
+    with pytest.raises(AttributeError):
+        index.references[NEW_REFERENCE].add(NEW_REFERENCE_DIGEST)
+
+    with pytest.raises(ValueError):
+        index.record_reference("../escape.png", NEW_REFERENCE_DIGEST, origin)
+    with pytest.raises(ValueError):
+        index.record_reference(NEW_REFERENCE, "not-a-sha256", origin)
+    with pytest.raises(ValueError):
+        index.record_reference(NEW_REFERENCE, NEW_REFERENCE_DIGEST, "")
+    with pytest.raises(ValueError):
+        index.record_reference(NEW_REFERENCE, NEW_REFERENCE_DIGEST, "SHA256SUMS")
+
+
+def test_the_read_pass_keeps_origins_instead_of_rebuilding_them(
+    sandbox: Sandbox,
+) -> None:
+    """The other writer — the full/top-up read pass — lands in the same store.
+
+    A first pass records the origin of every digest it reads, a top-up over a base
+    keeps that origin and adds the new segment's, and the index it writes reloads.
+    A second writer that recorded a reference without its origin would show up here
+    as a pair the loader refuses.
+    """
+    sandbox.dest.mkdir(parents=True, exist_ok=True)
+    second_archived = "guardian_capture_1600003600_2.jsonl.gz"
+    block = reference_block(f"media/{NEW_REFERENCE}", NEW_REFERENCE_DIGEST)
+    make_media_segment(sandbox.dest, ARCHIVED_NAME, [block], mtime=COLD)
+
+    inventory = archive.archive_segment_inventory(sandbox.dest)
+    assert inventory is not None
+    first = archive.scan_archive_media_index(sandbox.dest, inventory)
+    assert first.provenance[NEW_REFERENCE][NEW_REFERENCE_DIGEST] == {ARCHIVED_NAME}
+
+    make_media_segment(sandbox.dest, second_archived, [block], mtime=COLD)
+    inventory = archive.archive_segment_inventory(sandbox.dest)
+    assert inventory is not None
+    topped_up = archive.scan_archive_media_index(sandbox.dest, inventory, base=first)
+    assert topped_up.provenance[NEW_REFERENCE][NEW_REFERENCE_DIGEST] == {
+        ARCHIVED_NAME,
+        second_archived,
+    }, "the base's origin is kept, not rebuilt"
+    assert set(topped_up.references[NEW_REFERENCE]) == {NEW_REFERENCE_DIGEST}
+
+    index_path = sandbox.dest / archive.MEDIA_REF_INDEX_NAME
+    archive.write_archive_media_index(index_path, topped_up, 0o600)
+    reloaded = archive.load_archive_media_index(index_path)
+    assert reloaded is not None
+    assert reloaded.provenance == topped_up.provenance
+    assert set(reloaded.references) == set(reloaded.provenance)

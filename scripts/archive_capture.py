@@ -269,6 +269,8 @@ import stat
 import subprocess
 import sys
 import zlib
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, BinaryIO, Callable, Collection, Iterator, Sequence, TextIO
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -1557,11 +1559,10 @@ class ArchiveMediaIndex:
     """What the archive's segments record about media names, and its coverage.
 
     ``segments`` claims which archived segments were read and at which stamp;
-    ``references`` maps a media file name to every usable digest the read segments
-    record for it; ``opaque`` names files whose recorded reference carries no
-    usable digest (so "does the archive describe these bytes" cannot be answered);
-    ``unreadable`` maps a segment that could not be fully read to its error — its
-    references are unknown, which is doubt, not an empty answer.
+    ``opaque`` names files whose recorded reference carries no usable digest (so
+    "does the archive describe these bytes" cannot be answered); ``unreadable`` maps
+    a segment that could not be fully read to its error — its references are
+    unknown, which is doubt, not an empty answer.
 
     ``provenance`` is what makes a removal record honest: per media name, per
     digest, the archived segments that recorded it.  Without it the record of a
@@ -1569,11 +1570,19 @@ class ArchiveMediaIndex:
     were exactly the evidence that authorised the removal (review finding "Missing
     provenance").  The manifest's own rows are added at read time, naming
     ``SHA256SUMS`` as their origin.
+
+    It is also the **only** store of that evidence.  ``references`` — the
+    ``name -> digests`` view this index has always exposed — is derived from it, so
+    the two cannot name different (name, digest) pairs even for a writer that adds
+    one: :meth:`record_reference` is the single mutator, and it writes the digest
+    and its origin in one move.  That matters beyond tidiness: the loader rejects an
+    index whose two maps disagree, so a reference written without its origin did not
+    merely lose an audit field — it invalidated the cache, and the next run paid the
+    full archive decompression again (review finding "Invalidated index").
     """
 
     segments: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
-    references: dict[str, set[str]] = dataclasses.field(default_factory=dict)
-    #: media name -> digest -> the archived segment names that recorded it.
+    #: media name -> digest -> the archived segments that recorded it.
     provenance: dict[str, dict[str, set[str]]] = dataclasses.field(
         default_factory=dict
     )
@@ -1584,6 +1593,41 @@ class ArchiveMediaIndex:
     #: again; an archived segment that has vanished (quarantined) is no longer in
     #: the inventory and stops being doubt at all.
     accepted: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+
+    @property
+    def references(self) -> Mapping[str, frozenset[str]]:
+        """``media name -> every digest``, derived from :attr:`provenance`.
+
+        Read-only on purpose.  The evidence lives once, so there is no second map a
+        writer could forget to update — an assignment to this view raises instead of
+        leaving the index unusable for the next run.
+        """
+        return MappingProxyType(
+            {name: frozenset(by_digest) for name, by_digest in self.provenance.items()}
+        )
+
+    def record_reference(self, name: str, digest: str, origin: str) -> bool:
+        """Record one ``(name, digest)`` pair and the archived segment naming it.
+
+        The one mutator for the archive's evidence: the reference follows from
+        :attr:`provenance`, so the two are always written together.  *origin* is the
+        archived segment that recorded the digest — the record a removal cites — and
+        every argument is validated against what the loader accepts, so a bad value
+        fails here instead of invalidating the index for a later run.
+
+        Returns ``True`` when this added an origin the pair did not have yet.
+        """
+        if safe_media_name(f"{MEDIA_SUBDIR}/{name}") is None:
+            raise ValueError(f"not a safe media name: {name!r}")
+        normalised = digest.lower() if isinstance(digest, str) else ""
+        if not is_hex_digest(normalised):
+            raise ValueError(f"not a usable SHA-256 digest: {digest!r}")
+        if not is_segment_name(origin):
+            raise ValueError(f"not an archived segment name: {origin!r}")
+        origins = self.provenance.setdefault(name, {}).setdefault(normalised, set())
+        before = len(origins)
+        origins.add(origin)
+        return len(origins) != before
 
 
 def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
@@ -1599,7 +1643,10 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
     ``provenance`` is validated against ``references`` for the same reason: the
     two must name exactly the same (name, digest) pairs, or the index is rejected
     and rebuilt instead of letting a removal record cite an origin that is not in
-    the evidence (or lose the origin of a digest that is).
+    the evidence (or lose the origin of a digest that is).  The pairs are stored
+    once (``provenance``) and ``references`` is derived from them, so a writer
+    cannot create that disagreement in the first place; the check stays because
+    rejecting a hand-edited or truncated file is not optional.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1622,6 +1669,7 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
         ):
             return None
         index.segments[name] = (int(stamp[0]), int(stamp[1]))
+    references: dict[str, set[str]] = {}
     for name, values in raw_references.items():
         if not isinstance(name, str) or safe_media_name(f"{MEDIA_SUBDIR}/{name}") is None:
             return None
@@ -1639,7 +1687,7 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
             )
         ):
             return None
-        index.references[name] = {value.lower() for value in values}
+        references[name] = {value.lower() for value in values}
     raw_provenance = data.get("provenance")
     if not isinstance(raw_provenance, dict):
         # Missing provenance is an unusable index, not an index without origins:
@@ -1669,10 +1717,10 @@ def load_archive_media_index(path: pathlib.Path) -> ArchiveMediaIndex | None:
     # The two maps describe the same evidence.  An index that disagrees with itself
     # would let a record name an origin the reference does not have, or lose the
     # origin of a digest it does have — so it is unusable as a whole.
-    if set(index.provenance) != set(index.references):
+    if set(index.provenance) != set(references):
         return None
     for name, digests in index.provenance.items():
-        if set(digests) != index.references[name]:
+        if set(digests) != references[name]:
             return None
     for key, target in (("opaque", index.opaque), ("unreadable", index.unreadable)):
         raw = data.get(key, {})
@@ -1778,7 +1826,6 @@ def scan_archive_media_index(
     index = ArchiveMediaIndex()
     if base is not None:
         index.segments = dict(base.segments)
-        index.references = {name: set(values) for name, values in base.references.items()}
         index.provenance = {
             name: {digest: set(segments) for digest, segments in by_digest.items()}
             for name, by_digest in base.provenance.items()
@@ -1797,13 +1844,10 @@ def scan_archive_media_index(
         path = archive / segment_name
         _references, problems, digests, error = read_segment_references(path)
         for name, values in digests.items():
-            index.references.setdefault(name, set()).update(values)
             for digest in values:
                 # The record of a removal must name the record it failed; this is
                 # where that origin is learned, per digest, from the segment itself.
-                index.provenance.setdefault(name, {}).setdefault(
-                    digest, set()
-                ).add(segment_name)
+                index.record_reference(name, digest, segment_name)
         for problem in problems:
             # A *named* problem is doubt about that name's bytes even when another
             # segment records a usable digest for it: the unusable record may still
@@ -4357,7 +4401,14 @@ class Archiver:
                 continue
             index.segments[name] = (info.st_size, info.st_mtime_ns)
             for media_name, values in self._candidate_media_digests.get(name, {}).items():
-                index.references.setdefault(media_name, set()).update(values)
+                for digest in values:
+                    # The segment that just archived is the origin of every
+                    # reference it records, and both halves are written in this one
+                    # move: a reference folded in without its provenance would not
+                    # merely lose the audit field, it would make the index this run
+                    # writes unusable for the next one (review finding "Invalidated
+                    # index").
+                    index.record_reference(media_name, digest, name)
             for reference in self._candidate_media.get(name, ()):
                 if not reference.sha256:
                     index.opaque.setdefault(
