@@ -21,6 +21,7 @@ whose outcome lands in the state file and the journal.
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -692,6 +694,29 @@ def test_worker_deploys_when_the_health_check_passes(tmp_path, capsys):
     assert record["execution"]["first_health"]["ok"] is True
     assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
     assert "deployed:" in capsys.readouterr().out
+
+
+def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_path, capsys):
+    """With ``--delay 1`` the timer can fire before ``run`` released the lock."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    lock_path = state_path(deployment).with_name("state.json.lock")
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    timer = threading.Timer(0.5, lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))
+    timer.start()
+    try:
+        world = FakeWorld(deployment, health_rcs=[0])
+        code = run_main(execute_argv, world)
+    finally:
+        timer.cancel()
+        timer.join()
+        os.close(descriptor)
+
+    assert code == tool.EXIT_OK
+    assert len(world.restart_calls) == 1
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "deployed"
 
 
 def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_path, capsys):

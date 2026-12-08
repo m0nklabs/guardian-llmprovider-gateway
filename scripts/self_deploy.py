@@ -90,6 +90,12 @@ HEALTH_TIMEOUT_S = 180.0
 SCHEDULE_TIMEOUT_S = 60.0
 RESTART_TIMEOUT_S = 300.0
 
+#: The detached worker can fire while ``run`` still holds the state lock, e.g.
+#: ``--delay 1`` with a slow schedule/state write.  It waits this long for the
+#: scheduler to finish instead of exiting pending with nothing left to retry.
+EXECUTE_LOCK_WAIT_S = 30.0
+LOCK_RETRY_INTERVAL_S = 0.1
+
 STATE_SCHEMA = 1
 HISTORY_LIMIT = 20
 
@@ -807,20 +813,31 @@ class StateStore:
         return base
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
-        """Exclusive, non-blocking lock so two deploys can never race."""
+    def locked(self, *, wait_s: float = 0.0) -> Iterator[None]:
+        """Exclusive lock; non-blocking by default, bounded wait when asked.
+
+        ``run`` keeps the default so two simultaneous deploys refuse each
+        other.  The detached worker passes a bounded wait because its timer may
+        fire before the scheduling process has released the lock.
+        """
         self.ensure_directory()
         lock_path = self.path.with_name(self.path.name + ".lock")
         descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.chmod(lock_path, 0o600)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise Refusal(
-                    "state_locked",
-                    f"another self-deploy operation holds {lock_path}; wait for it to finish",
-                ) from exc
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise Refusal(
+                            "state_locked",
+                            f"another self-deploy operation holds {lock_path}; wait for it to finish",
+                        ) from exc
+                    time.sleep(min(LOCK_RETRY_INTERVAL_S, remaining))
             yield
         finally:
             os.close(descriptor)
@@ -1438,7 +1455,7 @@ def cmd_execute(
         "execution": None,
     }
 
-    with store.locked():
+    with store.locked(wait_s=EXECUTE_LOCK_WAIT_S):
         head_probe = Git(repo, run).exec("rev-parse", "HEAD")
         head = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
         if not spec.verifier.is_file():
