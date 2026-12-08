@@ -48,6 +48,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3894,6 +3895,7 @@ class _FailingDirEntry:
         self._entry = entry
         self._fail_on = fail_on
         self.name = entry.name
+        self.path = entry.path
 
     def _guard(self, value):
         if self.name == self._fail_on:
@@ -3902,6 +3904,9 @@ class _FailingDirEntry:
 
     def is_symlink(self) -> bool:
         return self._guard(self._entry.is_symlink())
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self._guard(self._entry.is_dir(follow_symlinks=follow_symlinks))
 
     def is_file(self, *, follow_symlinks: bool = True) -> bool:
         return self._guard(self._entry.is_file(follow_symlinks=follow_symlinks))
@@ -4169,3 +4174,197 @@ def test_an_archive_target_that_cannot_be_inspected_keeps_the_candidate(
     fields = audit_fields(sandbox)
     assert fields["orphans_removed"] == "0"
     assert fields["orphans_kept"] == "1"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# The absence class: "I could not look" is never "there is nothing there"
+#
+# Every finding from the 2026-12-08 review has the same shape — a failed
+# inspection reported as an absence, and a removal that rests on it:
+#
+#   * the archive directory itself (``os.path.lexists``), so every archived
+#     record reads as absent;
+#   * a local segment whose ``DirEntry`` cannot be inspected, so its references
+#     drop out of the set that protects media;
+#   * a frozen segment whose ``lstat`` fails, so it reads as already deleted and
+#     its media lose their protector;
+#   * ``ORPHAN-MEDIA.log``'s new directory entry, without which the record of a
+#     removal can be lost while the removal itself persists.
+#
+# Only ``FileNotFoundError`` is an established absence; every other ``OSError``
+# is doubt, and doubt keeps the file.
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_an_archive_that_cannot_be_inspected_is_doubt_not_an_absent_archive(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``os.path.lexists()`` answers ``False`` for a failed inspection as well.
+
+    The branch it guards claims "nothing has ever been archived here, so no
+    archived record can describe these bytes".  A transient I/O or permission error
+    is not that claim: an archived segment may still record the bytes on disk, and
+    reading the whole archive as absent authorises a removal on evidence nobody
+    could read.
+    """
+    image, segment, _measured, _expected = orphan_fixture(sandbox, archived=False)
+    make_media_segment(
+        sandbox.dest,
+        ARCHIVED_NAME,
+        [media_block(sandbox.source, ORPHAN_NAME)],
+        mtime=COLD,
+    )
+    real_lstat = os.lstat
+    real_plan_media = archive.Archiver._plan_media
+    armed: list[bool] = []
+    failures: list[str] = []
+
+    def armed_plan_media(archiver):
+        # Arm the fault at step 5: the mount guard's ``realpath`` inspects the same
+        # directory first, and that inspection must still succeed.
+        armed.append(True)
+        return real_plan_media(archiver)
+
+    def transient_archive_lstat(path, *args, **kwargs):
+        if armed and pathlib.Path(path) == sandbox.dest and not failures:
+            # One transient failure, exactly as the finding describes: ``lexists``
+            # swallows it into ``False``, and every later inspection succeeds.
+            failures.append(str(path))
+            raise PermissionError(13, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.Archiver, "_plan_media", armed_plan_media)
+    monkeypatch.setattr(archive.os, "lstat", transient_archive_lstat)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert failures, "the transient failure must reach the archive inspection"
+    assert code == archive.EXIT_FAILURE
+    assert image.is_file(), (
+        "an un-inspectable archive may record these bytes: the file stays"
+    )
+    assert segment.is_file(), "and the segment that names it stays local with it"
+    assert "cannot be inspected" in output, output
+    assert not (sandbox.dest / archive.ORPHAN_LOG_NAME).exists()
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["orphans_kept"] == "1"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED
+
+
+def test_a_local_segment_that_cannot_be_inspected_withholds_the_media_delete(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A skipped entry is not a segment that references nothing.
+
+    ``DirEntry.is_file()`` raising means the entry's kind is unknown.  Skipping it
+    drops its references out of the set that protects media, so a file named by a
+    segment that stays local can be deleted while that segment is still there.
+    Only an entry that is *provably gone* references nothing.
+    """
+    name = "req-kept_1.png"
+    media = make_media(sandbox.source, name)
+    make_media_segment(sandbox.source, FROZEN_NAME, [media_block(sandbox.source, name)])
+    young = make_media_segment(
+        sandbox.source,
+        "guardian_capture_1795000000_9.jsonl.gz",
+        [media_block(sandbox.source, name)],
+        mtime=WARM,
+    )
+    real_scandir = os.scandir
+
+    def failing_scandir(path, *args, **kwargs):
+        inner = real_scandir(path, *args, **kwargs)
+        if pathlib.Path(path) == sandbox.source:
+            return _FailingScanDir(inner, young.name)
+        return inner
+
+    monkeypatch.setattr(archive.os, "scandir", failing_scandir)
+
+    sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert media.is_file(), "a segment that stays local still names it: no deletion"
+    assert "local segment cannot be read" in output, output
+    assert audit_fields(sandbox)["media_withheld"] == "1"
+
+
+def test_a_frozen_segment_that_cannot_be_inspected_still_keeps_its_media(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A segment whose inspection fails is not a segment that has already gone.
+
+    The media delete re-checks which frozen segments are still on disk: each one
+    that is keeps the media it names, because that segment must stay replayable.
+    ``is_symlink`` and ``is_regular_file`` answer "gone" for an inspection error,
+    and the media delete then strips a segment that is still on disk.
+    """
+    name = "req-kept_1.png"
+    media = make_media(sandbox.source, name)
+    segment = make_media_segment(
+        sandbox.source, FROZEN_NAME, [media_block(sandbox.source, name)]
+    )
+    real_lstat = os.lstat
+
+    def failing_segment_lstat(path, *args, **kwargs):
+        if pathlib.Path(path) == segment:
+            raise PermissionError(13, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "lstat", failing_segment_lstat)
+
+    sandbox.archiver().run()
+    output = capsys.readouterr().out
+
+    assert segment.is_file(), "the unlink is refused on doubt, so it stays"
+    assert media.is_file(), "a segment still on disk keeps the media it names"
+    assert "cannot be inspected" in output, output
+    assert audit_fields(sandbox)["media_kept"] == "1"
+
+
+def test_a_removal_whose_record_name_cannot_be_made_durable_keeps_the_file(
+    sandbox: Sandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fsyncing the log file does not make its *new directory entry* durable.
+
+    ``ORPHAN-MEDIA.log`` is created by the first removal, and a power loss after
+    the source unlink can persist the deletion while losing the log's entry.  The
+    containing archive directory therefore has to be fsynced before the unlink may
+    happen, and a failure there is a failure to record — so nothing is removed.
+    """
+    image, _segment, _measured, _expected = orphan_fixture(sandbox)
+    real_fsync = os.fsync
+    directory_fsyncs: list[int] = []
+
+    def failing_directory_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            directory_fsyncs.append(fd)
+            raise OSError(5, "Input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive.os, "fsync", failing_directory_fsync)
+
+    code = sandbox.archiver(remove_orphan_media=True).run()
+    output = capsys.readouterr().out
+
+    assert directory_fsyncs, (
+        "the archive directory must be fsynced before the unlink is allowed"
+    )
+    assert image.is_file(), "a removal may not outlive its record"
+    assert code == archive.EXIT_FAILURE
+    assert "the removal record could not be written" in output, output
+    assert len(orphan_lines(sandbox)) == 1, (
+        "the allowed direction: a record without a removal, never the reverse"
+    )
+    fields = audit_fields(sandbox)
+    assert fields["orphans_removed"] == "0"
+    assert fields["result"] == archive.RESULT_MEDIA_FAILED

@@ -181,8 +181,9 @@ decision, not a flag in the timer.  Without the opt-in the index is neither read
 nor written.
 
 **Every removal is recorded, once, before the unlink.**  One line per file is
-appended (fsync) to ``<archive>/ORPHAN-MEDIA.log`` and printed by the run; a
-removal can never outlive its record::
+appended to ``<archive>/ORPHAN-MEDIA.log``, fsynced together with the directory
+entry that names it, and printed by the run; a removal can never outlive its
+record::
 
     orphan-media-removed name=req_7_1_<sha>.png measured=<sha256>
         expected=<sha256>,<sha256> archived=<sha256>|none
@@ -368,8 +369,9 @@ MEDIA_REF_INDEX_NAME = "MEDIA_REF_INDEX.json"
 MEDIA_REF_INDEX_VERSION = 1
 
 #: The one-line-per-file record of orphan-media removals (issue #175).  It is
-#: append-only, fsynced **before** the ``unlink``, and an operator sees it without
-#: a tool: the removal is irreversible, so the record is the safety net.
+#: append-only, fsynced — the file **and** the directory entry that names it —
+#: **before** the ``unlink``, and an operator sees it without a tool: the removal
+#: is irreversible, so the record is the safety net.
 ORPHAN_LOG_NAME = "ORPHAN-MEDIA.log"
 ORPHAN_REMOVED = "orphan-media-removed"
 ORPHAN_WOULD_REMOVE = "orphan-media-would-remove"
@@ -436,17 +438,84 @@ def is_gzip_artifact(path: pathlib.Path) -> bool:
         return False
 
 
-def is_regular_file(path: pathlib.Path) -> bool:
-    """True for a regular file that is not a symlink (``lstat``, no follow)."""
+@dataclasses.dataclass(frozen=True)
+class PathState:
+    """What an inspection established about one path — and never a fourth answer.
+
+    ``absent`` is a fact about the filesystem; ``error`` is the *absence of a
+    fact*.  ``os.path.exists()``, ``os.path.lexists()``, ``Path.exists()``,
+    ``Path.is_file()`` and :func:`is_regular_file` all answer ``False`` for both.
+    That is harmless while the answer only decides what to copy or skip, and it is
+    how a removal ends up resting on evidence nobody could read: an archived
+    record, an archive copy or a local segment that could not be inspected reads
+    as "not there", and only "there" protects the last copy of a payload.
+
+    So a removal decision asks :func:`inspect_path`, keeps the file on
+    ``unreadable``, and proceeds only on ``absent`` — the rule the manifest, the
+    archive media target and the archive directory now share.
+    """
+
+    info: os.stat_result | None = None
+    absent: bool = False
+    error: str = ""
+
+    @property
+    def unreadable(self) -> bool:
+        """True when the path exists as a question, but could not be inspected."""
+        return self.info is None and not self.absent
+
+    @property
+    def regular(self) -> bool:
+        """True for a present regular file (``lstat``: a symlink is not one)."""
+        return self.info is not None and stat.S_ISREG(self.info.st_mode)
+
+
+def inspect_path(path: pathlib.Path) -> PathState:
+    """``lstat`` *path* without following a link and without swallowing the error.
+
+    ``FileNotFoundError`` is the only established absence; every other ``OSError``
+    is doubt.  This is the shape the manifest reader needed first, then the archive
+    media target, and now every place where "is there evidence here?" decides
+    whether bytes may be deleted — one implementation, so the answer cannot drift
+    per call site.
+    """
     try:
-        return stat.S_ISREG(os.lstat(str(path)).st_mode)
-    except OSError:
-        return False
+        return PathState(info=os.lstat(str(path)))
+    except FileNotFoundError:
+        return PathState(absent=True)
+    except OSError as exc:
+        return PathState(error=str(exc))
+
+
+def is_regular_file(path: pathlib.Path) -> bool:
+    """True for a regular file that is not a symlink (``lstat``, no follow).
+
+    Its ``False`` covers absence *and* an inspection failure, so it may answer
+    "copy, skip or refuse" but never "delete": a removal must use
+    :func:`inspect_path`.
+    """
+    return inspect_path(path).regular
 
 
 def _is_within(child: pathlib.Path, parent: pathlib.Path) -> bool:
     """True when *child* is *parent* or lives below it (both already resolved)."""
     return child == parent or parent in child.parents
+
+
+def fsync_directory(path: pathlib.Path) -> None:
+    """Make the *entries* of *path* itself durable; raise ``OSError`` on failure.
+
+    ``fsync`` on a file covers its contents, never the directory entry that names
+    it, so a record created for the first time can disappear in a power loss while
+    the removal it describes survives.  Opening the directory and fsyncing that
+    descriptor is the way to pin the entry; the caller must treat a failure here as
+    a failure to record, because a removal may not outlive its record.
+    """
+    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def required_margin(pending: int, margin_bytes: int = SPACE_MARGIN_BYTES) -> int:
@@ -1135,6 +1204,15 @@ def collect_local_media_references(
                     if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                         continue
                 except OSError:
+                    # A rotation race can drop an entry between ``scandir`` and this
+                    # check: a segment that is provably gone cannot protect
+                    # anything.  Every other failure leaves its kind *unknown*, and
+                    # skipping it would drop its references out of the set that
+                    # protects media — so that is doubt, and doubt withholds the
+                    # media deletes.
+                    if inspect_path(pathlib.Path(entry.path)).absent:
+                        continue
+                    unreadable.append(entry.name)
                     continue
                 if entry.name.startswith("."):
                     continue
@@ -1497,15 +1575,15 @@ def manifest_media_digests(
     first may ever authorise a removal.
     """
     manifest = archive / SUMS_NAME
-    try:
-        # ``Path.exists()`` follows the link and turns every error into ``False``,
-        # so a dangling symlink and a failed inspection both pass for "no
-        # manifest".  ``lstat`` answers the question that matters: is anything here?
-        os.lstat(str(manifest))
-    except FileNotFoundError:
+    # ``Path.exists()`` follows the link and turns every error into ``False``, so a
+    # dangling symlink and a failed inspection both pass for "no manifest".
+    # ``inspect_path`` answers the question that matters: is anything here, and did
+    # the answer come from a completed inspection at all?
+    probe = inspect_path(manifest)
+    if probe.absent:
         return {}, ""
-    except OSError as exc:
-        return None, f"{manifest} cannot be inspected ({exc})"
+    if probe.unreadable:
+        return None, f"{manifest} cannot be inspected ({probe.error})"
     try:
         # Strict decoding on purpose: with ``errors="replace"`` a corrupt byte
         # silently invents a *different* file name, so the row that names these
@@ -2702,7 +2780,8 @@ class Archiver:
         written **only** here, which is only reached with ``--remove-orphan-media``
         and at least one mismatching file: a default run never touches it.
         """
-        if not os.path.lexists(str(self.dest)):
+        probe = inspect_path(self.dest)
+        if probe.absent:
             # Nothing has ever been archived here, so no archived record can
             # describe the bytes on disk.  An *unreadable* archive is different and
             # is handled below as doubt: "no segments" and "I could not look" are
@@ -2712,6 +2791,13 @@ class Archiver:
             )
             self._archive_index = ArchiveMediaIndex()
             return ArchivedMediaFacts()
+        if probe.unreadable:
+            # A failed inspection is not "nothing has ever been archived here": an
+            # archived segment may still record these very bytes, so every candidate
+            # is kept and the reason says what could not be established.
+            return ArchivedMediaFacts(
+                doubt=f"the archive {self.dest} cannot be inspected ({probe.error})"
+            )
         inventory = archive_segment_inventory(self.dest)
         if inventory is None:
             return ArchivedMediaFacts(doubt=f"the archive {self.dest} cannot be listed")
@@ -2948,16 +3034,15 @@ class Archiver:
                 "still move them (the #157 loss class)"
             )
         archive_media = self._media_dest_path(orphan.name)
-        # ``is_regular_file`` answers "absent" for an inspection failure, and only
-        # absence is safe here: an un-inspectable target may hold these very bytes,
-        # so the candidate stays and the reason names what could not be established.
-        try:
-            info = os.lstat(str(archive_media))
-        except FileNotFoundError:
+        # Only an established absence is safe here: an un-inspectable target may
+        # hold these very bytes, so the candidate stays and the reason names what
+        # could not be established.
+        probe = inspect_path(archive_media)
+        if probe.absent:
             return ""
-        except OSError as exc:
-            return f"the archive copy under this name cannot be inspected ({exc})"
-        if not stat.S_ISREG(info.st_mode):
+        if probe.unreadable:
+            return f"the archive copy under this name cannot be inspected ({probe.error})"
+        if not probe.regular:
             return "the archive path under this name is not a regular file"
         try:
             digest = sha256_file(archive_media)
@@ -3091,12 +3176,23 @@ class Archiver:
         return failures, freed, removed
 
     def _append_orphan_record(self, line: str) -> None:
-        """Append one removal record to ``ORPHAN-MEDIA.log`` and fsync it."""
+        """Append one removal record to ``ORPHAN-MEDIA.log`` and make it durable.
+
+        The file's own ``fsync`` makes its *contents* durable, not its **name**: the
+        first removal creates the log, and without a directory fsync a power loss
+        can persist the source unlink while losing the log's directory entry — a
+        removal outliving its record.  The containing archive directory is therefore
+        fsynced before this returns, and any failure propagates so that the caller
+        removes nothing.
+        """
         log = self.dest / ORPHAN_LOG_NAME
         with open(str(log), "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        # The entry, not the content: ``open`` may have created this name, and an
+        # fsync of the file says nothing about the directory that carries it.
+        fsync_directory(self.dest)
         try:
             os.chmod(str(log), self.file_mode)
         except OSError:
@@ -3252,7 +3348,19 @@ class Archiver:
 
         still_local = set(self._protected_media)
         for candidate in self._frozen:
-            if is_regular_file(candidate.path):
+            # A frozen segment that is still on disk (a withdrawn one, or one whose
+            # unlink failed) keeps the media it names, because that segment is meant
+            # to stay replayable.  An inspection failure is not "it has gone": only
+            # an established absence drops that protection, or the media delete
+            # strips a segment that is still there.
+            probe = inspect_path(candidate.path)
+            if probe.unreadable:
+                self._line(
+                    FAIL,
+                    f"{candidate.name}: cannot be inspected ({probe.error}) — the media "
+                    "it references stays local",
+                )
+            if probe.unreadable or probe.regular:
                 still_local.update(
                     reference.name
                     for reference in self._candidate_media.get(candidate.name, ())
