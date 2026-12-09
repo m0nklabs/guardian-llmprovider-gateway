@@ -86,12 +86,15 @@ START_CONFLICT_CODES = frozenset({"strata_start_conflict"})
 #: hardware, not to restore the old fail-fast behaviour.
 _DEFAULT_ACTIVATION_DEADLINE_S = 180.0
 
-#: Grace added on top of the policy deadline for the activation call's OWN
-#: transport timeout.  The policy deadline is enforced by the runtime
+#: Grace added on top of the policy deadline for the activation call's READ
+#: budget.  The policy deadline is enforced by the runtime
 #: (``asyncio.wait_for``), which owns the typed "not ready in time" error and
 #: therefore has to be the bound that fires first; the transport budget sits
 #: just above it so a hung connection cannot preempt that verdict and turn it
-#: back into a bare ``httpx.ReadTimeout``.
+#: back into a bare ``httpx.ReadTimeout``.  It applies to the READ only: connect,
+#: write and pool keep the control timeout, so an unreachable daemon still says
+#: so instead of being reported as a slow engine (see
+#: ``CaretakerClient._activation_timeout``).
 _ACTIVATION_TRANSPORT_GRACE_S = 5.0
 
 
@@ -355,9 +358,23 @@ class CaretakerClient:
         deadline instead, plus :data:`_ACTIVATION_TRANSPORT_GRACE_S` so the
         runtime's deadline (the typed, elapsed-time-carrying verdict) is always
         the bound that fires first.
+
+        ONLY ``read`` gets that budget.  ``connect``/``write``/``pool`` stay on
+        the control timeout, because they bound a different failure: an
+        unreachable daemon.  A management port that DROPs (a firewall rule, a
+        dead host — no RST) answers nothing on connect, so extending ``connect``
+        would let a stalled handshake consume the whole activation deadline and
+        be reported as "the engine did not become ready in time" — when the
+        truthful answer is "the daemon is unreachable", which is what routes the
+        request into the unavailable-daemon recovery and the llama-path local
+        fallback.  The wait belongs to readiness only, so only ``read`` grows.
         """
+        control = self._request_timeout()
         return httpx.Timeout(
-            activation_deadline_seconds() + _ACTIVATION_TRANSPORT_GRACE_S
+            connect=control.connect,
+            read=activation_deadline_seconds() + _ACTIVATION_TRANSPORT_GRACE_S,
+            write=control.write,
+            pool=control.pool,
         )
 
     async def ensure(

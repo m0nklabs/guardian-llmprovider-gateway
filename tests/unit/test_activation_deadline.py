@@ -101,19 +101,32 @@ class _FakeCaretaker(httpx.AsyncBaseTransport):
         ensure_seconds: float = 0.0,
         refuse: tuple[int, dict] | None = None,
         body: dict | None = None,
+        connect_error: bool = False,
     ) -> None:
         self.ensure_seconds = ensure_seconds
         self.refuse = refuse
         self.body = body
+        self.connect_error = connect_error
         self.calls: list[str] = []
         self.read_timeouts: list[float | None] = []
+        self.timeouts: list[dict] = []
         self.ensure_waits: list[float] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        read = (request.extensions.get("timeout") or {}).get("read")
+        timeout = request.extensions.get("timeout") or {}
+        read = timeout.get("read")
         self.calls.append(path)
         self.read_timeouts.append(read)
+        self.timeouts.append(timeout)
+        if self.connect_error:
+            # A management port that DROPs (no RST): nothing answers, so the
+            # handshake blocks for the whole ``connect`` budget and httpcore then
+            # raises ConnectTimeout.  Modelled faithfully — a fake that raised
+            # instantly would hide the difference between a connect budget under
+            # the control timeout and one under the activation deadline.
+            await asyncio.sleep(timeout.get("connect") or 0)
+            raise httpx.ConnectTimeout("connect timeout", request=request)
         if not path.endswith("/ensure"):
             # Control surface: answers at once, like status/unload/release.
             return httpx.Response(200, json={"ok": True})
@@ -380,7 +393,9 @@ async def test_control_calls_keep_the_control_timeout_and_ensure_gets_the_deadli
     """One call gets the activation budget; every ordinary control call does not.
 
     Asserts the timeout handed to the transport, because that is the value the
-    HTTP layer enforces (a ``MockTransport`` never enforces one).
+    HTTP layer enforces (a ``MockTransport`` never enforces one).  The split is
+    per FIELD: only ``read`` grows for the activation — the readiness wait — while
+    connect/write/pool stay on the control budget.
     """
     _set_caretaker_config(
         monkeypatch, client_timeout_seconds=3.0, activation_deadline_seconds=42.0
@@ -398,6 +413,53 @@ async def test_control_calls_keep_the_control_timeout_and_ensure_gets_the_deadli
     grace = 5.0  # the traffic grace that keeps the policy deadline the first bound
     assert fake.calls == ["/strata/ensure", "/status", "/unload", "/strata/release"]
     assert fake.read_timeouts == [42.0 + grace, 3.0, 3.0, 3.0]
+    ensure_timeout = fake.timeouts[0]
+    assert ensure_timeout["connect"] == 3.0, "a stalled connect is not the activation wait"
+    assert ensure_timeout["write"] == 3.0
+    assert ensure_timeout["pool"] == 3.0
+    # ...and the control calls are uniformly short.
+    for control_timeout in fake.timeouts[1:]:
+        assert control_timeout == {
+            "connect": 3.0,
+            "read": 3.0,
+            "write": 3.0,
+            "pool": 3.0,
+        }
+
+
+async def test_an_unreachable_daemon_still_reads_as_unreachable(monkeypatch) -> None:
+    """A DROPped management port must not be billed to the activation deadline.
+
+    The extended budget belongs to readiness only.  If ``connect`` inherited it,
+    a stalled handshake would burn the whole deadline and surface as "the engine
+    did not become ready in time" — the wrong diagnosis, and it would skip the
+    unavailable-daemon recovery (adopt a surviving backend, or the llama-path
+    local fallback) that a ``ConnectTimeout`` is supposed to reach.
+    """
+    _set_caretaker_config(
+        monkeypatch, client_timeout_seconds=0.5, activation_deadline_seconds=42.0
+    )
+    fake = _FakeCaretaker(connect_error=True)
+    manager = _manager({MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}})
+    # Down: no backend to adopt, so the local lifecycle is the sole controller.
+    manager.backend_health_ok = AsyncMock(return_value=False)
+    manager.backend_serves_model = AsyncMock(return_value=False)
+    crt.init(model_manager=manager, caretaker_client=_client(fake))
+    local_fallback = AsyncMock()
+
+    started = time.monotonic()
+    outcome = await crt.ensure_backend(
+        model=MODEL, engine="llama", local_fallback=local_fallback
+    )
+    elapsed = time.monotonic() - started
+
+    assert outcome == "local", "an unreachable daemon still reaches the fallback"
+    local_fallback.assert_awaited_once()
+    assert fake.timeouts[0]["connect"] == 0.5
+    assert fake.timeouts[0]["read"] == 42.0 + 5.0
+    # Two probes, each bounded by the CONTROL connect budget — never held to the
+    # activation deadline the read side is allowed to use.
+    assert elapsed < 5.0
 
 
 def test_the_activation_timeout_never_falls_back_to_the_control_timeout(monkeypatch) -> None:
@@ -416,7 +478,10 @@ def test_the_activation_timeout_never_falls_back_to_the_control_timeout(monkeypa
     client = _client(_FakeCaretaker(), timeout=5.0)
 
     assert client._activation_timeout() == httpx.Timeout(
-        _DEFAULT_ACTIVATION_DEADLINE_S + 5.0
+        connect=5.0,
+        read=_DEFAULT_ACTIVATION_DEADLINE_S + 5.0,
+        write=5.0,
+        pool=5.0,
     )
     assert client._request_timeout() == httpx.Timeout(5.0)
 

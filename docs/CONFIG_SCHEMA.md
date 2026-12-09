@@ -687,9 +687,15 @@ deadline.
 
 **Two consequences worth knowing.**
 
-* The activation call's own transport timeout is the deadline **plus 5 s**. That
-  grace exists so the deadline verdict (typed, with the elapsed time) is always
-  the one that fires; a transport read timeout would say less.
+* The activation call's **read** timeout is the deadline **plus 5 s**. That grace
+  exists so the deadline verdict (typed, with the elapsed time) is always the one
+  that fires; a transport read timeout would say less. Only `read` grows:
+  `connect`, `write` and `pool` stay on the control timeout, because they bound a
+  *different* failure. A management port that DROPs (firewall, dead host) answers
+  nothing on connect, and letting a stalled handshake consume the activation
+  deadline would report "the engine did not become ready in time" when the truth
+  is "the daemon is unreachable" — which is what routes the request into the
+  unavailable-daemon recovery and the llama-path local fallback.
 * Clients must allow the wait too: a client whose own request timeout is shorter
   than `activation_deadline_seconds` will time out before Guardian answers. Nginx
   in this deployment is `proxy_read_timeout 1h`, so it is not the constraint.
