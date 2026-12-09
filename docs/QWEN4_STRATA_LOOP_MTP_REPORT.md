@@ -117,17 +117,29 @@ def loop_drops_mtp(build, backend=None, loop=None) -> bool:
 
 **`--spec 2` is restored, not lost.** The drop substitutes `GGUF_PLAIN_SPEC = ["--spec", "2"]` (`qwen4_family.py:636`), so a Loop profile that loses the drafter still carries a plain speculative setting rather than no `--spec` at all.
 
-**The strip sites are asymmetric, and that matters to anyone writing the flip.** Four sites restore the plain spec, one does not:
+**The strip sites are asymmetric, and there are six of them.** Every `_without(...)` call that removes the drafter flags, with the exact flag list and whether the plain spec is substituted back:
 
-| site | strips | restores `["--spec","2"]` |
-|---|---|---|
-| `serve/qwen4_kind.py:208` | `--mtp --spec --spec-min-p --batch-mtp` | yes |
-| `serve/qwen4_kind.py:216` | same | yes |
-| `serve/qwen4_kind.py:224` | `--mtp --spec --spec-min-p` | yes |
-| `strata_control/qwen4_family.py:935` | builder path | yes (`GGUF_PLAIN_SPEC`) |
-| `serve/qwen4_kind.py:~336` (`.strata`-tier) | `--mtp --spec` | **no** |
+| site | flags stripped | restores `["--spec","2"]` | note |
+|---|---|---|---|
+| `serve/qwen4_kind.py:208` | `--mtp --spec --spec-min-p --batch-mtp` | yes | draft layer off |
+| `serve/qwen4_kind.py:216` | same four | yes | draft files missing |
+| **`serve/qwen4_kind.py:224`** | **`--mtp --spec --spec-min-p`** | yes | **the Loop branch — leaves `--batch-mtp` standing** |
+| `serve/qwen4_kind.py:337` | `--mtp --spec` | **no** | `.strata` tier, Loop on |
+| `serve/qwen4_kind.py:341` | `--mtp --spec` | **no** | engine without a draft layer |
+| `serve/qwen4_kind.py:350` | four | **no** | `.strata` tier |
 
-A flip that touches only the GGUF sites leaves the `.strata`-tier path stripping `--spec` without substituting the plain value — a half-converted gate, which is the same failure class as a field that silently does not take part. Whoever writes the upstream flip should enumerate all of them rather than trust a count in the issue.
+Three sites restore the plain spec, three do not, and the flag lists differ between two, three and four flags. Two consequences for anyone writing the upstream flip:
+
+1. **A flip that only changes the GGUF paths leaves three sites stripping `--spec` without substituting the plain value** — a half-converted gate, the same failure class as a field that silently does not take part.
+2. **The Loop branch (224) leaves `--batch-mtp` behind while removing its precondition.** The engine documents the flag as `--batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per window`. Whether this build ignores it, warns, or misbehaves is **not verified** — that would need a start with `--batch-mtp` present, which this deployment never sends. It is recorded here because the next person should check it rather than assume the flag is inert.
+
+**Acceptance evidence for a Loop profile: use the load marker, not the VRAM.** The engine logs this line on a successful Loop load (three occurrences in this host's logs):
+
+```
+strata generate: loop adapter loaded (T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1)
+```
+
+It names the pass count, the core range, the mode and the hook count, so it proves the adapter is loaded rather than inferred. VRAM is a weak proxy and easy to get wrong by a factor of 1024: the same figure quoted in MiB and GiB differs by ~2.4%, which is larger than the difference between a drafter-on and drafter-off start. Report memory in MiB (what `nvidia-smi` prints) as an observation, and gate on the marker plus the argv.
 
 ## 6. What this does not establish
 
