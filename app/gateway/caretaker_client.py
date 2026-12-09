@@ -62,6 +62,60 @@ CONTEXT_HINT_FALLBACK_CTX = 131072
 #: conflicts (``model_engine_not_served``, ``strata_engine_running``, …).
 START_CONFLICT_CODES = frozenset({"strata_start_conflict"})
 
+#: Activated-engine budget (guardian#192).  An ACTIVATION — caretaker's
+#: ``/ensure`` or ``/<engine>/ensure`` — is not a control call: the daemon BLOCKS
+#: that request until the engine is ready, so the cold-start duration is the
+#: response time.  Measured on this host (2026-12-09): 50 s for the Strata loop
+#: profile and ~64 s for the MTP profile, both cold.  The control timeout
+#: (``caretaker.client_timeout_seconds``, 5 s) is therefore simply shorter than
+#: the operation, and using it here turned every cold start into a transport
+#: timeout the gateway reported as a 503 the client had to retry away.
+#:
+#: The shipped default is 180 s:
+#:   * 2.8x the measured maximum (64 s), leaving room for a larger model, a cold
+#:     page cache or a loaded host;
+#:   * 1.5x caretaker's OWN cold-start readiness budget (its
+#:     ``CARETAKER_STRATA_WAKE_TIMEOUT`` defaults to 120 s), so Guardian never
+#:     abandons an activation the daemon still considers on time — it would lose
+#:     the daemon's own typed diagnosis (``strata_wake_timeout``) in the process;
+#:   * it leaves headroom for the work a cold start does *around* the readiness
+#:     wait: caretaker serialises ensure/release on one lifecycle lock, so an
+#:     in-flight release (adapter stop budget 35 s + 5 s SIGKILL reap) can run
+#:     first — 120 s readiness + 40 s drain = 160 s, inside 180 s.
+#: Operators raise it (``caretaker.activation_deadline_seconds``) for slower
+#: hardware, not to restore the old fail-fast behaviour.
+_DEFAULT_ACTIVATION_DEADLINE_S = 180.0
+
+#: Grace added on top of the policy deadline for the activation call's OWN
+#: transport timeout.  The policy deadline is enforced by the runtime
+#: (``asyncio.wait_for``), which owns the typed "not ready in time" error and
+#: therefore has to be the bound that fires first; the transport budget sits
+#: just above it so a hung connection cannot preempt that verdict and turn it
+#: back into a bare ``httpx.ReadTimeout``.
+_ACTIVATION_TRANSPORT_GRACE_S = 5.0
+
+
+def activation_deadline_seconds() -> float:
+    """The live activation deadline (hot-reloadable, bounded).
+
+    Reads ``caretaker.activation_deadline_seconds`` from the LIVE config, so
+    ``POST /api/config/reload`` retunes it without a restart — the same rule the
+    poll windows in that section follow.
+
+    The fallback is the shipped default, deliberately NOT the client's
+    constructor timeout: falling back to 5 s would silently restore the defect
+    this budget exists to remove.  A malformed/downgraded accessor therefore
+    fails SAFE (a long wait) instead of fail-fast.
+    """
+    try:
+        from app.config_loader import load_caretaker_runtime_config
+
+        return float(
+            load_caretaker_runtime_config()["activation_deadline_seconds"]
+        )
+    except Exception:  # noqa: BLE001 — defensive: config must not break the wait
+        return _DEFAULT_ACTIVATION_DEADLINE_S
+
 
 class CaretakerError(Exception):
     """Base class for all caretaker control-API failures."""
@@ -268,13 +322,18 @@ class CaretakerClient:
         return headers
 
     def _request_timeout(self) -> httpx.Timeout:
-        """Per-request timeout from config (hot-reloadable).
+        """Per-request timeout for the CONTROL calls (hot-reloadable).
 
         The AsyncClient keeps the construction-time timeout as its default;
         every control-API call overrides it with the live ``caretaker.
         client_timeout_seconds`` so POST /api/config/reload retunes the
         daemon-timeout windows (e.g. slower hosts, F6) without a restart.
         Falls back to the constructor timeout when config is unavailable.
+
+        This is the budget for calls that ANSWER: status, unload, release.  An
+        ACTIVATION blocks until the engine is ready and gets
+        :meth:`_activation_timeout` instead — see
+        :func:`activation_deadline_seconds`.
         """
         try:
             from app.config_loader import load_caretaker_runtime_config
@@ -284,6 +343,22 @@ class CaretakerClient:
             )
         except Exception:  # noqa: BLE001 — defensive: config must not break calls
             return httpx.Timeout(self._timeout)
+
+    def _activation_timeout(self) -> httpx.Timeout:
+        """Per-request timeout for an ACTIVATION (``ensure``, hot-reloadable).
+
+        A cold start is a known, bounded operation rather than an unanswered
+        control call: caretaker's ensure route holds the request open until the
+        engine reports ready (measured 50-64 s here), so measuring it against
+        the 5 s control timeout was a category error that turned every cold
+        start into a client-visible 503.  It is measured against the activation
+        deadline instead, plus :data:`_ACTIVATION_TRANSPORT_GRACE_S` so the
+        runtime's deadline (the typed, elapsed-time-carrying verdict) is always
+        the bound that fires first.
+        """
+        return httpx.Timeout(
+            activation_deadline_seconds() + _ACTIVATION_TRANSPORT_GRACE_S
+        )
 
     async def ensure(
         self,
@@ -309,6 +384,11 @@ class CaretakerClient:
         The engine surface's start conflict is the one refusal that arrives with
         a documented repair, so it becomes :class:`CaretakerEngineStartConflict`
         — the signal the activation path may swap engines on.
+
+        The request budget is the ACTIVATION deadline
+        (:meth:`_activation_timeout`), not the control timeout: this call blocks
+        in the daemon until the engine is ready, so a legitimate cold start
+        (measured 50-64 s) must not be measured against the 5 s control window.
         """
         route = caretaker_ensure_path(engine)
         payload: dict[str, Any] = {"model": model}
@@ -321,15 +401,16 @@ class CaretakerClient:
                 f"{self._management_url}{route}",
                 json=payload,
                 headers=self._headers(),
-                timeout=self._request_timeout(),
+                timeout=self._activation_timeout(),
             )
         except httpx.HTTPError as exc:
-            # WARNING, not ERROR: this includes the per-request client timeout
-            # (default 5s) which fires routinely while the caretaker is in a
-            # ~30s reload cycle — the gateway recovers via the adopt-poll, so
-            # this is expected and self-healing, not an operational failure.
+            # WARNING, not ERROR: this still includes a daemon that is busy or
+            # restarting.  The activation deadline covers a cold start, so a
+            # timeout here means the engine did NOT reach readiness inside the
+            # budget the operator configured — the runtime turns that into the
+            # typed "not ready in time" error with the measured elapsed time.
             logger.warning(
-                "Caretaker %s transport error (recovering via adopt-poll): %s", route, exc
+                "Caretaker %s transport error (activation): %s", route, exc
             )
             raise CaretakerUnavailable(self._management_url) from exc
 

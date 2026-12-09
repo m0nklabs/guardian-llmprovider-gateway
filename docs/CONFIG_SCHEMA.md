@@ -625,3 +625,71 @@ finish, and whatever is still running then is terminated and logged per request
 (a stream cut mid-flight is logged distinctly from a finished one). Capture's
 WAL writer stops **after** the drain window closes, so the last record is still
 written.
+
+## 15. `caretaker` — control timeout vs. activation deadline (guardian#192)
+
+The daemon-handoff section. Code: `app/config_loader.py`
+(`_CARETAKER_DEFAULTS` / `_CARETAKER_BOUNDS`, `load_caretaker_runtime_config`),
+`app/gateway/caretaker_client.py` (the transport budgets),
+`app/gateway/caretaker_runtime.py` (the deadline around one activation).
+
+| Key | Type | Default | Bounds | Meaning |
+| --- | --- | --- | --- | --- |
+| `caretaker.client_timeout_seconds` | number (seconds) | `5.0` | `0.5`..`30`, clamped | Per-request budget for the calls that **answer**: `/status`, `/unload`, `/<engine>/release`. |
+| `caretaker.activation_deadline_seconds` | number (seconds) | `180.0` | `1`..`900`, clamped | How long ONE activation — a cold engine start — may be waited for. |
+| `caretaker.adopt_poll_seconds` | number (seconds) | `120` | `1`..`600`, clamped | Bounded adoption window after the activation probe fails (llama only). |
+| `caretaker.rebind_poll_attempts` | integer | `15` | `0`..`60`, capped by the 120 s budget | Re-bind poll iterations after a hard connection refusal. |
+| `caretaker.rebind_poll_interval_seconds` | number (seconds) | `1.0` | `0.1`..`30`, clamped | Sleep between those iterations. |
+
+**Why two budgets.** They measure two different things. A control call is a
+question the daemon answers in milliseconds; an *activation* is caretaker
+holding `POST /ensure` (or `POST /<engine>/ensure`) open until the engine
+reports ready, so **the cold-start duration is the response time**. Measuring
+that call against the control timeout was a category error: the deployed
+`0294334` bounded a 50-64 s operation with 5 s, reported a transport timeout as
+`503`, and left the client to retry until some attempt found the engine already
+warm. Survivors of that were the retries, not the design.
+
+**Why 180 s.** Measured cold starts on this host (2026-12-09): 50 s for the
+Strata *loop* profile, ~64 s for the *MTP* profile. 60 s would be the measured
+**maximum**, not a bound. 180 s is 2.8× that maximum, and it is deliberately
+above caretaker's own readiness budget (`CARETAKER_STRATA_WAKE_TIMEOUT`,
+default 120 s): an activation Guardian abandons before the daemon does loses
+the daemon's own typed diagnosis (`strata_wake_timeout`) on the way out. The
+remaining 60 s covers what happens around the readiness wait — caretaker
+serialises ensure and release on one lifecycle lock, so an in-flight release
+(adapter stop budget 35 s + 5 s SIGKILL reap) may run first: 120 + 40 = 160 s,
+inside 180 s. Raise it for slower hardware; do not use it to restore fail-fast.
+
+Rules:
+
+| Condition | Behaviour |
+| --- | --- |
+| section or key absent | shipped default (this is the normal path: the setting is only needed to *change* the budget) |
+| value not a number | shipped default |
+| value outside the bounds | clamped to the nearest bound |
+| `0` / negative | not an "off" switch: clamped to the 1 s floor |
+
+**Hot-reload.** Both budgets are read per call through
+`load_caretaker_runtime_config()`, so `POST /api/config/reload` retunes them
+without a restart (the poll windows above behave the same way).
+
+**What the client sees.** The activation is *held*, never retried by the
+gateway: with the budget in place the first request after an idle-stop returns a
+completion. If the deadline does pass, the error is typed
+(`ModelActivationTimeout`, a `ModelLoadError` subclass) and its message names
+the engine, the model, the route, the deadline and the **measured** elapsed
+seconds; the hotpath's existing mapping turns that into the 503 body, so the
+client gets the diagnosis instead of a bare status. A typed refusal from
+caretaker (crash, VRAM limit, `strata_wake_timeout`, start conflict) is not
+slowed down by any of this — it surfaces immediately and is never held to the
+deadline.
+
+**Two consequences worth knowing.**
+
+* The activation call's own transport timeout is the deadline **plus 5 s**. That
+  grace exists so the deadline verdict (typed, with the elapsed time) is always
+  the one that fires; a transport read timeout would say less.
+* Clients must allow the wait too: a client whose own request timeout is shorter
+  than `activation_deadline_seconds` will time out before Guardian answers. Nginx
+  in this deployment is `proxy_read_timeout 1h`, so it is not the constraint.
