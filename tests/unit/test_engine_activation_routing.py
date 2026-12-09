@@ -77,6 +77,11 @@ def _install_engine_urls(monkeypatch, engine_urls, *, provider=LOCAL_PROVIDER):
     monkeypatch.setitem(config_loader.CONFIG, "providers", providers)
 
 
+def _without_engine_urls(monkeypatch):
+    """A configuration written before engine routing: no engine_urls at all."""
+    monkeypatch.setitem(config_loader.CONFIG, "providers", {})
+
+
 @pytest.fixture(autouse=True)
 def _reset_runtime():
     crt.init(model_manager=None, caretaker_client=None)
@@ -392,7 +397,9 @@ def _resolver(models):
     return resolve
 
 
-def _request_stack(monkeypatch, models, *, current=OTHER):
+def _request_stack(
+    monkeypatch, models, *, current=OTHER, before_activation=None
+):
     """Wire the local path to in-memory fakes (no queue, no sockets, no files)."""
     monkeypatch.setattr(server.model_manager, "models", models)
     monkeypatch.setattr(server.model_manager, "resolve_model", _resolver(models))
@@ -424,14 +431,26 @@ def _request_stack(monkeypatch, models, *, current=OTHER):
         lambda **kwargs: 1,
     )
 
+    # The runtime resolves a caller-omitted engine through ITS model manager;
+    # bind it here so a routing test exercises the real lookup (and so the
+    # split-resolution case below can prove the activation does NOT go back to
+    # the live configuration).
+    monkeypatch.setattr(crt, "_model_manager", server.model_manager)
+
     async def _run_operation(**kwargs):
+        if before_activation is not None:
+            before_activation()
         return await kwargs["operation"]()
 
     monkeypatch.setattr(gw_routing, "_run_guardian_operation", _run_operation)
 
 
-async def _post(monkeypatch, model_id: str, *, models, current=OTHER):
-    _request_stack(monkeypatch, models, current=current)
+async def _post(
+    monkeypatch, model_id: str, *, models, current=OTHER, before_activation=None
+):
+    _request_stack(
+        monkeypatch, models, current=current, before_activation=before_activation
+    )
     request = _FakeRequest(
         "chat/completions",
         {"model": model_id, "stream": False, "messages": []},
@@ -537,6 +556,42 @@ def test_g_resolved_engine_normalizes_both_declaration_forms() -> None:
     assert engine_routing.resolved_engine({}, urls) is None
     # Without engine routing configured, nothing resolves at all.
     assert engine_routing.resolved_engine({"engines": ["strata"]}, {}) is None
+
+
+async def test_g_an_activation_keeps_the_requests_engine_decision(monkeypatch) -> None:
+    """(g) A config reload between admission and activation cannot split them.
+
+    The request resolves its engine ONCE, from the ``engine_urls`` snapshot it
+    also builds the hop with. ``engine_urls`` enabled afterwards (``POST
+    /api/config/reload``) must not re-resolve the queued activation: the hop
+    stays on llama's ``base_url``, so starting strata would leave the request
+    pointed at a backend that is not serving it.
+    """
+    _without_engine_urls(monkeypatch)
+    client = _StubClient(result={"ok": True, "loaded_model": MODEL})
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+    models = {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}}
+
+    def _enable_engine_urls_mid_flight() -> None:
+        providers = dict(config_loader.CONFIG.get("providers") or {})
+        providers[LOCAL_PROVIDER] = {
+            "engine_urls": {"llama": LLAMA_URL, "strata": STRATA_URL}
+        }
+        config_loader.CONFIG["providers"] = providers
+
+    response = await _post(
+        monkeypatch,
+        MODEL,
+        models=models,
+        before_activation=_enable_engine_urls_mid_flight,
+    )
+
+    assert response.status_code == 200
+    url, _body = _single_call()
+    assert url == f"{DEFAULT_URL}/v1/chat/completions"
+    # The activation follows the decision the hop was built from: llama's
+    # route, not the strata engine the reload made visible.
+    assert client.ensure.await_args.kwargs["engine"] == engine_routing.DEFAULT_ENGINE
 
 
 async def test_g_an_explicit_llama_suffix_beats_a_strata_default(monkeypatch) -> None:

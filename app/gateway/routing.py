@@ -392,13 +392,24 @@ async def route_v1_post(path: str, request: Request, client_id: str):
         The request's single resolution applies when the activation target IS
         the resolved model (an explicit ``@engine`` suffix included). A
         different target — the auto-reload / pinned fallback — is resolved from
-        its own catalogue entry, so a llama fallback and a strata request each
-        reach their own control route instead of inheriting each other's.
+        its own catalogue entry against the SAME ``engine_urls`` snapshot this
+        request routed with.
+
+        Never ``None``: a request that resolved to no engine hop is on llama's
+        path, and saying so explicitly keeps the activation bound to the
+        decision the upstream hop already used. Passing ``None`` would let
+        ``ensure_backend`` resolve again from the LIVE config, so a
+        ``POST /api/config/reload`` landing between admission and the queued
+        activation could start another engine while the hop stays on llama's
+        port.
         """
         if target == requested_model:
-            return engine
-        return _engine_routing.resolved_engine(
-            _engine_routing.catalog_entry(_model_manager, target), engine_urls
+            return engine or _engine_routing.DEFAULT_ENGINE
+        return (
+            _engine_routing.resolved_engine(
+                _engine_routing.catalog_entry(_model_manager, target), engine_urls
+            )
+            or _engine_routing.DEFAULT_ENGINE
         )
 
     # ── Detect image inputs early (needed for cloud vision fallback + local path) ──
