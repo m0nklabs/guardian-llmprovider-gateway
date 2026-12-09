@@ -24,6 +24,12 @@ Contract (operator decision, 2026-12-08):
   whole string is the model id, so ``naam@vllm`` keeps the pre-existing
   ``404 model_not_served`` path instead of silently falling back to
   ``base_url``;
+* a BARE name is served by its catalogue entry's ``default_engine`` (or its
+  only variant, or a flat ``kind``) — caretaker's own rule, so the two sides
+  cannot disagree — and that resolved engine decides both the upstream hop and
+  the caretaker activation route: llama keeps ``/ensure``, every other engine
+  has its own ``/<engine>/ensure`` surface (caretaker #53, one route per
+  engine, never a fallback chain);
 * without ``engine_urls`` nothing changes: no suffix ids are advertised and
   every request is routed exactly as before;
 * the suffix is stripped before the upstream hop — an engine never sees it;
@@ -55,6 +61,11 @@ logger = logging.getLogger("Guardian.EngineRouting")
 
 #: Separator between the advertised model id and the engine name.
 SUFFIX_SEPARATOR = "@"
+
+#: The engine a model is served by when its entry declares none: caretaker's
+#: historical flat llama model, and the engine its plain ``POST /ensure`` drives
+#: (caretaker #53: exactly one control route per engine).
+DEFAULT_ENGINE = "llama"
 
 #: Provider documents are ``config/providers/<name>.settings.yaml``.
 _PROVIDER_DOCUMENT_SUFFIX = ".settings.yaml"
@@ -266,6 +277,20 @@ def model_engines(models: Any, model_name: str | None) -> tuple[str, ...]:
     return declared_engines(models.get(model_name))
 
 
+def catalog_entry(manager: Any, model_name: str | None) -> Any:
+    """The catalogue entry of ``model_name``, safe for missing/opaque managers.
+
+    The engine a BARE name resolves to lives on that model's entry, so both the
+    request hotpath and the caretaker activation read it from the bound model
+    manager. A manager without a ``models`` mapping (a test double, an unbound
+    runtime) declares no engine instead of raising on the request path.
+    """
+    models = getattr(manager, "models", None)
+    if not model_name or not isinstance(models, Mapping):
+        return None
+    return models.get(model_name)
+
+
 # ── suffix selection ─────────────────────────────────────────────────
 
 
@@ -323,6 +348,81 @@ def engine_target_url(engine_base_url: str) -> str:
         )
         return ""
     return base
+
+
+# ── the engine a request / activation targets ────────────────────────
+
+
+def resolved_engine(
+    model_entry: Any,
+    known_engines: Collection[str],
+    *,
+    selected: str | None = None,
+) -> str | None:
+    """The engine that serves a request, from ONE resolution.
+
+    ``selected`` is the variant an ``@<engine>`` suffix already picked
+    (:func:`split_engine_suffix` — the id is parsed exactly once). Without a
+    suffix the catalogue decides, mirroring caretaker's own
+    ``_default_engine`` rule (``caretaker/manager_llamacpp.py``) so the two
+    sides cannot disagree about who serves a BARE name:
+
+    - an ``engines`` entry: its ``default_engine``, otherwise its only variant
+      (a single variant is its own default — the reason caretaker lets the
+      field be omitted with one variant);
+    - a flat entry: its own ``kind`` discriminator, when the registry carries
+      one (``kind: strata`` is a strata entry with no ``engines`` block);
+    - anything else: ``None``, the historical llama model whose hop is
+      ``base_url`` and whose activation is caretaker's plain ``/ensure``.
+
+    Only a **configured** engine is returned (a key of ``engine_urls``), the
+    same rule a suffix follows: without the field nothing is routable, so a
+    configuration that never adopted engine routing keeps exactly today's
+    behaviour. A value that is not a plain engine id is ignored as well — the
+    name reaches a caretaker control **path**, so it is validated here, once.
+    """
+    if selected:
+        return selected
+    if not isinstance(model_entry, Mapping):
+        return None
+    engines = model_entry.get("engines")
+    candidate: str | None = None
+    if isinstance(engines, Mapping) and engines:
+        declared = model_entry.get("default_engine")
+        if isinstance(declared, str) and declared.strip():
+            candidate = declared.strip()
+        elif len(engines) == 1:
+            only = next(iter(engines))
+            candidate = only.strip() if isinstance(only, str) else None
+    else:
+        kind = model_entry.get("kind")
+        if isinstance(kind, str) and kind.strip():
+            candidate = kind.strip()
+    if not candidate or not _ENGINE_NAME_PATTERN.match(candidate):
+        return None
+    return candidate if candidate in known_engines else None
+
+
+def caretaker_ensure_path(engine: str | None) -> str:
+    """The caretaker control-API path that activates a model on ``engine``.
+
+    One route per engine (caretaker #53): the plain ``/ensure`` drives llama and
+    every other engine has its own ``/<engine>/ensure`` surface which owns that
+    engine exclusively. The choice is made ONCE from the resolved engine — a
+    fallback chain (``/ensure``, then ``/<engine>/ensure``) would activate two
+    engines and hide the real refusal.
+
+    ``None`` (no engine resolved: the feature is off, or the entry declares
+    none) and ``llama`` keep ``/ensure``. An unusable name is treated the same
+    way on purpose: caretaker then answers its typed ``409`` naming the route
+    that can serve the model, which is the safe, pre-existing failure — never a
+    guessed path and never a local fallback.
+    """
+    if not engine or engine == DEFAULT_ENGINE:
+        return "/ensure"
+    if not _ENGINE_NAME_PATTERN.match(engine):
+        return "/ensure"
+    return f"/{engine}/ensure"
 
 
 class EngineVariantNotServed(LookupError):

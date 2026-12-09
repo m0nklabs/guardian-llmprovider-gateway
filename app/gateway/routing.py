@@ -346,22 +346,36 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     requested_model = _resolve_or_reject_inference_model(requested_model, current_model)
     json_body["model"] = requested_model
 
-    # Selected engine variant: the model must actually declare it in the
-    # caretaker catalogue AND the engine must have a configured URL, otherwise
-    # the request is "not served" (404 model_not_served, no upstream call).
-    # The suffix was already stripped from ``json_body["model"]`` above, so the
-    # engine never receives an id it does not know; the upstream URL is built
-    # with the same validated ``/v1`` builder as the default hop (#75).
+    # The engine this request targets — decided ONCE, reusing the suffix parsed
+    # above.  An explicit ``@<engine>`` variant keeps its existing not-served
+    # rejection; a BARE name follows its catalogue entry's ``default_engine``
+    # (or its only variant, or a flat ``kind``), which is caretaker's own rule
+    # for the bare name.  This single value drives both the caretaker
+    # activation route further down (``/strata/ensure`` vs ``/ensure``) and the
+    # upstream hop here; the id is never re-parsed in a second place.
+    #
+    # The upstream hop follows the resolved engine too: a strata-only model
+    # cannot be served by ``base_url`` (llama's port), so a bare name whose
+    # default engine is strata must reach the engine URL.  The historical llama
+    # default keeps ``base_url`` exactly as before — an explicit ``@llama``
+    # suffix keeps its engine-map hop, unchanged.
+    model_entry = _engine_routing.catalog_entry(_model_manager, requested_model)
+    engine_base_url: str | None = None
     if engine is not None:
         try:
             engine_base_url = _engine_routing.served_engine_url(
                 engine,
                 requested_model,
-                _model_manager.models.get(requested_model),
+                model_entry,
                 engine_urls,
             )
         except _engine_routing.EngineVariantNotServed:
             reject_unserved_inference_model(engine_requested_id)
+    else:
+        engine = _engine_routing.resolved_engine(model_entry, engine_urls)
+        if engine is not None and engine != _engine_routing.DEFAULT_ENGINE:
+            engine_base_url = engine_urls.get(engine)
+    if engine_base_url is not None:
         upstream_url = backend_v1_url(
             _engine_routing.engine_target_url(engine_base_url), path
         )
@@ -370,6 +384,21 @@ async def route_v1_post(path: str, request: Request, client_id: str):
             clean_log_value(engine_requested_id),
             clean_log_value(requested_model),
             clean_log_value(engine),
+        )
+
+    def _engine_for_activation(target: str | None) -> str | None:
+        """Engine the caretaker activation must target for ``target``.
+
+        The request's single resolution applies when the activation target IS
+        the resolved model (an explicit ``@engine`` suffix included). A
+        different target — the auto-reload / pinned fallback — is resolved from
+        its own catalogue entry, so a llama fallback and a strata request each
+        reach their own control route instead of inheriting each other's.
+        """
+        if target == requested_model:
+            return engine
+        return _engine_routing.resolved_engine(
+            _engine_routing.catalog_entry(_model_manager, target), engine_urls
         )
 
     # ── Detect image inputs early (needed for cloud vision fallback + local path) ──
@@ -615,6 +644,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             owner=client_id,
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
+                                engine=_engine_for_activation(reload_model),
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
@@ -706,6 +736,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
+                                                engine=_engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 pre_switch_save=True,
@@ -721,6 +752,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
+                                                engine=_engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 local_fallback=lambda: _model_manager.load(
@@ -773,7 +805,26 @@ async def route_v1_post(path: str, request: Request, client_id: str):
         # requested local model, verify the live backend before forwarding —
         # never silently answer from another model.  The same-model reload
         # path passes this check by definition (requested == loaded).
-        if _switch_ensure_verified_pending:
+        #
+        # Llama only: the probe reads the LIVE llama-server process, and a
+        # model served by another engine is not on that backend at all.  On the
+        # strata path the probe can only be blind (llama-server was unloaded
+        # for the engine's exclusive start) or — when a llama-server happens to
+        # run alongside — report a false mismatch that 503s a healthy engine
+        # request.  The engine's own answer to the forwarded request is the
+        # authority there; caretaker's /strata/ensure has already confirmed the
+        # engine is up (and the catalog model it started, when it owns it).
+        if _switch_ensure_verified_pending and engine not in (
+            None,
+            _engine_routing.DEFAULT_ENGINE,
+        ):
+            logger.info(
+                "🔀 Skipping the llama-backend identity probe for '%s' — "
+                "engine '%s' serves it",
+                clean_log_value(requested_model),
+                clean_log_value(engine),
+            )
+        elif _switch_ensure_verified_pending:
             _actual_backend_model = await _caretaker_runtime.verify_requested_model_served(
                 requested_model
             )
