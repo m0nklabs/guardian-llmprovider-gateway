@@ -293,7 +293,7 @@ class TestAllowRecords:
         record = _only_record()
         assert record["surface"] == "dashboard"
         assert record["route"] == "/api/keys"
-        assert record["required_scope"] == "admin"
+        assert record["required_scope"] == "operator"
 
     def test_public_routes_make_no_authorization_decision(self, proxy_client):
         """`/healthz` decides nothing, so there is nothing to audit.
@@ -329,11 +329,11 @@ class TestDenyRecords:
         assert record["reason"] == audit.REASON_INSUFFICIENT_SCOPE
         assert record["detail"] == "insufficient_scope"
         assert record["status"] == 403
-        assert record["required_scope"] == "admin"
+        assert record["required_scope"] == "operator"
         assert record["route"] == "/api/keys"
         assert record["key_fingerprint"] == _fingerprint(CLIENT_TOKEN)
         # The typed 403 body names the scope too — and never the token.
-        assert detail["required_scope"] == "admin"
+        assert detail["required_scope"] == "operator"
         assert CLIENT_TOKEN not in json.dumps(record)
 
     def test_invalid_scope_declaration_is_audited(self, broken_scope_keys):

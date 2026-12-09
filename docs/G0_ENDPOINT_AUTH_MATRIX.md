@@ -23,7 +23,8 @@ are reachable, not because they belong to the Guardian API.
 - **Privilege class** — the class the handler's semantics require:
   `public` = reachable without a key by design; `client` = an authenticated
   caller acting on its own models and requests; `operator` = process/model
-  lifecycle (restart-equivalent impact); `admin` = the key store, runtime
+  lifecycle (restart-equivalent impact) plus the read-only operational
+  surfaces a monitoring credential renders; `admin` = the key store, runtime
   configuration and shared control state (keys, catalogs, scaler, sessions,
   diagnostics); `capture-export` = capture payload data (WAL status/rotation and
   export), i.e. prompt content.
@@ -71,11 +72,11 @@ are reachable, not because they belong to the Guardian API.
 | 12 | proxy | POST | `/api/show` | `app/proxy/server.py:1322` | `verify_api_key` | client | client | `tests/unit/test_server.py::test_ollama_show_reports_context_for_cloud_model`<br>`tests/unit/test_server.py::test_show_model_failover_address_stays_cloud_branch` |
 | 13 | proxy | POST | `/admin/unload` | `app/proxy/server.py:1330` | `verify_api_key` | operator | operator | `tests/unit/test_lifespan_caretaker.py::test_admin_unload_delegates_to_caretaker`<br>`tests/unit/test_lifespan_caretaker.py::test_admin_unload_falls_back_to_local_unload_on_caretaker_unavailable`<br>`tests/unit/test_lifespan_caretaker.py::test_admin_unload_503_on_definitive_caretaker_refusal` |
 | 14 | proxy | POST | `/admin/load` | `app/proxy/server.py:1424` | `verify_api_key` | operator | operator | `tests/unit/test_server.py::test_admin_load_returns_400_for_runtime_override_validation_error`<br>`tests/unit/test_server.py::test_admin_load_passes_kv_type_runtime_override` |
-| 15 | proxy | GET | `/api/keys` | `app/proxy/server.py:1433` | `verify_api_key` | admin | admin | none |
+| 15 | proxy | GET | `/api/keys` | `app/proxy/server.py:1433` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
 | 16 | proxy | POST | `/api/keys` | `app/proxy/server.py:1439` | `verify_api_key` | admin | admin | none |
 | 17 | proxy | GET | `/api/cloud/ratelimit-stats` | `app/proxy/server.py:1446` | `verify_api_key` | admin | admin | none |
 | 18 | proxy | GET | `/api/cloud/providers` | `app/proxy/server.py:1452` | `verify_api_key` | admin | admin | none |
-| 19 | proxy | GET | `/api/cloud/catalog` | `app/proxy/server.py:1458` | `verify_api_key` | admin | admin | `tests/unit/test_server.py::test_list_cloud_catalog_admin_reports_provider_state` |
+| 19 | proxy | GET | `/api/cloud/catalog` | `app/proxy/server.py:1458` | `verify_api_key` | operator | operator | `tests/unit/test_server.py::test_list_cloud_catalog_admin_reports_provider_state` |
 | 20 | proxy | POST | `/api/cloud/catalog/refresh` | `app/proxy/server.py:1464` | `verify_api_key` | admin | admin | `tests/unit/test_server.py::test_refresh_cloud_catalog_admin_force_refresh` |
 | 21 | proxy | POST | `/api/config/reload` | `app/proxy/server.py:1470` | `verify_api_key` | admin | admin | `tests/unit/test_config_reload.py::test_admin_reload_config_orchestrates_all_subsystems` †<br>`tests/unit/test_config_reload.py::test_reload_config_skips_retry_defaulting_when_settings_failed` † |
 | 22 | proxy | GET | `/api/cloud/models` | `app/proxy/server.py:1482` | `verify_api_key` | admin | admin | none |
@@ -110,14 +111,14 @@ are reachable, not because they belong to the Guardian API.
 | 5 | dashboard | MOUNT | `/static` | `app/main.py:73` | none | public | public | none |
 | 6 | dashboard | GET | `/` | `app/main.py:98` | none | public | public | none |
 | 7 | dashboard | GET | `/favicon.ico` | `app/main.py:102` | none | public | public | none |
-| 8 | dashboard | GET | `/api/stats` | `app/main.py:108` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
-| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:195` | `verify_api_key` | admin | admin | none |
+| 8 | dashboard | GET | `/api/stats` | `app/main.py:108` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
+| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:195` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
 | 10 | dashboard | POST | `/api/benchmark/start` | `app/main.py:259` | `verify_api_key` | admin | admin | none |
 | 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:264` | `verify_api_key` | admin | admin | none |
-| 12 | dashboard | GET | `/api/keys` | `app/main.py:272` | `verify_api_key` | admin | admin | none |
+| 12 | dashboard | GET | `/api/keys` | `app/main.py:272` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
 | 13 | dashboard | POST | `/api/keys` | `app/main.py:287` | `verify_api_key` | admin | admin | none |
 | 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:325` | `verify_api_key` | admin | admin | none |
-| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:333` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
+| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:333` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
 | 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:348` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
 
 ## G1-01 changes to this matrix
@@ -130,6 +131,27 @@ Three rows changed privilege class when the classes became enforced scopes:
 - `GET /api/capture/status` and `POST /api/capture/rotate` — `admin` →
   `capture-export`: capture data is user payload, so exporting/rotating it is
   its own privilege. `admin` still reaches them through scope implication.
+
+## Read-only dashboard scope change (2026-12-09)
+
+Four **GET** route identities moved from `admin` to **`operator`**, the next
+scope down — six rows, because `/api/keys` and `/api/cloud/catalog` appear on
+both surfaces: `GET /api/stats`, `GET /api/keys`, `GET /api/cloud/catalog` and
+`GET /api/benchmark`. The dashboard on `:11437` renders its numbers from exactly
+these routes, and its stored credential (`guardian_dashboard_api_key`) should not
+hold the scope that mints keys and reloads runtime configuration just to draw
+charts. Every mutating sibling stays `admin`: `POST /api/keys`,
+`POST /api/cloud/catalog/refresh`, `POST /api/config/reload`,
+`POST /api/benchmark/start` and `POST /api/benchmark/stop`.
+
+`GET /api/keys` was checked before it was lowered: both surfaces return
+`key_fingerprint` (`sha256(token)[:12]`), name, timestamps and
+declared/effective scope state — never a token, and no value that can be
+replayed as a Bearer credential. The privilege boundary is `POST /api/keys`
+(minting), which remains `admin`. `GET /api/stats` exposes cross-client counters,
+VRAM and queue state, so `client` would be too low; `operator` is the monitoring
+tier. Decision record: `docs/decisions/G1-01-privilege-scopes.md` §3 and its
+2026-12-09 amendment.
 
 ## Metrics gate change (issue #46, 2026-10-28)
 
@@ -161,13 +183,13 @@ curl -H "Authorization: Bearer $GUARDIAN_API_KEY" http://127.0.0.1:11434/metrics
 
 ## Uncovered routes
 
-33 of the 57 routes list no test at all. Eleven of those are framework
+30 of the 57 routes list no test at all. Eleven of those are framework
 surfaces (the four FastAPI docs routes per app, the `/static` mount, `/` and
-`/favicon.ico`), leaving **23 app-owned routes with no listed test**. On top of
+`/favicon.ico`), leaving **20 app-owned routes with no listed test**. On top of
 those, **4 app-owned routes are covered only at delegate level** (`†`): their
 tests call the `app.gateway.*` implementation, never the handler, so a
 route-level auth or wiring regression slips through. That makes
-**27 app-owned routes without route-level coverage** — the G1 test backlog. The
+**24 app-owned routes without route-level coverage** — the G1 test backlog. The
 guard keeps the `none` list below in sync with the `none` cells above.
 
 - `GET` `/openapi.json` — proxy
@@ -175,7 +197,6 @@ guard keeps the `none` list below in sync with the `none` cells above.
 - `GET` `/docs/oauth2-redirect` — proxy
 - `GET` `/redoc` — proxy
 - `GET` `/healthz` — proxy
-- `GET` `/api/keys` — proxy
 - `POST` `/api/keys` — proxy
 - `GET` `/api/cloud/ratelimit-stats` — proxy
 - `GET` `/api/cloud/providers` — proxy
@@ -197,10 +218,8 @@ guard keeps the `none` list below in sync with the `none` cells above.
 - `MOUNT` `/static` — dashboard
 - `GET` `/` — dashboard
 - `GET` `/favicon.ico` — dashboard
-- `GET` `/api/benchmark` — dashboard
 - `POST` `/api/benchmark/start` — dashboard
 - `POST` `/api/benchmark/stop` — dashboard
-- `GET` `/api/keys` — dashboard
 - `POST` `/api/keys` — dashboard
 - `GET` `/api/cloud/providers` — dashboard
 

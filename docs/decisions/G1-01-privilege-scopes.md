@@ -48,7 +48,7 @@ break.
    | --- | --- | --- |
    | `public` | nothing — the route needs no key (not grantable to a key) | — |
    | `client` | ordinary inference, model discovery, own-request queue status/cancel | — |
-   | `operator` | process/model lifecycle: `/admin/load`, `/admin/unload` | `client` |
+   | `operator` | process/model lifecycle (`/admin/load`, `/admin/unload`) and the dashboard's read-only surfaces (`GET /api/stats`, `/api/keys`, `/api/cloud/catalog`, `/api/benchmark`) | `client` |
    | `admin` | the key store, runtime configuration, shared control state and everything below | `operator`, `client`, `capture-export` |
    | `capture-export` | capture WAL status/rotation/export — user payload data | nothing (deliberately **not** `client`) |
 
@@ -96,13 +96,13 @@ needs no key.
 | `GET` | `/` | `public` | No key by design (probe/docs/static asset). |
 | `POST` | `/admin/load` | `operator` | Restart-equivalent lifecycle: loads/unloads the shared GPU backend. |
 | `POST` | `/admin/unload` | `operator` | Restart-equivalent lifecycle: loads/unloads the shared GPU backend. |
-| `GET` | `/api/benchmark` | `admin` | Key store, runtime config, shared control state, diagnostics. |
+| `GET` | `/api/benchmark` | `operator` | Read-only dashboard data: an `operator` key renders it; the mutating sibling stays `admin` (see the 2026-12-09 amendment). |
 | `POST` | `/api/benchmark/start` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `POST` | `/api/benchmark/stop` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `POST` | `/api/capture/rotate` | `capture-export` | Capture payload data (prompt content) - its own privilege. |
 | `GET` | `/api/capture/status` | `capture-export` | Capture payload data (prompt content) - its own privilege. |
 | `POST` | `/api/chat` | `client` | Own-request plane: inference, discovery, queue status/cancel. |
-| `GET` | `/api/cloud/catalog` | `admin` | Key store, runtime config, shared control state, diagnostics. |
+| `GET` | `/api/cloud/catalog` | `operator` | Read-only dashboard data: an `operator` key renders it; the mutating sibling stays `admin` (see the 2026-12-09 amendment). |
 | `POST` | `/api/cloud/catalog/refresh` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `GET` | `/api/cloud/models` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `GET` | `/api/cloud/providers` | `admin` | Key store, runtime config, shared control state, diagnostics. |
@@ -110,7 +110,7 @@ needs no key.
 | `POST` | `/api/config/reload` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `GET` | `/api/crashes` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `POST` | `/api/generate` | `client` | Own-request plane: inference, discovery, queue status/cancel. |
-| `GET` | `/api/keys` | `admin` | Key store, runtime config, shared control state, diagnostics. |
+| `GET` | `/api/keys` | `operator` | Read-only dashboard data: an `operator` key renders it; the mutating sibling stays `admin` (see the 2026-12-09 amendment). |
 | `POST` | `/api/keys` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `GET` | `/api/scaler` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `PUT` | `/api/scaler` | `admin` | Key store, runtime config, shared control state, diagnostics. |
@@ -120,7 +120,7 @@ needs no key.
 | `POST` | `/api/session/load` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `POST` | `/api/session/save` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `POST` | `/api/show` | `client` | Own-request plane: inference, discovery, queue status/cancel. |
-| `GET` | `/api/stats` | `admin` | Key store, runtime config, shared control state, diagnostics. |
+| `GET` | `/api/stats` | `operator` | Read-only dashboard data: an `operator` key renders it; the mutating sibling stays `admin` (see the 2026-12-09 amendment). |
 | `GET` | `/api/status` | `admin` | Key store, runtime config, shared control state, diagnostics. |
 | `GET` | `/api/tags` | `client` | Own-request plane: inference, discovery, queue status/cancel. |
 | `GET` | `/docs` | `public` | No key by design (probe/docs/static asset). |
@@ -163,9 +163,10 @@ needs no key.
 - **Unparseable/absent value = window closed.** Enforcement applies immediately;
   a broken config can never re-open the permissive path.
 - **Migration path for an operator:** add `metadata.scopes` to the keys that need
-  privilege (dashboard/control key `[admin]`, lifecycle scripts `[operator]`,
-  export tooling `[capture-export]`, inference clients `[client]` or nothing at
-  all — `client` is the post-window default). Key entries are read from the file
+  privilege (dashboard read/monitoring key `[operator]`, dashboard controls and
+  key minting `[admin]`, lifecycle scripts `[operator]`, export tooling
+  `[capture-export]`, inference clients `[client]` or nothing at all — `client`
+  is the post-window default). Key entries are read from the file
   on mtime change, so no restart is needed for scoping; only the code needs the
   restart that ships this record.
 - **Reading and writing the list:** stored verbatim in
@@ -250,14 +251,18 @@ just happens to be today's only issuer.
   such a key logs a grace line and increments a counter. Explicitly scoped keys
   (none exist in the operator's store today) are enforced immediately.
 - **After `2026-11-11T00:00:00Z`:** any key without `metadata.scopes` is a
-  `client` key. Inference/discovery/queue keep working; `/api/keys`,
+  `client` key. Inference/discovery/queue keep working; `POST /api/keys`,
   `/api/config/reload`, `/api/capture/*`, `/admin/*`, `/api/status`,
   `/api/crashes`, `/api/session/*`, `/api/scaler/*` and the dashboard `/api/*`
-  control routes return the typed `403`. The PR that ships this record lists the
-  affected key names and the scopes each needs.
+  control routes return the typed `403`, while the dashboard's four read-only
+  GETs stay reachable with `operator` (2026-12-09 amendment). The PR that ships
+  this record lists the affected key names and the scopes each needs.
 - **Operator tooling that needs a scope before the deadline** (audited in this
-  change): the dashboard's stored `guardian_dashboard_api_key` (`:11437`
-  `/api/*`, including capture panel status/rotate) needs `admin`;
+  change): the dashboard's stored `guardian_dashboard_api_key` (`:11437`) needs
+  `operator` for the read-only GETs (`/api/stats`, `/api/keys`,
+  `/api/cloud/catalog`, `/api/benchmark`) and `admin` for minting a key,
+  refreshing a catalog or reloading configuration; the capture panel needs
+  `capture-export`;
   `scripts/guardianctl.py` (`status`, `rotate`, `export`) and
   `scripts/verify_post_restart.py` (`GET /api/capture/status`) need
   `capture-export` (or `admin`); anything driving `/admin/load`,
@@ -277,6 +282,34 @@ matrix, both sides of the grace timestamp (fixed timestamps, never a wall-clock
 wait), minting escalation, and every fail-closed row above.
 `tests/unit/test_g0_endpoint_matrix.py` keeps the matrix, the registered routes
 and the code declaration in sync (including "public iff no auth dependency").
+
+## Amendment 2026-12-09 — read-only dashboard surfaces are `operator`
+
+§3 shipped the four GET routes the dashboard renders (`/api/stats`,
+`/api/keys`, `/api/cloud/catalog`, `/api/benchmark`) at `admin`, the same class
+as the key store and runtime configuration. That forced the dashboard's stored
+credential (`guardian_dashboard_api_key`) to hold the scope that can mint keys
+just to draw charts — a privileged credential on a read-only surface. They now
+require `operator`, the next scope down; every mutating sibling stays `admin`
+(`POST /api/keys`, `POST /api/cloud/catalog/refresh`, `POST /api/config/reload`,
+`POST /api/benchmark/start`, `POST /api/benchmark/stop`).
+
+`GET /api/keys` was verified before it was lowered: both surfaces return
+`key_fingerprint` (`sha256(token)[:12]`), `name`, `created_at` and — on the proxy
+surface — `key_prefix` (the token's label segment), `cloud_gateway_access`,
+`metadata`, declared/effective scopes and `scope_mode`. No raw token; nothing in
+the payload can be replayed as a Bearer credential. The privilege boundary is
+minting (`POST /api/keys`), which remains `admin`, so an `operator` key can read
+the key inventory but cannot extend it. `GET /api/stats` carries cross-client
+counters, VRAM and queue state, so `client` would be too low; `operator` is the
+monitoring tier.
+
+`tests/unit/test_dashboard_read_scopes.py` pins the outcome: a `client` key is
+still refused with `403` on all six rows, an `operator` key is authorized, an
+`admin` key still passes through implication, and every mutating sibling is
+still refused for `operator`. The route table in §3 and the enforced map in
+`app/proxy/scopes.py:ROUTE_SCOPES` therefore agree, and
+`docs/CONFIG_SCHEMA.md` §9 records the same end state.
 
 ## Amendment 2026-10-28 — absent deadline now follows the shipped value
 

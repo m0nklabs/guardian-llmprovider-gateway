@@ -120,12 +120,18 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     ("POST", "/admin/load"): Scope.OPERATOR,
     ("POST", "/admin/unload"): Scope.OPERATOR,
     # Key store, runtime configuration and shared/control state.
-    ("GET", "/api/keys"): Scope.ADMIN,
+    #
+    # The dashboard's read-only data is `operator`: `GET /api/keys` reports
+    # fingerprints, names and scope state, never tokens (see
+    # docs/decisions/G1-01-privilege-scopes.md), and `GET /api/cloud/catalog`
+    # reports reachable models. Their mutating siblings below stay `admin`:
+    # minting a key or refreshing a catalog is a control-plane act.
+    ("GET", "/api/keys"): Scope.OPERATOR,
     ("POST", "/api/keys"): Scope.ADMIN,
     ("POST", "/api/config/reload"): Scope.ADMIN,
     ("GET", "/api/cloud/ratelimit-stats"): Scope.ADMIN,
     ("GET", "/api/cloud/providers"): Scope.ADMIN,
-    ("GET", "/api/cloud/catalog"): Scope.ADMIN,
+    ("GET", "/api/cloud/catalog"): Scope.OPERATOR,
     ("POST", "/api/cloud/catalog/refresh"): Scope.ADMIN,
     ("GET", "/api/cloud/models"): Scope.ADMIN,
     ("GET", "/api/crashes"): Scope.ADMIN,
@@ -149,8 +155,10 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     ("MOUNT", "/static"): Scope.PUBLIC,
     ("GET", "/"): Scope.PUBLIC,
     ("GET", "/favicon.ico"): Scope.PUBLIC,
-    ("GET", "/api/stats"): Scope.ADMIN,
-    ("GET", "/api/benchmark"): Scope.ADMIN,
+    # Read-only dashboard data an `operator`-scoped monitoring credential renders;
+    # the benchmark controls below are mutating and stay `admin`.
+    ("GET", "/api/stats"): Scope.OPERATOR,
+    ("GET", "/api/benchmark"): Scope.OPERATOR,
     ("POST", "/api/benchmark/start"): Scope.ADMIN,
     ("POST", "/api/benchmark/stop"): Scope.ADMIN,
 }
