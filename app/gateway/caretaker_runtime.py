@@ -633,7 +633,34 @@ async def _complete_remote(
                 f"Caretaker loaded '{loaded}' instead of requested '{model}'"
             )
 
-    if _model_manager is not None:
+    if _model_manager is not None and not _llama_engine(engine):
+        # A non-llama engine serves this model: none of the llama-only mirror
+        # state describes it.  The args-file mmproj probe reads a STALE llama
+        # args file (and would veto a legitimate vision request), slot-0
+        # context save/restore is llama-server's API, and the launch signature
+        # is built from llama CLI arguments — for a pathless engine catalogue
+        # entry that is exactly the ``KeyError('path')`` this dispatch removes
+        # (measured: ``/strata/ensure`` 200, then the mirror raised, HTTP 500).
+        # The daemon's 200 plus the engine's own answer to the forwarded
+        # request are the authority; only the active-model identity is
+        # mirrored, so the gateway's routing and llama-only paths stay
+        # coherent.  The llama-side vision flag is cleared explicitly: this
+        # model name may also have a llama variant, so keeping a stale
+        # ``current_vision_enabled`` would describe a backend that is not
+        # serving the request.
+        logger.info(
+            "🔀 %s serves '%s' — no llama launch signature or slot context "
+            "to mirror",
+            route,
+            clean_log_value(model),
+        )
+        _model_manager.mark_loaded_by_caretaker(
+            model,
+            enable_vision=False,
+            context_hint=context_hint,
+            llama_launch=False,
+        )
+    elif _model_manager is not None:
         # A daemon-confirmed ``vision_enabled`` bool in the /ensure response
         # is the AUTHORITATIVE vision state whenever the daemon ships it:
         # the gateway-local args-file probe is only reliable while the
@@ -1158,6 +1185,14 @@ async def ensure_backend(
     ``default_engine``); callers that only know a model name omit it and the
     catalogue default is resolved here, never a second parse of the id.
 
+    Engine dispatch: llama (or ``None``) keeps the local lifecycle as the
+    fallback when the daemon is absent or unreachable.  Every other engine has
+    NO local lifecycle in Guardian — caretaker owns it exclusively — so a
+    successful remote ensure mirrors only the active-model identity (no llama
+    launch signature, no slot-0 context restore), and a daemon that cannot
+    activate the model fails closed with a typed error naming the route,
+    instead of building llama arguments for an engine-owned catalogue entry.
+
     ``client_id`` is optional defense-in-depth: the request-hotpath switch
     sites already gate on ``is_switch_allowed(client_id)`` before calling
     this (routing.py / ollama.py), but the switch sites also pass their
@@ -1183,13 +1218,26 @@ async def ensure_backend(
     model under it, so a waiter finds nothing to do once the winner stamped the
     loaded model.
     """
-    if _caretaker_client is None:
-        await local_fallback()
-        return "local"
-
     if engine is None:
         engine = _activation_engine(model)
     route = engine_routing.caretaker_ensure_path(engine)
+
+    if _caretaker_client is None:
+        if not _llama_engine(engine):
+            # No caretaker to drive the engine, and Guardian has no local
+            # lifecycle for anything but llama.  Refuse BEFORE calling
+            # local_fallback: building llama args for an engine-owned model
+            # raised KeyError('path') in the request hotpath (HTTP 500), and
+            # running a llama launch for it would start the wrong backend
+            # instead of the engine the caller asked for.
+            raise ModelLoadError(
+                f"Model '{model}' is served by engine '{engine}' ({route}); "
+                "Guardian runs no local lifecycle for that engine and no "
+                "caretaker control client is configured, so it cannot be "
+                "activated here"
+            )
+        await local_fallback()
+        return "local"
 
     if (
         client_id is not None
@@ -1307,6 +1355,19 @@ async def ensure_backend(
             elapsed_seconds=elapsed_seconds,
         ) from None
     except CaretakerUnavailable as exc:
+        if not _llama_engine(engine):
+            # A non-llama engine has no local lifecycle at all, so the
+            # transport-failure decision tree below — adopt a surviving llama
+            # backend, poll for a load, run local_fallback — describes a
+            # backend that cannot serve this model.  Fail closed, typed, and
+            # naming the control surface: never unload or spawn anything, and
+            # never fall into the local llama path that raised KeyError('path').
+            status = f" (status {exc.status_code})" if exc.status_code is not None else ""
+            raise ModelLoadError(
+                f"Caretaker control surface {route} failed{status} for engine "
+                f"'{engine}'; Guardian has no local lifecycle for that engine, "
+                f"so '{model}' cannot be activated from here"
+            ) from exc
         # CaretakerUnavailable covers transport/timeout failures AND unexpected
         # HTTP statuses.  A status_code means the daemon IS alive but rejected
         # the gateway (e.g. 401/403 after a key rotation, or the 409 a model

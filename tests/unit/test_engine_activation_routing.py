@@ -39,6 +39,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from app import config_loader
 from app.engine.manager import ModelLoadError
@@ -53,6 +54,7 @@ from app.gateway.caretaker_client import (
 from app.local_inference.model_registry import ModelRegistry
 from app.paths import local_models_file
 from app.proxy import server
+from tests.unit._strata_fixtures import make_strata_manager
 
 LOCAL_PROVIDER = local_models_file().name.removesuffix(".settings.yaml")
 
@@ -260,7 +262,7 @@ async def test_e_an_adopted_engine_is_accepted_and_not_a_mismatch() -> None:
 
     assert result == "remote"
     manager.mark_loaded_by_caretaker.assert_called_once_with(
-        MODEL, enable_vision=False, context_hint=None
+        MODEL, enable_vision=False, context_hint=None, llama_launch=False
     )
 
 
@@ -398,7 +400,12 @@ def _resolver(models):
 
 
 def _request_stack(
-    monkeypatch, models, *, current=OTHER, before_activation=None
+    monkeypatch,
+    models,
+    *,
+    current=OTHER,
+    before_activation=None,
+    mark_loaded_by_caretaker=None,
 ):
     """Wire the local path to in-memory fakes (no queue, no sockets, no files)."""
     monkeypatch.setattr(server.model_manager, "models", models)
@@ -414,7 +421,21 @@ def _request_stack(
     monkeypatch.setattr(server.model_manager, "save_current_context", AsyncMock())
     monkeypatch.setattr(server.model_manager, "restore_current_context", AsyncMock())
     monkeypatch.setattr(
-        server.model_manager, "mark_loaded_by_caretaker", Mock()
+        server.model_manager,
+        "mark_loaded_by_caretaker",
+        mark_loaded_by_caretaker or Mock(),
+    )
+    # Local llama probes the caretaker-outage decision tree may consult: these
+    # must never run live from a test (and an engine-served model must never
+    # consult them at all).
+    monkeypatch.setattr(
+        server.model_manager, "backend_health_ok", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        server.model_manager, "backend_serves_model", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        server.model_manager, "_config_drifted", Mock(return_value=False)
     )
     monkeypatch.setattr(
         gw_routing, "_desired_runtime_vision_enabled", lambda *a, **k: False
@@ -446,10 +467,20 @@ def _request_stack(
 
 
 async def _post(
-    monkeypatch, model_id: str, *, models, current=OTHER, before_activation=None
+    monkeypatch,
+    model_id: str,
+    *,
+    models,
+    current=OTHER,
+    before_activation=None,
+    mark_loaded_by_caretaker=None,
 ):
     _request_stack(
-        monkeypatch, models, current=current, before_activation=before_activation
+        monkeypatch,
+        models,
+        current=current,
+        before_activation=before_activation,
+        mark_loaded_by_caretaker=mark_loaded_by_caretaker,
     )
     request = _FakeRequest(
         "chat/completions",
@@ -628,6 +659,95 @@ async def test_g_a_llama_default_keeps_base_url_and_the_plain_route(monkeypatch)
     url, _body = _single_call()
     assert url == f"{DEFAULT_URL}/v1/chat/completions"
     assert client.ensure.await_args.kwargs["engine"] == "llama"
+
+
+# ── the request hotpath: a strata switch never enters the llama path ──
+
+
+def _isolate_manager_state_files(monkeypatch, tmp_path) -> None:
+    """Keep the llama runtime-state files out of the repository."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_ARGS_FILE", config_dir / "current_model.args"
+    )
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_ENV_FILE", config_dir / "current_model.env"
+    )
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_SIG_FILE", config_dir / "current_model.sig"
+    )
+
+
+async def test_i_a_strata_switch_never_builds_llama_args_or_starts_llama(
+    monkeypatch, tmp_path
+) -> None:
+    """(i) A working ``/strata/ensure`` must not touch the llama lifecycle.
+
+    Measured on the deployed ``0294334``: the remote activation answered 200,
+    then the llama-only state mirror built CLI args from the pathless strata
+    entry and raised ``KeyError('path')`` — the request 500'd although the
+    engine was serving it.  The mirror now dispatches on the resolved engine,
+    so the request keeps its strata hop and no llama args are built, no launch
+    signature is written and ``load``/``switch_model`` never run.
+
+    The real manager's ``mark_loaded_by_caretaker`` is wired in on purpose:
+    the stub used by the other activation tests hid this defect.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client = _StubClient(result=_strata_ensure_body())
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+    _isolate_manager_state_files(monkeypatch, tmp_path)
+    manager = make_strata_manager(tmp_path, model=MODEL)
+    built = Mock(wraps=manager._build_args_string)
+    manager._build_args_string = built
+    local_start = AsyncMock()
+    monkeypatch.setattr(server.model_manager, "switch_model", local_start)
+    monkeypatch.setattr(server.model_manager, "load", local_start)
+    models = {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}}
+
+    response = await _post(
+        monkeypatch,
+        MODEL,
+        models=models,
+        mark_loaded_by_caretaker=manager.mark_loaded_by_caretaker,
+    )
+
+    assert response.status_code == 200
+    url, body = _single_call()
+    assert url == f"{STRATA_URL}/chat/completions"
+    assert body["model"] == MODEL
+    # No llama args were built and no local llama lifecycle was started.
+    built.assert_not_called()
+    local_start.assert_not_awaited()
+    assert not (tmp_path / "config" / "current_model.sig").exists()
+    # The active-model identity is still mirrored for the gateway's routing.
+    assert manager.current_model == MODEL
+
+
+async def test_i_an_unreachable_caretaker_for_a_strata_model_is_a_typed_503(
+    monkeypatch,
+) -> None:
+    """(i) No local fallback for an engine-owned model: typed 503, no spawn.
+
+    The historical caretaker-outage fallback runs the local llama lifecycle.
+    For a model served by another engine that path has nothing to launch (the
+    ``KeyError('path')`` 500) and would start the wrong backend, so it must
+    fail closed with a typed, explanatory error only.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client = _StubClient(side_effect=CaretakerUnavailable("http://caretaker.test:11441"))
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+    local_start = AsyncMock()
+    monkeypatch.setattr(server.model_manager, "switch_model", local_start)
+    monkeypatch.setattr(server.model_manager, "load", local_start)
+    models = {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}}
+
+    with pytest.raises(HTTPException) as excinfo:
+        await _post(monkeypatch, MODEL, models=models)
+
+    assert excinfo.value.status_code == 503
+    assert "no local lifecycle" in str(excinfo.value.detail)
+    local_start.assert_not_awaited()
 
 
 # ── adoption: caretaker's catalog drives discovery ───────────────────

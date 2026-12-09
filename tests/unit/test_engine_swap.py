@@ -289,7 +289,7 @@ async def test_a_start_conflict_swaps_and_succeeds_with_the_exact_sequence() -> 
     # The swap ends exactly like a normal remote ensure: the requested model is
     # mirrored into the gateway state, so the request forwards to the engine.
     manager.mark_loaded_by_caretaker.assert_called_once_with(
-        REQUESTED_MODEL, enable_vision=False, context_hint=None
+        REQUESTED_MODEL, enable_vision=False, context_hint=None, llama_launch=False
     )
 
 
