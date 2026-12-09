@@ -760,3 +760,45 @@ async def test_release_non_json_200_is_unavailable() -> None:
     client = _make_client(lambda req: httpx.Response(200, text="<html>oops</html>"))
     with pytest.raises(CaretakerUnavailable):
         await client.release("strata")
+
+
+@pytest.mark.parametrize(
+    "error_value",
+    [{"message": "unavailable"}, ["unavailable"], 7, None],
+    ids=["object", "array", "number", "null"],
+)
+async def test_ensure_a_structured_error_value_stays_a_typed_failure(
+    error_value: object,
+) -> None:
+    """An ``error`` that is not a code string must not escape the typed contract.
+
+    Reviewer finding on #194: the start-conflict test was a frozenset membership
+    check, so ``{"error": {"message": "unavailable"}}`` (an intermediary's JSON
+    error page, or a future caretaker shape) raised ``TypeError: unhashable
+    type`` before any status handling. A ``TypeError`` bypasses every typed
+    ``CaretakerError`` the runtime handles — including the 503 mapping that keeps
+    a failed load from ever being turned into a destructive release — so the
+    value is tested for being a string first and everything else keeps the
+    status's established mapping.
+    """
+    client = _make_client(
+        lambda req: httpx.Response(503, json={"error": error_value})
+    )
+
+    with pytest.raises(CaretakerModelLoadFailed) as excinfo:
+        await client.ensure("qwen4-35b-a3b-loop", engine="strata")
+
+    assert not isinstance(excinfo.value, CaretakerEngineStartConflict)
+
+
+async def test_ensure_a_structured_error_value_on_a_409_stays_typed_too() -> None:
+    """The 409 carrier keeps its ``CaretakerUnavailable`` mapping as well."""
+    client = _make_client(
+        lambda req: httpx.Response(409, json={"error": {"message": "unavailable"}})
+    )
+
+    with pytest.raises(CaretakerUnavailable) as excinfo:
+        await client.ensure("qwen4-35b-a3b-loop", engine="strata")
+
+    assert excinfo.value.status_code == 409
+    assert not isinstance(excinfo.value, CaretakerEngineStartConflict)

@@ -351,11 +351,23 @@ class CaretakerClient:
         # before the generic status branches below swallow it (it arrives as a
         # ``503`` from caretaker's Strata surface; a caller-facing ``409``
         # carrier is accepted too, because the code is what identifies it).
-        if body.get("error") in START_CONFLICT_CODES and resp.status_code in (409, 503):
+        #
+        # ``isinstance(..., str)`` is part of the test, not a nicety: an ``error``
+        # carrying an object or array (an intermediary's JSON error page, a
+        # future caretaker shape) is not a code, and a frozenset membership test
+        # on it raises ``TypeError: unhashable type`` — before any status
+        # handling, i.e. outside the typed ``CaretakerError`` contract the
+        # runtime's failure handlers rely on.
+        conflict_code = body.get("error")
+        if (
+            isinstance(conflict_code, str)
+            and conflict_code in START_CONFLICT_CODES
+            and resp.status_code in (409, 503)
+        ):
             raise CaretakerEngineStartConflict(
                 model,
                 engine=engine,
-                code=str(body.get("error")),
+                code=conflict_code,
                 status_code=resp.status_code,
                 detail=str(body.get("message") or "")[:300],
             )
