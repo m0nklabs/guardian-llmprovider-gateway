@@ -893,6 +893,57 @@ def test_a_gate_log_write_error_restores_the_checkout(tmp_path, monkeypatch, cap
     assert record["rollback"]["head"] == deployment.base
 
 
+def test_an_interrupted_post_gate_fetch_restores_the_checkout(tmp_path, capsys):
+    """Ctrl-C during the re-fetch after the gate must not leave the tree advanced."""
+    deployment = make_deployment(tmp_path)
+
+    class InterruptedFetch(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[0] == "git" and "fetch" in argv and self.gate_calls:
+                raise KeyboardInterrupt
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = InterruptedFetch(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == 130
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "interrupted_before_schedule"
+    assert record["rollback"]["head"] == deployment.base
+    assert record["rollback"]["patch_applied"] is True
+
+
+def test_an_interrupted_state_write_before_submitting_the_unit_restores_the_checkout(
+    tmp_path, capsys, monkeypatch
+):
+    """Nothing is scheduled yet, so an interruption here must restore the tree."""
+    deployment = make_deployment(tmp_path)
+    real_update = tool.StateStore.update
+
+    def interrupt_at_gated(self, run_id, *, base=None, **changes):
+        if changes.get("status") == "gated":
+            raise KeyboardInterrupt
+        return real_update(self, run_id, base=base, **changes)
+
+    monkeypatch.setattr(tool.StateStore, "update", interrupt_at_gated)
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == 130
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "interrupted_before_schedule"
+    assert record["rollback"]["head"] == deployment.base
+
+
 def test_origin_main_moving_during_the_gate_stops_the_schedule(tmp_path, capsys):
     deployment = make_deployment(tmp_path)
 

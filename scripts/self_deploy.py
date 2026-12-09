@@ -1507,6 +1507,18 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 rollback=dataclasses.asdict(rollback_result),
             )
             raise
+        except BaseException:
+            # The ``Refusal`` handler above does not catch Ctrl-C; without this
+            # the process exits with the checkout advanced, nothing scheduled
+            # and a retry refused as already_at_target.
+            _restore_before_schedule(
+                plan,
+                store,
+                run,
+                delta_bytes,
+                detail="interrupted during the post-gate fetch",
+            )
+            raise
         if origin_value != plan.target:
             rollback_result = rollback(
                 _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
@@ -1524,15 +1536,29 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 "while the gate ran; the gated commit is no longer the reviewed tip. Re-run.",
             )
 
-        store.update(plan.run_id, status="gated")
-        argv = build_transient_argv(plan)
-        print("Scheduling the detached restart now (it fires after the delay, not inline):")
-        print("  " + " ".join(argv))
-        store.update(
-            plan.run_id,
-            status="scheduled",
-            scheduled={"at": utc_now(), "exit_code": None, "argv": argv},
-        )
+        try:
+            store.update(plan.run_id, status="gated")
+            argv = build_transient_argv(plan)
+            print("Scheduling the detached restart now (it fires after the delay, not inline):")
+            print("  " + " ".join(argv))
+            store.update(
+                plan.run_id,
+                status="scheduled",
+                scheduled={"at": utc_now(), "exit_code": None, "argv": argv},
+            )
+        except BaseException:
+            # The unit has not been submitted yet, so no timer exists to fire
+            # and the advanced checkout must be restored like any other aborted
+            # run.  An interrupt inside ``run(argv)`` below is deliberately not
+            # handled here: the submission may already have happened.
+            _restore_before_schedule(
+                plan,
+                store,
+                run,
+                delta_bytes,
+                detail="interrupted before the transient unit was submitted",
+            )
+            raise
         scheduled = run(argv, cwd=plan.repo, timeout=SCHEDULE_TIMEOUT_S)
         if scheduled.returncode != 0:
             detail = scheduled.stderr.strip() or scheduled.stdout.strip() or f"exit {scheduled.returncode}"
@@ -1606,6 +1632,36 @@ def _execution_spec(plan: DeployPlan) -> ExecutionSpec:
         verifier=plan.verifier,
         health_attempts=plan.health_attempts,
         health_interval_s=plan.health_interval_s,
+    )
+
+
+def _restore_before_schedule(
+    plan: DeployPlan,
+    store: StateStore,
+    run: CommandRunner,
+    expected_delta_bytes: int,
+    *,
+    detail: str,
+) -> None:
+    """Restore the previous checkout when an interruption precedes the submission.
+
+    Nothing was scheduled, so no timer can fire: leaving the tree on the target
+    would make the retry refuse as ``already_at_target`` while the service still
+    runs the old code.
+    """
+    rollback_result = rollback(
+        _execution_spec(plan), Git(plan.repo, run), expected_delta_bytes=expected_delta_bytes
+    )
+    store.update(
+        plan.run_id,
+        status="interrupted_before_schedule",
+        finished_at=utc_now(),
+        detail=detail,
+        rollback=dataclasses.asdict(rollback_result),
+    )
+    print(
+        f"{detail}; checkout restored to {rollback_result.head[:12] or plan.previous[:12]}; "
+        f"local delta re-applied: {rollback_result.patch_applied}"
     )
 
 
