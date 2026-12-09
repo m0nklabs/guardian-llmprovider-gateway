@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
+import re
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,11 +21,14 @@ from fastapi.responses import JSONResponse
 
 from app.destination_policy import current_policy, guarded_async_client
 from app.copilot_catalog import Catalog, normalize_model as normalize_model  # Public projection helper.
-from app.copilot_errors import error_headers, error_payload, error_status
+from app.copilot_errors import (
+    describe_unsupported_parameter, error_headers, error_payload, error_status,
+)
 from app.copilot_stream import CopilotStreamingResponse, await_inference, ClientDisconnected
 from app.copilot_requests import validate_chat, validate_embedding
 
 __all__ = ["Catalog", "Settings", "create_app", "normalize_model"]
+logger = logging.getLogger("guardian.copilot_bridge")
 # Client payloads must never override LiteLLM's credentials, endpoint or provider.
 CHAT_FIELDS = frozenset({
     "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens",
@@ -32,6 +37,25 @@ CHAT_FIELDS = frozenset({
     "frequency_penalty", "logprobs", "top_logprobs", "user", "n",
     "prompt_cache_key", "prompt_cache_retention",
 })
+# A rejected field name is echoed only when it is a plain identifier, so an
+# arbitrary client key can never inject text or an unbounded value into an error.
+_FIELD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _unsupported_fields(names: list[str]) -> dict:
+    """Name the rejected request field(s) instead of a bare "not supported"."""
+    named = [name for name in names if isinstance(name, str) and _FIELD_NAME.fullmatch(name)]
+    if not named:
+        return {"type": "invalid_request_error", "code": "unsupported_parameter", "param": None,
+                "message": "A request parameter is not supported by this bridge; inspect /v1/models bridge fields."}
+    shown = ", ".join(f"'{name}'" for name in named[:5])
+    if len(named) > 5:
+        shown += f" and {len(named) - 5} more"
+    noun, verb = ("field", "is") if len(named) == 1 else ("fields", "are")
+    return {"type": "invalid_request_error", "code": "unsupported_parameter", "param": named[0],
+            "message": f"Request {noun} {shown} {verb} not supported by this bridge; inspect /v1/models bridge fields."}
+
+
 # These fields must never become transport overrides, even on rejected input.
 TRANSPORT_FIELDS = frozenset({"api_base", "api_key", "custom_llm_provider", "base_url", "extra_headers", "headers", "client", "num_retries", "max_retries", "fallbacks"})
 EMBEDDING_FIELDS = frozenset({"input", "dimensions", "encoding_format", "user"})
@@ -173,9 +197,9 @@ def create_app(settings: Settings | None = None, client: httpx.AsyncClient | Non
         if not isinstance(body, dict) or not isinstance(body.get("model"), str):
             raise HTTPException(400, "A model ID is required")
         allowed = CHAT_FIELDS if kind == "chat" else EMBEDDING_FIELDS
-        if set(body) - allowed - TRANSPORT_FIELDS - {"model"}:
-            raise HTTPException(400, {"error": {"type": "invalid_request_error", "code": "unsupported_parameter",
-                                                "message": "A request parameter is not supported by this bridge; inspect /v1/models bridge fields."}})
+        disallowed = sorted(set(body) - allowed - TRANSPORT_FIELDS - {"model"})
+        if disallowed:
+            raise HTTPException(400, {"error": _unsupported_fields(disallowed)})
         if not catalog.usable:
             raise HTTPException(503, "Copilot catalog is unavailable or stale")
         model = catalog.models.get(body["model"])
@@ -222,6 +246,7 @@ def create_app(settings: Settings | None = None, client: httpx.AsyncClient | Non
             cache_key = kwargs["prompt_cache_key"]
             if protocol == "messages" or not isinstance(cache_key, str) or not cache_key or len(cache_key) > 512:
                 raise HTTPException(400, "prompt_cache_key requires an OpenAI protocol and a nonempty string of at most 512 characters")
+        request_keys = frozenset(kwargs)
         try:
             result = await await_inference(request, completion(
                 model=prefix + model["upstream_id"],
@@ -232,12 +257,22 @@ def create_app(settings: Settings | None = None, client: httpx.AsyncClient | Non
         except ClientDisconnected:
             return JSONResponse({"error": {"code": "client_disconnected", "message": "Client disconnected"}}, status_code=499)
         except Exception as exc:
-            return JSONResponse(error_payload(exc), status_code=error_status(exc), headers=error_headers(exc))
+            rejection = describe_unsupported_parameter(exc, request_keys)
+            if rejection is not None:
+                # A bounded trace: parameter and catalog model only, never SDK text.
+                logger.warning("Copilot rejected request parameter %r for %s",
+                               rejection.param, body["model"])
+            return JSONResponse(error_payload(exc, request_keys=request_keys),
+                                status_code=error_status(exc), headers=error_headers(exc))
+
+        def stream_error_payload(exc: BaseException) -> dict:
+            return error_payload(exc, request_keys=request_keys)
+
         if body.get("stream"):
             return CopilotStreamingResponse(
                 result, heartbeat_seconds=settings.heartbeat_seconds,
                 idle_seconds=settings.stream_idle_seconds,
-                cleanup_seconds=settings.stream_cleanup_seconds, error_payload=error_payload,
+                cleanup_seconds=settings.stream_cleanup_seconds, error_payload=stream_error_payload,
             )
         return result.model_dump(exclude_none=True)
 
@@ -253,7 +288,8 @@ def create_app(settings: Settings | None = None, client: httpx.AsyncClient | Non
         except ClientDisconnected:
             return JSONResponse({"error": {"code": "client_disconnected", "message": "Client disconnected"}}, status_code=499)
         except Exception as exc:
-            return JSONResponse(error_payload(exc), status_code=error_status(exc), headers=error_headers(exc))
+            return JSONResponse(error_payload(exc, request_keys=frozenset(kwargs)),
+                                status_code=error_status(exc), headers=error_headers(exc))
         return result.model_dump(exclude_none=True)
 
     return app
