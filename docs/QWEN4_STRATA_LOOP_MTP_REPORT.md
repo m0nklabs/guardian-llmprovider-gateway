@@ -99,6 +99,36 @@ So the Loop cost is paid **only when a request actually loops**. That makes a Lo
 in practice than its worst case suggests, and it is a property worth stating in the docs next to
 `loop_drops_mtp`.
 
+## 5b. Two corrections found while reading the source again
+
+**`loop_ready` and `loop_drops_mtp` are different questions, and only the second one costs the drafter.**
+
+```python
+LOOP_READY = {("strata","cuda"): True, ("strata","hip"): True, ("strata","metal"): True,
+              ("gguf","cuda"):   True, ("gguf","hip"):   False, ("gguf","metal"):  True}
+```
+`("gguf","cuda")` is therefore **True**: Loop is available on this build, and this deployment does not need any `LOOP_READY` change. `loop_drops_mtp` is a separate precaution layered on top of it, and it defers to `loop_ready`:
+
+```python
+def loop_drops_mtp(build, backend=None, loop=None) -> bool:
+    return bool(loop) and loop_ready(build, backend) and (
+        is_gguf_build(build) or uses_standalone_host(build, backend))
+```
+
+**`--spec 2` is restored, not lost.** The drop substitutes `GGUF_PLAIN_SPEC = ["--spec", "2"]` (`qwen4_family.py:636`), so a Loop profile that loses the drafter still carries a plain speculative setting rather than no `--spec` at all.
+
+**The strip sites are asymmetric, and that matters to anyone writing the flip.** Four sites restore the plain spec, one does not:
+
+| site | strips | restores `["--spec","2"]` |
+|---|---|---|
+| `serve/qwen4_kind.py:208` | `--mtp --spec --spec-min-p --batch-mtp` | yes |
+| `serve/qwen4_kind.py:216` | same | yes |
+| `serve/qwen4_kind.py:224` | `--mtp --spec --spec-min-p` | yes |
+| `strata_control/qwen4_family.py:935` | builder path | yes (`GGUF_PLAIN_SPEC`) |
+| `serve/qwen4_kind.py:~336` (`.strata`-tier) | `--mtp --spec` | **no** |
+
+A flip that touches only the GGUF sites leaves the `.strata`-tier path stripping `--spec` without substituting the plain value — a half-converted gate, which is the same failure class as a field that silently does not take part. Whoever writes the upstream flip should enumerate all of them rather than trust a count in the issue.
+
 ## 6. What this does not establish
 
 - One prompt, 40 tokens; 120 and 37 generated tokens; 16 384 context; one slot. A feasibility
