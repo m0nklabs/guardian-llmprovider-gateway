@@ -1542,6 +1542,12 @@ async def forward_to_cloud_provider(
                     yield encoded_line
         except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
             _cloud_stream_cancelled = True
+        except GeneratorExit:
+            # Closed by the response owner (the client stopped reading) rather
+            # than finished: the same exit the local streaming path records as
+            # cancelled. Upstream's status would call this a success.
+            _cloud_stream_cancelled = True
+            raise
         finally:
             # ── Bookkeeping first, awaits after ──────────────────────
             # This is the only place a cloud stream folds its counters and

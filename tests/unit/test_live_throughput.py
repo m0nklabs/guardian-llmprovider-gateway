@@ -680,3 +680,22 @@ async def test_cloud_stream_updates_the_row_it_started(monkeypatch, tmp_path):
 
     assert [chunk async for chunk in iterator]
     assert _active_rows(tracker) == []
+
+
+async def test_cloud_stream_closed_by_the_owner_is_recorded_as_cancelled(monkeypatch, tmp_path):
+    """A client that stops reading cuts the stream; it did not succeed.
+
+    The response owner closes the generator, which raises ``GeneratorExit`` at
+    its ``yield`` — not one of the transport exceptions. Without handling it the
+    row was folded with the upstream's 200 and the capture was recorded as
+    completed rather than cancelled.
+    """
+    tracker, _clock = _install_live_tracker(monkeypatch, tmp_path)
+    request = _Request()
+    gateway_usage.start_live_request_usage(request)
+
+    stream = await _open_cloud_stream(monkeypatch, request, _NO_USAGE_SSE)
+    await _drive_cloud_response(stream, tracker, mode="disconnect")
+
+    assert _active_rows(tracker) == []
+    assert [row["status_code"] for row in tracker.snapshot()["recent_requests"]] == [499]

@@ -794,5 +794,19 @@ def test_queue_slot_without_telemetry_cannot_mask_the_live_row():
     resolve = _UI_SOURCE.split("function resolveLiveRequest", 1)[1].split(
         "\n        }", 1
     )[0]
-    assert "if (matchingEntry) {" in resolve
-    assert "return telemetryEntry || buildLiveRequestFromQueue(queueEntry, null);" in resolve
+    # Only a telemetry row the tracker stands behind may answer for the queue
+    # slot; anything else falls through to the eligible selection.
+    assert "if (matchingEntry && isLiveEligible(matchingEntry)) {" in resolve
+    assert (
+        "return telemetryEntry || buildLiveRequestFromQueue(queueEntry, matchingEntry);"
+        in resolve
+    )
+
+
+def test_queue_view_never_inherits_the_unauthenticated_placeholder():
+    """The merged queue view must not present the pre-auth placeholder."""
+    merge = _UI_SOURCE.split("function buildLiveRequestFromQueue", 1)[1].split(
+        "\n        }", 1
+    )[0]
+    assert "merged.client_id !== 'unauthenticated'" in merge
+    assert "queueEntry?.client_id" in merge

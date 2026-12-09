@@ -891,7 +891,11 @@
                 request_id: telemetryEntry?.request_id || queueEntry?.request_id || merged.request_id || null,
                 queue_request_id: queueRequestId || null,
                 telemetry_attached: Boolean(telemetryEntry),
-                client_id: merged.client_id || 'unknown',
+                // The pre-auth placeholder is not an identity: the queue knows
+                // who owns the slot even when the row does not.
+                client_id: (merged.client_id && merged.client_id !== 'unauthenticated')
+                    ? merged.client_id
+                    : (queueEntry?.client_id || merged.client_id || 'unknown'),
                 model: merged.model || '—',
                 phase: merged.phase || merged.status || 'handling',
                 endpoint: merged.endpoint || 'queue-managed inference',
@@ -925,10 +929,12 @@
                 // outlived its request. It must not mask the row that is
                 // actually moving — that is how the widget came to render
                 // 0.00 tok/s while a real stream was running (guardian#200).
-                if (matchingEntry) {
+                if (matchingEntry && isLiveEligible(matchingEntry)) {
                     return buildLiveRequestFromQueue(queueEntry, matchingEntry);
                 }
-                return telemetryEntry || buildLiveRequestFromQueue(queueEntry, null);
+                // The tracker will not stand behind that row: show the row it
+                // did select, or the queue's own view of the request.
+                return telemetryEntry || buildLiveRequestFromQueue(queueEntry, matchingEntry);
             }
             return telemetryEntry;
         }
