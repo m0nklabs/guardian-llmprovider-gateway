@@ -1063,6 +1063,34 @@ def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, caps
     assert "delta restored: False" in output
 
 
+@pytest.mark.parametrize("damage", ["delete", "truncate"])
+def test_worker_does_not_treat_a_lost_capture_as_nothing_to_restore(tmp_path, capsys, damage):
+    """A deleted or emptied patch must not read as "no delta was required"."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "2", "--health-interval", "0"]
+    recorded = load_state(deployment)["runs"][-1]["local_delta"]
+    patch_path = pathlib.Path(recorded["path"])
+    assert recorded["bytes"] > 0 and patch_path.is_file()
+    if damage == "delete":
+        patch_path.unlink()
+    else:
+        patch_path.write_text("")
+    world = FakeWorld(deployment, restart_rcs=[0, 0], health_rcs=[1, 1, 0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    assert record["execution"]["rollback"]["head"] == deployment.base
+    assert record["execution"]["rollback"]["patch_applied"] is False
+    assert record["execution"]["delta_restored"] is False
+    output = capsys.readouterr().out
+    assert "rollback_failed" in output
+    assert "delta restored: False" in output
+
+
 # ── Status ───────────────────────────────────────────────────────────
 
 

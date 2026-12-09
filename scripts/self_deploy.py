@@ -1088,8 +1088,16 @@ class RollbackResult:
     detail: str
 
 
-def rollback(spec: "ExecutionSpec", git: Git) -> RollbackResult:
-    """Return the checkout to *previous* and restore the captured local delta."""
+def rollback(
+    spec: "ExecutionSpec", git: Git, *, expected_delta_bytes: int = 0
+) -> RollbackResult:
+    """Return the checkout to *previous* and restore the captured local delta.
+
+    *expected_delta_bytes* is the size the state file recorded for the capture.
+    A positive size means the patch must exist and apply: a deleted or emptied
+    patch is a lost delta, not "nothing to restore", and must not be reported as
+    a completed rollback.
+    """
     reset = git.exec("reset", "--hard", spec.previous)
     patch_path = pathlib.Path(spec.patch_path)
     patch_applied: bool | None = None
@@ -1103,6 +1111,12 @@ def rollback(spec: "ExecutionSpec", git: Git) -> RollbackResult:
             detail_parts.append(
                 applied.stderr.strip() or f"patch apply exit {applied.returncode}"
             )
+    elif expected_delta_bytes > 0:
+        patch_applied = False
+        detail_parts.append(
+            f"the recorded local delta ({expected_delta_bytes} bytes) is missing or "
+            f"empty at {patch_path}"
+        )
     else:
         detail_parts.append("no local-delta patch to re-apply")
 
@@ -1326,7 +1340,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         head_value = head_after.stdout.strip() if head_after.returncode == 0 else ""
         if fast_forward.returncode != 0 or head_value != plan.target:
             detail = fast_forward.stderr.strip() or fast_forward.stdout.strip()
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="fast_forward_failed",
@@ -1350,7 +1366,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             # Ctrl-C or an error writing the gate log would otherwise exit with
             # the checkout advanced, nothing scheduled and a retry refused as
             # already_at_target.  Restore the previous tree and the delta first.
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="gate_interrupted",
@@ -1365,7 +1383,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             )
             raise
         if not gate.passed:
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="gate_failed",
@@ -1386,7 +1406,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         try:
             origin_value = fetch_origin_main(repo, run)
         except Refusal as exc:
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="origin_main_unverifiable",
@@ -1396,7 +1418,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             )
             raise
         if origin_value != plan.target:
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="origin_main_moved",
@@ -1422,7 +1446,9 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         scheduled = run(argv, cwd=plan.repo, timeout=SCHEDULE_TIMEOUT_S)
         if scheduled.returncode != 0:
             detail = scheduled.stderr.strip() or scheduled.stdout.strip() or f"exit {scheduled.returncode}"
-            rollback_result = rollback(_execution_spec(plan), Git(repo, run))
+            rollback_result = rollback(
+                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+            )
             store.update(
                 plan.run_id,
                 status="schedule_failed",
@@ -1553,11 +1579,19 @@ def _recover(
 ) -> int:
     """Roll back to the previous commit, restart it, and prove it is healthy."""
     print(f"{failed_stage}; rolling back to {spec.previous[:12]}")
-    rollback_result = rollback(spec, Git(spec.repo, run))
+    existing = store.find(spec.run_id) or {}
+    recorded_delta = existing.get("local_delta")
+    expected_delta_bytes = (
+        int(recorded_delta.get("bytes") or 0) if isinstance(recorded_delta, dict) else 0
+    )
+    rollback_result = rollback(
+        spec, Git(spec.repo, run), expected_delta_bytes=expected_delta_bytes
+    )
     restart = _restart(spec, run)
     health = poll_health(spec, run, sleep=sleep) if rollback_result.head_matches_previous else None
-    # ``patch_applied`` is None when there was no delta to restore; only an
-    # actual failure to re-apply it makes the recovery incomplete.
+    # ``patch_applied`` is None when the state recorded no delta to restore;
+    # ``rollback`` reports False when a recorded capture is gone or does not
+    # apply, and only that complete truth makes the recovery complete.
     delta_restored = rollback_result.patch_applied is not False
     healthy = (
         rollback_result.head_matches_previous
@@ -1566,7 +1600,6 @@ def _recover(
         and delta_restored
     )
     status = "rolled_back" if healthy else "rollback_failed"
-    existing = store.find(spec.run_id) or {}
     execution = {
         "started_at": (existing.get("execution") or {}).get("started_at") or utc_now(),
         "finished_at": utc_now(),
