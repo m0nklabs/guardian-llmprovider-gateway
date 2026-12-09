@@ -76,7 +76,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import datetime as dt
 import json
 import os
 import pathlib
@@ -105,12 +104,12 @@ from archive_capture import (
     LOCK_NAME,
     MEDIA_SUBDIR,
     PASS,
-    SECONDS_PER_DAY,
     SKIP,
     SPACE_MARGIN_BYTES,
     SUMS_NAME,
     InstanceLock,
     MediaReference,
+    archived_segments,
     collect_local_media_references,
     derive_mount_root,
     is_regular_file,
@@ -635,29 +634,12 @@ class Backfill:
 
         ``--max-age-days`` narrows the scan by file mtime, which is useful when a
         large archive should be backfilled in slices rather than one pass; the
-        default covers the whole archive because that is the backlog's shape.
+        default covers the whole archive because that is the backlog's shape.  The
+        iterator itself lives in :mod:`archive_capture`: the archiver's reference
+        index walks the same archive, and one definition of "an archived segment"
+        keeps the two tools from disagreeing about a name.
         """
-        cutoff = (
-            None
-            if self.max_age_days is None
-            else dt.datetime.now().timestamp() - self.max_age_days * SECONDS_PER_DAY
-        )
-        try:
-            entries = sorted(self.archive.iterdir(), key=lambda path: path.name)
-        except OSError:
-            return
-        for path in entries:
-            if not path.is_file() or path.is_symlink():
-                continue
-            if not path.name.endswith(".jsonl.gz"):
-                continue
-            if cutoff is not None:
-                try:
-                    if os.lstat(str(path)).st_mtime > cutoff:
-                        continue
-                except OSError:
-                    continue
-            yield path
+        return archived_segments(self.archive, self.max_age_days)
 
     def _collect_archived_references(
         self,

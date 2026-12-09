@@ -82,6 +82,7 @@ import httpx
 
 from app.config_loader import load_caretaker_runtime_config
 from app.engine.manager import CrashRecord, ModelLoadError
+from app.gateway import engine_routing
 from app.gateway.caretaker_client import (
     CaretakerError,
     CaretakerInvalidRequest,
@@ -142,6 +143,47 @@ def init(*, model_manager, caretaker_client) -> None:
     global _caretaker_client, _model_manager
     _caretaker_client = caretaker_client
     _model_manager = model_manager
+
+
+def _activation_engine(model: str) -> str | None:
+    """The catalogue engine of an activation target whose caller named none.
+
+    The request hotpath passes its own SINGLE resolution (an explicit
+    ``@engine`` suffix, else the catalogue's ``default_engine``) down to
+    :func:`ensure_backend`. Callers that only know the model name — the Ollama
+    bridge, the cloud vision fallback — get the catalogue default here, from
+    the same resolver, so a strata-only model never lands on caretaker's llama
+    ``/ensure`` (which refuses it with a typed 409).
+
+    A client-facing **alias** is a valid target too (caretaker resolves it
+    against its own alias map), but the engine declaration lives on the
+    CANONICAL entry: resolve first — exactly like the post-ensure identity
+    comparison does — or an alias of a strata model would fall back to llama's
+    ``/ensure`` and get the same 409.
+
+    ``None`` means "no engine routing for this target": the historical llama
+    model, or an installation without ``engine_urls``.
+    """
+    if _model_manager is None:
+        return None
+    name = model
+    try:
+        name = _model_manager.resolve_model(model)
+    except ValueError:
+        name = model
+    return engine_routing.resolved_engine(
+        engine_routing.catalog_entry(_model_manager, name),
+        engine_routing.configured_engine_urls(),
+    )
+
+
+def _llama_engine(engine: str | None) -> bool:
+    """True when ``engine`` is llama's — the backend the local adopt-poll probes.
+
+    ``None`` is the historical llama model (or engine routing switched off), so
+    both keep the pre-existing adoption behaviour unchanged.
+    """
+    return engine in (None, engine_routing.DEFAULT_ENGINE)
 
 
 async def _backend_now_serving(
@@ -320,6 +362,7 @@ async def _complete_remote(
     enable_vision: bool | None,
     context_hint: int | None,
     pre_switch_save: bool,
+    engine: str | None = None,
 ) -> str:
     """Finalize a SUCCESSFUL remote ensure: verify the response names the
     requested model, guard vision integrity, mirror the loaded state and
@@ -327,6 +370,12 @@ async def _complete_remote(
 
     Shared by the primary path and the bounded re-probe after a refused
     connection (restart window), so both run identical validation.
+
+    ``engine`` is the resolved engine of ``model``. The identity field differs
+    per caretaker surface: llama's ``/ensure`` reports ``loaded_model``, an
+    engine surface (``/strata/ensure``) reports the catalog ``model`` it serves
+    and reports ``None`` for an engine this caretaker ADOPTED (its launch
+    configuration is not knowable — caretaker's ``profile_source: "unknown"``).
     """
     # The caretaker response names the model it actually loaded.  Without a
     # truthful loaded_model the gateway cannot tell whether the backend now
@@ -344,39 +393,69 @@ async def _complete_remote(
     # to the requested model while the backend actually serves the caretaker's
     # different model: the exact desync we are preventing.  The hotpath maps
     # ModelLoadError to its existing crash/503 handling.
-    if not isinstance(result, dict) or "loaded_model" not in (result or {}):
+    route = engine_routing.caretaker_ensure_path(engine)
+    result = result if isinstance(result, dict) else {}
+    identity_known = True
+    if "loaded_model" in result:
+        loaded = result["loaded_model"]
+    elif route != "/ensure" and "model" in result:
+        # caretaker's engine surfaces report the catalog model they STARTED in
+        # ``model`` (llama's ``/ensure`` contract is ``loaded_model``).
+        loaded = result.get("model")
+        if loaded is None:
+            # The engine was ADOPTED (started by hand, or before a caretaker
+            # restart), so caretaker cannot prove its launch configuration:
+            # it reports ``model: null`` with ``profile_source: "unknown"``.
+            # "Unknown" is not the incident's "a DIFFERENT model was reported":
+            # failing closed here would 503 every request against an engine
+            # caretaker legitimately adopted — the availability bug this route
+            # fixes — so warn loudly, skip the comparison, and let the engine's
+            # own answer to the forwarded request decide.  This mirrors the
+            # established probe-blindness rule (verify_requested_model_served):
+            # a mismatch is only ever acted on as POSITIVE evidence.
+            logger.warning(
+                "F5: caretaker %s adopted the %s engine — its model identity "
+                "is unknown; forwarding '%s' to the engine's own model check",
+                route,
+                clean_log_value(engine),
+                clean_log_value(model),
+            )
+            identity_known = False
+            loaded = None
+    else:
         logger.warning(
-            "F5: caretaker /ensure response did not name a loaded_model — "
-            "failing closed to avoid a second controller on the backend"
-        )
-        raise ModelLoadError(
-            "Caretaker /ensure succeeded but did not report the loaded model"
-        )
-    loaded = result["loaded_model"]
-    # Canonicalize BOTH sides through the gateway's resolver before comparing:
-    # the caretaker may report the canonical name for an alias we sent (or
-    # vice versa), and a raw string compare would turn a legitimate
-    # alias-load into a false ModelLoadError/503 on every such request.
-    # Unknown names on either side fall back to the raw string (the equality
-    # then fails closed, which is correct).
-    try:
-        resolved_loaded = _model_manager.resolve_model(loaded) if _model_manager else loaded
-    except ValueError:
-        resolved_loaded = loaded
-    try:
-        resolved_requested = _model_manager.resolve_model(model) if _model_manager else model
-    except ValueError:
-        resolved_requested = model
-    if resolved_loaded != resolved_requested:
-        logger.warning(
-            "F5: caretaker loaded '%s' instead of requested '%s' — "
+            "F5: caretaker %s response did not name the model it serves — "
             "failing closed to avoid a second controller on the backend",
-            clean_log_value(loaded),
-            clean_log_value(model),
+            route,
         )
         raise ModelLoadError(
-            f"Caretaker loaded '{loaded}' instead of requested '{model}'"
+            f"Caretaker {route} succeeded but did not report the loaded model"
         )
+    if identity_known:
+        # Canonicalize BOTH sides through the gateway's resolver before
+        # comparing: the caretaker may report the canonical name for an alias we
+        # sent (or vice versa), and a raw string compare would turn a legitimate
+        # alias-load into a false ModelLoadError/503 on every such request.
+        # Unknown names on either side fall back to the raw string (the equality
+        # then fails closed, which is correct).
+        try:
+            resolved_loaded = _model_manager.resolve_model(loaded) if _model_manager else loaded
+        except ValueError:
+            resolved_loaded = loaded
+        try:
+            resolved_requested = _model_manager.resolve_model(model) if _model_manager else model
+        except ValueError:
+            resolved_requested = model
+        if resolved_loaded != resolved_requested:
+            logger.warning(
+                "F5: caretaker loaded '%s' instead of requested '%s' — "
+                "failing closed to avoid a second controller on the backend",
+                clean_log_value(loaded),
+                clean_log_value(model),
+            )
+            raise ModelLoadError(
+                f"Caretaker loaded '{loaded}' instead of requested '{model}'"
+            )
 
     if _model_manager is not None:
         # A daemon-confirmed ``vision_enabled`` bool in the /ensure response
@@ -459,10 +538,16 @@ async def _complete_remote(
 async def _remote_ensure(
     model: str,
     *,
+    engine: str | None = None,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
 ) -> dict:
-    """POST /ensure via the injected client, recording that the daemon answered.
+    """POST the engine's ensure route via the injected client, recording that the
+    daemon answered.
+
+    ``engine`` is the resolved engine of ``model`` and selects caretaker's
+    control surface (``/ensure`` for llama, ``/<engine>/ensure`` otherwise —
+    caretaker #53, one route per engine, no fallback chain).
 
     The refused re-bind decision needs to know whether the daemon has EVER
     been observed up in this process lifetime.  Any actual HTTP response —
@@ -473,6 +558,7 @@ async def _remote_ensure(
     try:
         result = await _caretaker_client.ensure(
             model,
+            engine=engine,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
@@ -492,10 +578,11 @@ async def _remote_ensure(
 async def _ensure_with_retry(
     model: str,
     *,
+    engine: str | None = None,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
 ) -> dict:
-    """POST /ensure, re-probing once on ``CaretakerUnavailable``.
+    """POST the engine's ensure route, re-probing once on ``CaretakerUnavailable``.
 
     ``CaretakerUnavailable`` covers transport timeouts, connection-refused and
     unexpected HTTP statuses.  The transport cause matters for the fallback
@@ -531,6 +618,7 @@ async def _ensure_with_retry(
     try:
         return await _remote_ensure(
             model,
+            engine=engine,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
@@ -550,6 +638,7 @@ async def _ensure_with_retry(
             try:
                 return await _remote_ensure(
                     model,
+                    engine=engine,
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
@@ -564,22 +653,33 @@ async def _ensure_with_retry(
                     # regression on every cold switch (the probe runs right
                     # after ~2× the client timeout, while a 10-30s load is
                     # barely started).  Poll a bounded window for the load to
-                    # confirm before failing closed.
-                    adopted = await _await_backend_serving(
-                        model,
-                        enable_vision=enable_vision,
-                        context_hint=context_hint,
+                    # confirm before failing closed — llama only: the poll
+                    # probes the llama backend, so for another engine it can
+                    # never confirm and the honest answer is the typed failure
+                    # (caretaker's own in-flight start keeps running; a retry
+                    # then hits the warm engine).
+                    adopted = (
+                        await _await_backend_serving(
+                            model,
+                            enable_vision=enable_vision,
+                            context_hint=context_hint,
+                        )
+                        if _llama_engine(engine)
+                        else None
                     )
                     if adopted is not None:
                         logger.info(
-                            "F5: /ensure timed out but backend now serves "
+                            "F5: %s timed out but backend now serves "
                             "'%s' — adopting loaded state",
+                            engine_routing.caretaker_ensure_path(engine),
                             clean_log_value(model),
                         )
                         return adopted
                     raise ModelLoadError(
-                        "Caretaker alive but unresponsive; refusing local "
-                        "fallback to avoid a second controller on the backend"
+                        "Caretaker alive but unresponsive on "
+                        f"{engine_routing.caretaker_ensure_path(engine)}; "
+                        "refusing local fallback to avoid a second controller "
+                        "on the backend"
                     ) from exc2
                 raise
         # Non-timeout transport errors (connection refused, DNS, ConnectTimeout,
@@ -591,29 +691,37 @@ async def _ensure_with_retry(
         try:
             return await _remote_ensure(
                 model,
+                engine=engine,
                 enable_vision=enable_vision,
                 context_hint=context_hint,
             )
         except CaretakerUnavailable as exc2:
             if isinstance(exc2.__cause__, (httpx.ReadTimeout, httpx.WriteTimeout)):
                 # Same as above: the daemon came back but is busy — poll a
-                # bounded window for the backend to confirm the load, else
-                # fail closed.
-                adopted = await _await_backend_serving(
-                    model,
-                    enable_vision=enable_vision,
-                    context_hint=context_hint,
+                # bounded window for the backend to confirm the load (llama
+                # only, see above), else fail closed.
+                adopted = (
+                    await _await_backend_serving(
+                        model,
+                        enable_vision=enable_vision,
+                        context_hint=context_hint,
+                    )
+                    if _llama_engine(engine)
+                    else None
                 )
                 if adopted is not None:
                     logger.info(
-                        "F5: /ensure re-probe timed out but backend now serves "
+                        "F5: %s re-probe timed out but backend now serves "
                         "'%s' — adopting loaded state",
+                        engine_routing.caretaker_ensure_path(engine),
                         clean_log_value(model),
                     )
                     return adopted
                 raise ModelLoadError(
-                    "Caretaker alive but unresponsive; refusing local "
-                    "fallback to avoid a second controller on the backend"
+                    "Caretaker alive but unresponsive on "
+                    f"{engine_routing.caretaker_ensure_path(engine)}; "
+                    "refusing local fallback to avoid a second controller "
+                    "on the backend"
                 ) from exc2
             raise
 
@@ -668,19 +776,27 @@ async def verify_requested_model_served(model: str) -> str | None:
 async def ensure_backend(
     *,
     model: str,
+    engine: str | None = None,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
     local_fallback: Callable[[], Awaitable[None]],
     pre_switch_save: bool = False,
     client_id: str | None = None,
 ) -> str:
-    """Ensure ``model`` is loaded/active on the local backend.
+    """Ensure ``model`` is loaded/active on its engine.
 
     Returns ``"remote"`` (caretaker performed the ensure), ``"local"`` (the
     gateway's own lifecycle ran) or ``"local-healthy"`` (no spawn — the
     backend was already healthy after a caretaker outage).  Raises the same
     error types the hotpath callers already handle (``ModelLoadError`` /
     ``ValueError``).
+
+    ``engine`` is the engine resolved for ``model`` and decides caretaker's
+    control surface (``/ensure`` for llama, ``/<engine>/ensure`` otherwise —
+    caretaker #53). The request hotpath passes the SINGLE resolution it already
+    made (an explicit ``@engine`` suffix, else the catalogue's
+    ``default_engine``); callers that only know a model name omit it and the
+    catalogue default is resolved here, never a second parse of the id.
 
     ``client_id`` is optional defense-in-depth: the request-hotpath switch
     sites already gate on ``is_switch_allowed(client_id)`` before calling
@@ -692,6 +808,10 @@ async def ensure_backend(
     if _caretaker_client is None:
         await local_fallback()
         return "local"
+
+    if engine is None:
+        engine = _activation_engine(model)
+    route = engine_routing.caretaker_ensure_path(engine)
 
     if (
         client_id is not None
@@ -740,20 +860,23 @@ async def ensure_backend(
     try:
         result = await _ensure_with_retry(
             model,
+            engine=engine,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
     except CaretakerUnavailable as exc:
         # CaretakerUnavailable covers transport/timeout failures AND unexpected
         # HTTP statuses.  A status_code means the daemon IS alive but rejected
-        # the gateway (e.g. 401/403 after a key rotation): running the local
+        # the gateway (e.g. 401/403 after a key rotation, or the 409 a model
+        # lands on when it reached another engine's route): running the local
         # lifecycle would create a second controller on a backend the daemon
-        # still owns — fail closed.  Only status_code None (transport/timeout)
+        # still owns — fail closed, naming the route that was refused so the
+        # mismatch is diagnosable.  Only status_code None (transport/timeout)
         # means the daemon may be gone; then the backend may still be running
         # (daemon died, llama-server survived).
         if exc.status_code is not None:
             raise ModelLoadError(
-                f"Caretaker control-API rejected the request "
+                f"Caretaker control-API rejected the request on {route} "
                 f"(status {exc.status_code}); refusing local fallback to avoid "
                 "a second controller on the backend"
             ) from exc
@@ -913,6 +1036,7 @@ async def ensure_backend(
                         try:
                             rechecked = await _remote_ensure(
                                 model,
+                                engine=engine,
                                 enable_vision=enable_vision,
                                 context_hint=context_hint,
                             )
@@ -933,10 +1057,10 @@ async def ensure_backend(
                             #   is treated as the sole controller.
                             if recheck_unavail.status_code is not None:
                                 raise ModelLoadError(
-                                    f"Caretaker control-API rejected the request "
-                                    f"(status {recheck_unavail.status_code}); refusing "
-                                    "local fallback to avoid a second controller on the "
-                                    "backend"
+                                    f"Caretaker control-API rejected the request on "
+                                    f"{route} (status {recheck_unavail.status_code}); "
+                                    "refusing local fallback to avoid a second "
+                                    "controller on the backend"
                                 ) from recheck_unavail
                             if isinstance(
                                 recheck_unavail.__cause__,
@@ -964,6 +1088,7 @@ async def ensure_backend(
                         enable_vision=enable_vision,
                         context_hint=context_hint,
                         pre_switch_save=pre_switch_save,
+                        engine=engine,
                     )
                 logger.warning(
                     "F5: caretaker management port closed (connection refused) "
@@ -1018,4 +1143,5 @@ async def ensure_backend(
         enable_vision=enable_vision,
         context_hint=context_hint,
         pre_switch_save=pre_switch_save,
+        engine=engine,
     )

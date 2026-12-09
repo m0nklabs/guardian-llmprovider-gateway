@@ -328,27 +328,82 @@ async def _close_caretaker_client() -> None:
             logger.warning("Caretaker client shutdown error: %s", exc)
 
 
+#: Minimum interval between two idle-skip log lines that report the SAME
+#: reason.  The watcher ticks every 60s, so an unthrottled skip line would be
+#: 1440 lines a day for a healthy idle system.  A CHANGED reason is always
+#: logged immediately, so a state transition is never hidden by this window.
+_IDLE_SKIP_LOG_INTERVAL_S = 600.0
+
+
 async def idle_unload_watcher():
-    """Background task: auto-unload llama-server after N minutes of inactivity."""
+    """Background task: auto-unload llama-server after N minutes of inactivity.
+
+    The task must outlive a single failing iteration: the whole per-iteration
+    body runs inside ``try``/``except Exception``, which logs the phase it died
+    in and continues.  ``asyncio.sleep`` deliberately sits OUTSIDE that guard,
+    so a raising body can never collapse into a tight retry loop.
+    ``asyncio.CancelledError`` derives from ``BaseException`` and is therefore
+    never caught here — shutdown still cancels the task normally.
+    """
+    # Skip diagnostics: WHICH guard holds the unload back is otherwise invisible
+    # (a silent ``continue``), which makes "nothing to do" and "the task is
+    # dead" look identical.  The throttle state is local to this task on
+    # purpose — a restarted watcher starts with a clean window.
+    _last_skip_reason: str | None = None
+    _last_skip_log_at = 0.0
+
+    def _log_skip(reason: str, fields: str) -> None:
+        """Explain a skipped cycle: once per reason per window, always on change."""
+        nonlocal _last_skip_reason, _last_skip_log_at
+        now = time.monotonic()
+        if (
+            reason == _last_skip_reason
+            and now - _last_skip_log_at < _IDLE_SKIP_LOG_INTERVAL_S
+        ):
+            return
+        _last_skip_reason = reason
+        _last_skip_log_at = now
+        logger.info(f"⏸ idle-unload skipped: reason={reason} {fields}")
+
     while True:
         await asyncio.sleep(60)  # Check every minute
-        idle_minutes = _model_manager.idle_unload_minutes
-        if idle_minutes is None:
-            continue  # Feature disabled
-        if _model_manager.is_unloaded:
-            continue  # Already free
-        if _model_manager.active_requests > 0:
-            continue  # Don't unload while requests are in-flight
-        if _inference_queue.active_count > 0 or _inference_queue.waiting_count > 0:
-            continue  # Don't unload while queue has pending work
-        idle_secs = time.time() - _model_manager.last_request_time
-        if idle_secs >= idle_minutes * 60:
+        phase = "guard-evaluation"
+        try:
+            idle_minutes = _model_manager.idle_unload_minutes
+            active_requests = _model_manager.active_requests
+            queue_active = _inference_queue.active_count
+            queue_waiting = _inference_queue.waiting_count
+            idle_secs = time.time() - _model_manager.last_request_time
+            # Every guard's input on one line, so a skip is explainable from the
+            # log alone — without debug logging and without guessing the branch.
+            skip_fields = (
+                f"idle_secs={idle_secs:.1f} idle_minutes={idle_minutes} "
+                f"active_requests={active_requests} "
+                f"queue.active_count={queue_active} "
+                f"queue.waiting_count={queue_waiting}"
+            )
+            if idle_minutes is None:
+                _log_skip("disabled", skip_fields)
+                continue  # Feature disabled
+            if _model_manager.is_unloaded:
+                _log_skip("already_unloaded", skip_fields)
+                continue  # Already free
+            if active_requests > 0:
+                _log_skip("active_requests", skip_fields)
+                continue  # Don't unload while requests are in-flight
+            if queue_active > 0 or queue_waiting > 0:
+                _log_skip("queue_pending", skip_fields)
+                continue  # Don't unload while queue has pending work
+            if idle_secs < idle_minutes * 60:
+                _log_skip("below_threshold", skip_fields)
+                continue  # Not idle long enough yet
             logger.info(f"💤 Idle for {idle_secs/60:.1f}m (limit {idle_minutes}m) — auto-unloading to free VRAM")
             # Snapshot is only taken on the caretaker branch; None here means
             # no optimistic mark was made, so the except-handlers must skip the
             # rollback (avoids UnboundLocalError when the local fallback unload
             # raises — review: possible bug).
             _prev_state = None
+            phase = "unload"
             try:
                 if _caretaker_client is None:
                     # No remote caretaker configured (management_url/CARETAKER_KEY
@@ -357,9 +412,11 @@ async def idle_unload_watcher():
                     # caretaker owns the lifecycle only once it is deployed.  The
                     # review painted this as a deployment-dependency regression if
                     # merged without a fallback (review: possible issue).
+                    phase = "local-fallback-unload"
                     logger.warning("Caretaker client not configured; falling back to local unload")
                     await _model_manager.unload()
                     continue
+                phase = "caretaker-unload"
                 # Optimistic: mark unloaded BEFORE the round-trip so a request
                 # arriving while the caretaker is stopping the backend already
                 # sees is_unloaded=True and the hotpath auto-reload fires —
@@ -392,9 +449,11 @@ async def idle_unload_watcher():
                 # (rollback succeeded) — a concurrent reload means another path
                 # manages the backend (review: possible regression — VRAM would
                 # otherwise never be freed until the daemon returns).
+                phase = "caretaker-rollback"
                 if _prev_state is not None and _model_manager.rollback_unload_if_unchanged(_prev_state):
                     logger.warning("Auto-unload via caretaker unavailable; falling back to local unload: %s", e)
                     try:
+                        phase = "local-fallback-unload"
                         await _model_manager.unload()
                     except Exception:
                         # An exception raised inside an except-handler is NOT
@@ -411,6 +470,7 @@ async def idle_unload_watcher():
                 # but only if nothing mutated it meanwhile, otherwise a stale
                 # snapshot would clobber a concurrent reload (review: possible
                 # race).  Guarded: returns False when a newer state superseded it.
+                phase = "caretaker-rollback"
                 if _prev_state is not None:
                     _model_manager.rollback_unload_if_unchanged(_prev_state)
                 logger.error(f"❌ Auto-unload via caretaker failed: {e}")
@@ -421,7 +481,18 @@ async def idle_unload_watcher():
                 # same guarded way, else is_unloaded stays True over a running
                 # backend and every later unload attempt is skipped (review:
                 # possible bug).  Surface the traceback so the root cause shows.
+                phase = "caretaker-rollback"
                 if _prev_state is not None:
                     _model_manager.rollback_unload_if_unchanged(_prev_state)
                 logger.exception("❌ Auto-unload via caretaker failed unexpectedly")
                 logger.error(f"  {e}")
+        except Exception:
+            # One bad iteration — a config/state read, the caretaker round-trip
+            # or a rollback raising inside a handler — must never end the task
+            # permanently and silently.  Log which phase failed and let the next
+            # cycle (after the sleep above) try again.
+            logger.exception(
+                "❌ idle-unload watcher iteration failed in phase=%s; "
+                "task stays alive, retrying next cycle",
+                phase,
+            )

@@ -32,8 +32,10 @@ from app.capture.schema import BuildContext, _utc_now_iso
 from app.capture.stream_assembler import StreamResponseAssembler
 from app.engine.manager import ActiveRequestSlot, ModelLoadError
 from app.gateway import caretaker_runtime as _caretaker_runtime
+from app.gateway import engine_routing as _engine_routing
 from app.gateway.normalization import openai_error_response
 from app.gateway.streaming import StreamProgressWatchdog
+from app.local_inference.models import reject_unserved_inference_model
 from app.log_safety import clean_log_value
 from app.proxy.anthropic_bridge import _format_sse_event
 from app.proxy.responses_bridge import (
@@ -314,6 +316,18 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     if not _is_cloud_or_guardian_route(requested_model):
         _enforce_key_model_allowed(request, requested_model)
 
+    # ── Engine-suffixed local ids: <model-id>@<engine> ─────────────────
+    # Decided on the id AS SENT (the allowlist above already matched it),
+    # before model resolution: only a tail that names a configured engine is a
+    # suffix. An unknown tail keeps the whole string as the model id and dies
+    # in the normal unserved-model path below — never a silent base_url
+    # fallback. Without `engine_urls` configured this block is a no-op.
+    engine_urls = _engine_routing.configured_engine_urls()
+    engine_requested_id = requested_model
+    requested_model, engine = _engine_routing.split_engine_suffix(
+        requested_model, engine_urls
+    )
+
     # Client may request a smaller context window than configured. Header is
     # preferred (no OpenAI-spec clash); body field is a fallback for clients
     # that can't set custom headers.
@@ -331,6 +345,72 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     current_model = await _model_manager.get_current_model()
     requested_model = _resolve_or_reject_inference_model(requested_model, current_model)
     json_body["model"] = requested_model
+
+    # The engine this request targets — decided ONCE, reusing the suffix parsed
+    # above.  An explicit ``@<engine>`` variant keeps its existing not-served
+    # rejection; a BARE name follows its catalogue entry's ``default_engine``
+    # (or its only variant, or a flat ``kind``), which is caretaker's own rule
+    # for the bare name.  This single value drives both the caretaker
+    # activation route further down (``/strata/ensure`` vs ``/ensure``) and the
+    # upstream hop here; the id is never re-parsed in a second place.
+    #
+    # The upstream hop follows the resolved engine too: a strata-only model
+    # cannot be served by ``base_url`` (llama's port), so a bare name whose
+    # default engine is strata must reach the engine URL.  The historical llama
+    # default keeps ``base_url`` exactly as before — an explicit ``@llama``
+    # suffix keeps its engine-map hop, unchanged.
+    model_entry = _engine_routing.catalog_entry(_model_manager, requested_model)
+    engine_base_url: str | None = None
+    if engine is not None:
+        try:
+            engine_base_url = _engine_routing.served_engine_url(
+                engine,
+                requested_model,
+                model_entry,
+                engine_urls,
+            )
+        except _engine_routing.EngineVariantNotServed:
+            reject_unserved_inference_model(engine_requested_id)
+    else:
+        engine = _engine_routing.resolved_engine(model_entry, engine_urls)
+        if engine is not None and engine != _engine_routing.DEFAULT_ENGINE:
+            engine_base_url = engine_urls.get(engine)
+    if engine_base_url is not None:
+        upstream_url = backend_v1_url(
+            _engine_routing.engine_target_url(engine_base_url), path
+        )
+        logger.info(
+            "🔀 Engine route '%s': model '%s' via engine '%s'",
+            clean_log_value(engine_requested_id),
+            clean_log_value(requested_model),
+            clean_log_value(engine),
+        )
+
+    def _engine_for_activation(target: str | None) -> str | None:
+        """Engine the caretaker activation must target for ``target``.
+
+        The request's single resolution applies when the activation target IS
+        the resolved model (an explicit ``@engine`` suffix included). A
+        different target — the auto-reload / pinned fallback — is resolved from
+        its own catalogue entry against the SAME ``engine_urls`` snapshot this
+        request routed with.
+
+        Never ``None``: a request that resolved to no engine hop is on llama's
+        path, and saying so explicitly keeps the activation bound to the
+        decision the upstream hop already used. Passing ``None`` would let
+        ``ensure_backend`` resolve again from the LIVE config, so a
+        ``POST /api/config/reload`` landing between admission and the queued
+        activation could start another engine while the hop stays on llama's
+        port.
+        """
+        if target == requested_model:
+            return engine or _engine_routing.DEFAULT_ENGINE
+        return (
+            _engine_routing.resolved_engine(
+                _engine_routing.catalog_entry(_model_manager, target), engine_urls
+            )
+            or _engine_routing.DEFAULT_ENGINE
+        )
 
     # ── Detect image inputs early (needed for cloud vision fallback + local path) ──
     has_image_inputs = False
@@ -575,6 +655,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             owner=client_id,
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
+                                engine=_engine_for_activation(reload_model),
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
@@ -666,6 +747,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
+                                                engine=_engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 pre_switch_save=True,
@@ -681,6 +763,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
+                                                engine=_engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 local_fallback=lambda: _model_manager.load(
@@ -733,7 +816,26 @@ async def route_v1_post(path: str, request: Request, client_id: str):
         # requested local model, verify the live backend before forwarding —
         # never silently answer from another model.  The same-model reload
         # path passes this check by definition (requested == loaded).
-        if _switch_ensure_verified_pending:
+        #
+        # Llama only: the probe reads the LIVE llama-server process, and a
+        # model served by another engine is not on that backend at all.  On the
+        # strata path the probe can only be blind (llama-server was unloaded
+        # for the engine's exclusive start) or — when a llama-server happens to
+        # run alongside — report a false mismatch that 503s a healthy engine
+        # request.  The engine's own answer to the forwarded request is the
+        # authority there; caretaker's /strata/ensure has already confirmed the
+        # engine is up (and the catalog model it started, when it owns it).
+        if _switch_ensure_verified_pending and engine not in (
+            None,
+            _engine_routing.DEFAULT_ENGINE,
+        ):
+            logger.info(
+                "🔀 Skipping the llama-backend identity probe for '%s' — "
+                "engine '%s' serves it",
+                clean_log_value(requested_model),
+                clean_log_value(engine),
+            )
+        elif _switch_ensure_verified_pending:
             _actual_backend_model = await _caretaker_runtime.verify_requested_model_served(
                 requested_model
             )

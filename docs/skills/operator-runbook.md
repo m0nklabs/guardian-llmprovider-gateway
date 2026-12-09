@@ -160,8 +160,11 @@ rotated `*.jsonl.gz` segments accumulate at roughly 450 MB/day. The optional
 `guardian-capture-archive.timer` runs `scripts/archive_capture.py` hourly and
 moves only segments **older than 7 days** (plus a 10-minute rotation grace) to
 `/mnt/barracuda2/guardian-capture-archive`; the last week stays local for fast
-debugging. `media/` can never be archived — the WAL events reference those
-files, so moving them breaks replay — and the timer bounds segment growth only.
+debugging. Each segment travels with the media files its `image_media`
+references name: copied into `<archive>/media/<name>`, verified against the
+digest the reference itself records, registered in `SHA256SUMS`, and deleted
+from the capture tree only when no local segment that stays behind still needs
+them (details in "Capture archive timer" in [`docs/INSTALL.md`](../INSTALL.md)).
 
 Two things to remember when it misbehaves:
 
@@ -173,6 +176,24 @@ Two things to remember when it misbehaves:
   failed unlink deletes nothing; `<dest>/ARCHIVE.log` carries the last run with
   `result=copy-failed|verify-failed|delete-failed` and `<dest>/SHA256SUMS` is
   the manifest to verify against.
+* **`result=media-failed` keeps that segment local.** The archive never accepts
+  a payload that disagrees with its reference, so the segment that names it stays
+  local (the pair stays inspectable as a pair), every other segment still
+  archives, and the run exits `1` — a green timer must never hide it.
+* **`--remove-orphan-media` is the only path that deletes media without
+  archiving it.** It is **off by default**; with it a run removes a file only
+  when it is a regular file directly under `media/`, no archived reference
+  records its digest for that name, and no staying local segment references it,
+  and it writes one line per removal to `<dest>/ORPHAN-MEDIA.log` **before** the
+  unlink. Those bytes are unrecoverable. The first run with the flag builds
+  `<dest>/MEDIA_REF_INDEX.json` in one full pass over the archive (~35 min for
+  31 GB); see `docs/INSTALL.md` for the record format and the exact conditions.
+* **A corrupt archived segment is doubt, not an empty answer.** If an archived
+  `.jsonl.gz` cannot be read, no orphan media is removed until the operator either
+  quarantines that segment out of the archive directory or names it with
+  `--accept-unreadable-archive-segment SEGMENT` (stored per exact file version in
+  the reference index). The run prints the segment names and records
+  `archive_unreadable=` / `archive_unreadable_accepted=` in `ARCHIVE.log`.
 * **A stale `.sha256` sidecar is not an error.** If the sidecar's digest does not
   match the segment it names, the run prints a `[SKIP]` line naming both hashes,
   archives the segment anyway (its copy is verified on both sides), leaves the
