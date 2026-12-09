@@ -7,18 +7,26 @@ F5 (GATEWAY_MANAGER_SPLIT): the local llama-server lifecycle *execution*
 permission, connect-error retry-once) and only talks to the caretaker over
 HTTP.
 
-This module is a thin, dependency-light HTTP client for the three caretaker
+This module is a thin, dependency-light HTTP client for the caretaker
 endpoints (m0nklabs/caretaker-llamacpp contract):
 
 - ``POST {management_url}/ensure``  body ``{model, enable_vision?, context_hint?}``
 - ``POST {management_url}/{engine}/ensure``  for every engine but llama — the
   same body on that engine's own control surface (caretaker #53: exactly one
   route per engine, a typed ``409`` when a model is sent to the wrong one)
-- ``POST {management_url}/unload``
+- ``POST {management_url}/unload`` — llama's release
+- ``POST {management_url}/{engine}/release``  for every engine but llama — the
+  release half of that engine's surface (stop it, free its VRAM; idempotent)
 - ``GET  {management_url}/status``
 
-All three require ``Authorization: Bearer <CARETAKER_KEY>`` when a key is set;
+All of them require ``Authorization: Bearer <CARETAKER_KEY>`` when a key is set;
 ``api_key=None`` clients send no header and log a warning on construction.
+
+A refusal is typed, never a generic failure: in particular an ENGINE surface that
+is warm with another profile answers its own start-conflict code
+(:data:`START_CONFLICT_CODES`), which :class:`CaretakerEngineStartConflict`
+carries to the activation path. That distinction is what lets the runtime swap
+engines without ever unloading one because of an unrelated rejection.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ from typing import Any, Self
 import httpx
 
 from app.destination_policy import guarded_async_client
-from app.gateway.engine_routing import caretaker_ensure_path
+from app.gateway.engine_routing import caretaker_ensure_path, caretaker_release_path
 
 logger = logging.getLogger("Guardian")
 
@@ -41,6 +49,18 @@ logger = logging.getLogger("Guardian")
 _ENV_VAR_PATTERN = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)\}")
 
 CONTEXT_HINT_FALLBACK_CTX = 131072
+
+#: Caretaker's typed "this engine is warm with another profile" refusal
+#: (``caretaker/strata.py`` ``CODE_START_CONFLICT``), the code caretaker itself
+#: documents the remedy for: "release, then ensure".
+#:
+#: ONLY these codes may trigger the destructive release-and-retry swap, so
+#: widening the set is a deliberate decision: an unrelated rejection must never
+#: unload a warm engine. The code — not the HTTP status — is the discriminator:
+#: caretaker's Strata surface reports every lifecycle failure as a ``503`` with
+#: the code in the body, while other refusals use ``409`` for entirely different
+#: conflicts (``model_engine_not_served``, ``strata_engine_running``, …).
+START_CONFLICT_CODES = frozenset({"strata_start_conflict"})
 
 
 class CaretakerError(Exception):
@@ -107,6 +127,73 @@ class CaretakerUnloadFailed(CaretakerError):
 
     def __init__(self, message: str = "Caretaker failed to unload (500 unload_failed)") -> None:
         super().__init__(message)
+
+
+class CaretakerReleaseFailed(CaretakerError):
+    """Caretaker refused or failed an engine release (typed ``503`` code).
+
+    The release HALF of an engine surface reports every lifecycle failure as a
+    ``503`` with its own code (``strata_stop_failed``, ``strata_not_configured``,
+    …).  Distinct from :class:`CaretakerUnloadFailed` (llama's unload contract)
+    because the engine route's body carries the machine-readable reason, which is
+    what an operator needs to repair the host.
+    """
+
+    def __init__(
+        self,
+        *,
+        engine: str | None,
+        code: str | None = None,
+        status_code: int = 503,
+        message: str = "",
+    ) -> None:
+        engine_name = engine or "llama"
+        reason = code or f"status {status_code}"
+        detail = f": {message}" if message else ""
+        super().__init__(
+            f"Caretaker failed to release engine '{engine_name}' ({reason}){detail}"
+        )
+        self.engine = engine
+        self.code = code
+        self.status_code = status_code
+        self.detail = message
+
+
+class CaretakerEngineStartConflict(CaretakerError):
+    """Caretaker refused a start because its engine is warm with another model.
+
+    The engine surface's typed refusal (:data:`START_CONFLICT_CODES`): the model
+    exists, the request reached the right surface, and what conflicts is the
+    warm engine.  Caretaker documents the remedy itself — release the running
+    engine, then ensure — which is why this gets its own type instead of
+    :class:`CaretakerUnavailable` (a rejection the gateway must not react to) or
+    :class:`CaretakerModelLoadFailed` (a failed load, where a release would be
+    pointless destruction).
+
+    ``engine`` is the engine the caller targeted (the client's own resolution),
+    ``status_code`` how the daemon carried the refusal, and ``detail`` its
+    message, which names the profile that is currently warm.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        engine: str | None,
+        code: str,
+        status_code: int,
+        detail: str = "",
+    ) -> None:
+        engine_name = engine or "llama"
+        super().__init__(
+            f"Caretaker refused '{model}' on engine '{engine_name}': {code}"
+            + (f" — {detail}" if detail else "")
+        )
+        self.model = model
+        self.engine = engine
+        self.code = code
+        self.status_code = status_code
+        self.detail = detail
 
 
 def _expand_env(value: str) -> str:
@@ -219,6 +306,9 @@ class CaretakerClient:
         Success returns the caretaker response dict (``{ok, loaded_model, ...}``).
         HTTP error bodies are parsed into the specific :class:`CaretakerError`
         subclasses; transport/timeout failures become :class:`CaretakerUnavailable`.
+        The engine surface's start conflict is the one refusal that arrives with
+        a documented repair, so it becomes :class:`CaretakerEngineStartConflict`
+        — the signal the activation path may swap engines on.
         """
         route = caretaker_ensure_path(engine)
         payload: dict[str, Any] = {"model": model}
@@ -256,6 +346,31 @@ class CaretakerClient:
             return value
 
         body = _safe_json(resp)
+        # The engine surface's start conflict, recognised by its CODE — the one
+        # refusal whose documented repair is a release, so it must be handled
+        # before the generic status branches below swallow it (it arrives as a
+        # ``503`` from caretaker's Strata surface; a caller-facing ``409``
+        # carrier is accepted too, because the code is what identifies it).
+        #
+        # ``isinstance(..., str)`` is part of the test, not a nicety: an ``error``
+        # carrying an object or array (an intermediary's JSON error page, a
+        # future caretaker shape) is not a code, and a frozenset membership test
+        # on it raises ``TypeError: unhashable type`` — before any status
+        # handling, i.e. outside the typed ``CaretakerError`` contract the
+        # runtime's failure handlers rely on.
+        conflict_code = body.get("error")
+        if (
+            isinstance(conflict_code, str)
+            and conflict_code in START_CONFLICT_CODES
+            and resp.status_code in (409, 503)
+        ):
+            raise CaretakerEngineStartConflict(
+                model,
+                engine=engine,
+                code=conflict_code,
+                status_code=resp.status_code,
+                detail=str(body.get("message") or "")[:300],
+            )
         # ``404 model_not_found`` is the llama route's contract. An engine route
         # answers a model it cannot serve with ``422`` (or a typed ``409`` for a
         # model owned by another engine), so a 404 there means the ROUTE is
@@ -326,6 +441,79 @@ class CaretakerClient:
             raise CaretakerUnavailable(self._management_url, status_code=resp.status_code)
         logger.error("Caretaker /unload failed (status %s): %s", resp.status_code, _safe_body_text(resp))
         raise CaretakerUnloadFailed()
+
+    async def release(self, engine: str | None = None) -> dict:
+        """POST the engine's release route — stop it and free its VRAM.
+
+        ``engine`` selects the control surface exactly like :meth:`ensure` (one
+        route per engine): llama keeps ``/unload``, every other engine owns
+        ``/<engine>/release`` (caretaker's Strata contract: "stop the engine,
+        freeing its VRAM; idempotent"). The body is an empty JSON object — the
+        engine route takes no parameters, and ``{}`` keeps the request an
+        explicit JSON document instead of a body-less POST an intermediary may
+        rewrite.
+
+        This is a DESTRUCTIVE call: an engine that is warm is stopped. Callers
+        must only reach it from the typed start conflict
+        (:class:`CaretakerEngineStartConflict`), never from an unrelated
+        rejection — that distinction is the whole safety property.
+
+        ``200`` returns the caretaker response dict, whose ``model`` names the
+        profile the daemon released (its ``_snapshot(up=False)`` report) when it
+        can prove one. A typed ``503`` raises :class:`CaretakerReleaseFailed`
+        with the daemon's code, and any other unexpected status fails closed the
+        same way; 401/403/404 stay :class:`CaretakerUnavailable` (the release was
+        NOT processed — bad key, missing route, wrong management_url); transport
+        failures are :class:`CaretakerUnavailable`.
+
+        A stop is bounded by the adapter's own budget (tens of seconds), so it can
+        outlive the shared ``caretaker.client_timeout_seconds`` window; that
+        surfaces as :class:`CaretakerUnavailable` (a transport timeout) while the
+        daemon keeps stopping the engine. Callers must treat it as "not confirmed",
+        never as "the engine is still serving".
+        """
+        route = caretaker_release_path(engine)
+        try:
+            resp = await self._client.post(
+                f"{self._management_url}{route}",
+                json={},
+                headers=self._headers(),
+                timeout=self._request_timeout(),
+            )
+        except httpx.HTTPError as exc:
+            logger.error("Caretaker %s transport error: %s", route, exc)
+            raise CaretakerUnavailable(self._management_url) from exc
+
+        if resp.status_code == 200:
+            return await self._ok_json(resp, route)
+        body = _safe_json(resp)
+        code = body.get("error") if isinstance(body.get("error"), str) else None
+        message = str(body.get("message") or "")[:300]
+        if resp.status_code in (401, 403, 404):
+            # Not processed: the daemon rejected our credentials or the route
+            # does not exist (older daemon / wrong management_url). Classified
+            # as availability so a caller can tell it from a stop that ran and
+            # failed, exactly like /unload.
+            logger.error(
+                "Caretaker %s not processed (status %s): %s — check "
+                "CARETAKER_KEY/management_url",
+                route,
+                resp.status_code,
+                _safe_body_text(resp),
+            )
+            raise CaretakerUnavailable(self._management_url, status_code=resp.status_code)
+        logger.error(
+            "Caretaker %s failed (status %s): %s",
+            route,
+            resp.status_code,
+            _safe_body_text(resp),
+        )
+        raise CaretakerReleaseFailed(
+            engine=engine,
+            code=code,
+            status_code=resp.status_code,
+            message=message,
+        )
 
     async def status(self, *, timeout: float | None = None) -> dict:
         """GET /status — return the caretaker runtime status dict.
