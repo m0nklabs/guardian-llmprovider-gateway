@@ -113,6 +113,7 @@ def make_deployment(
     advance: tuple[str, ...] = ("app/merged.py",),
     delta_path: str = "config/global.settings.yaml",
     delta_text: str = CONFIG_DELTA,
+    force_track: tuple[str, ...] = (),
 ) -> Deployment:
     """The live shape: a clean clone one commit behind ``origin/main`` plus a delta."""
     origin = tmp_path / "origin.git"
@@ -148,6 +149,9 @@ def make_deployment(
         target_file = seed / path
         target_file.parent.mkdir(parents=True, exist_ok=True)
         target_file.write_text(f"# merged {path}\n")
+    for path in force_track:
+        # ``git add -A`` skips ignored paths; the target tracks these anyway.
+        git(seed, "add", "-f", path)
     commit(seed, "merged change")
     git(seed, "push", "origin", "main")
     git(work, "fetch", "origin")
@@ -376,6 +380,16 @@ def test_health_command_uses_the_post_restart_verifier_not_a_parallel_check(tmp_
 def test_restart_command_is_non_interactive_sudo_not_an_inline_shell(tmp_path):
     argv = tool.build_restart_argv(UNIT)
     assert argv == ["sudo", "-n", "systemctl", "restart", UNIT]
+
+
+def test_the_fast_forward_never_overwrites_ignored_files():
+    """``git merge`` overwrites ignored files unless the flag is explicit."""
+    assert tool.build_merge_argv("abc123") == [
+        "merge",
+        "--ff-only",
+        "--no-overwrite-ignore",
+        "abc123",
+    ]
 
 
 # ── Refusals: real git, faked systemd only ───────────────────────────
@@ -1112,6 +1126,38 @@ def test_refuses_when_the_fast_forward_would_overwrite_an_untracked_file(tmp_pat
     error = capsys.readouterr().err
     assert "REFUSED [untracked_would_be_overwritten]" in error
     assert "docs/new.md" in error
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_refuses_when_the_target_tracks_a_locally_ignored_file(tmp_path, capsys):
+    """``git status`` hides the ignored file, so ``git merge`` overwrites it silently.
+
+    The merge never reached the gate: the operator's contents were replaced by
+    the target's version and the captured delta cannot represent them.
+    """
+    deployment = make_deployment(
+        tmp_path,
+        advance=("data/operator-notes.txt",),
+        force_track=("data/operator-notes.txt",),
+    )
+    notes = deployment.work / "data" / "operator-notes.txt"
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    notes.write_text("operator notes no patch captures\n")
+    # The defect exists because this proof is blind: status omits the file.
+    assert (
+        "data/operator-notes.txt"
+        not in git(deployment.work, "status", "--porcelain", "--untracked-files=all")
+    )
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [ignored_would_be_overwritten]" in error
+    assert "data/operator-notes.txt" in error
+    assert notes.read_text() == "operator notes no patch captures\n"
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
     assert world.gate_calls == [] and world.schedule_calls == []
 
 

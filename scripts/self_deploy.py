@@ -234,6 +234,7 @@ class RepoFacts:
     changed_paths: tuple[str, ...]
     staged_paths: tuple[str, ...]
     unmerged: tuple[str, ...]
+    ignored_collisions: tuple[str, ...] = ()
 
 
 def _unquote_status_path(path: str) -> str:
@@ -371,6 +372,7 @@ def collect_repo_facts(
         detail = staged_proc.stderr.strip() or f"exit {staged_proc.returncode}"
         raise SelfDeployError(f"could not list staged paths: {detail}")
 
+    changed_paths = tuple(line for line in changed_proc.stdout.splitlines() if line)
     return RepoFacts(
         repo=repo,
         head=head,
@@ -379,10 +381,46 @@ def collect_repo_facts(
         target=target,
         head_is_ancestor=head_is_ancestor,
         status=_parse_status(status_proc.stdout),
-        changed_paths=tuple(line for line in changed_proc.stdout.splitlines() if line),
+        changed_paths=changed_paths,
         staged_paths=tuple(line for line in staged_proc.stdout.splitlines() if line),
         unmerged=tuple(line for line in unmerged_proc.stdout.splitlines() if line),
+        ignored_collisions=_ignored_paths_the_fast_forward_would_overwrite(
+            repo, changed_paths, git
+        ),
     )
+
+
+def _ignored_paths_the_fast_forward_would_overwrite(
+    repo: pathlib.Path, changed_paths: Sequence[str], git: Git
+) -> tuple[str, ...]:
+    """Locally ignored files the fast-forward would silently overwrite.
+
+    ``git status`` omits ignored files, so the untracked precondition cannot see
+    them, and ``git merge`` overwrites an ignored file by default when the
+    target starts tracking it (the merge is also run with
+    ``--no-overwrite-ignore``).  A path counts only when the target changes it,
+    ``HEAD`` does not track it and the working tree holds it, which keeps the
+    proof independent of status output shapes.
+    """
+    if not changed_paths:
+        return ()
+    tracked_proc = git.exec("ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if tracked_proc.returncode != 0:
+        detail = tracked_proc.stderr.strip() or f"exit {tracked_proc.returncode}"
+        raise SelfDeployError(f"could not list the tracked paths at HEAD: {detail}")
+    tracked = set(tracked_proc.stdout.split("\0"))
+    collisions: set[str] = set()
+    for path in changed_paths:
+        if not path or path in tracked:
+            continue
+        if not os.path.lexists(str(pathlib.Path(repo) / path)):
+            continue
+        probe = git.exec("check-ignore", "--quiet", "--", path)
+        # 0 is "ignored", 1 is "not ignored"; anything else cannot be proven,
+        # so it counts as ignored and the refusal wins.
+        if probe.returncode != 1:
+            collisions.add(path)
+    return tuple(sorted(collisions))
 
 
 def _matches_prefix(path: str, prefixes: Sequence[str]) -> bool:
@@ -457,6 +495,22 @@ def validate_preconditions(
             "the captured patch records only the tracked deletion, so a rollback's "
             "`git reset --hard` would delete that content. Move it out of the checkout first",
             {"paths": obstructed},
+        )
+
+    if facts.ignored_collisions:
+        shown = ", ".join(facts.ignored_collisions[:5])
+        more = (
+            f" (+{len(facts.ignored_collisions) - 5} more)"
+            if len(facts.ignored_collisions) > 5
+            else ""
+        )
+        raise Refusal(
+            "ignored_would_be_overwritten",
+            f"the fast-forward would overwrite locally ignored file(s): {shown}{more}; "
+            "`git status` hides ignored files and `git merge` overwrites them, so the "
+            "operator's contents would be lost before the gate even runs. Move them out "
+            "of the checkout first",
+            {"paths": list(facts.ignored_collisions)},
         )
 
     if facts.staged_paths:
@@ -797,6 +851,18 @@ def build_health_argv(repo: pathlib.Path, python: str, unit: str) -> list[str]:
 
 def build_restart_argv(unit: str) -> list[str]:
     return ["sudo", "-n", "systemctl", "restart", unit]
+
+
+def build_merge_argv(target: str) -> list[str]:
+    """The fast-forward, with ignored files protected from silent overwrite.
+
+    ``git merge`` overwrites a locally ignored file when the target starts
+    tracking it (``--overwrite-ignore`` is the default) and ``git status``
+    cannot warn about it; the explicit flag turns that into a failed merge.
+    :func:`validate_preconditions` refuses the same shape before any mutation,
+    so this is the guarantee rather than the first line of defence.
+    """
+    return ["merge", "--ff-only", "--no-overwrite-ignore", target]
 
 
 def _open_private_temp(path: pathlib.Path) -> TextIO:
@@ -1255,7 +1321,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             raise
         store.update(plan.run_id, local_delta={"path": str(plan.patch_path), "bytes": delta_bytes})
 
-        fast_forward = Git(repo, run).exec("merge", "--ff-only", plan.target)
+        fast_forward = Git(repo, run).exec(*build_merge_argv(plan.target))
         head_after = Git(repo, run).exec("rev-parse", "HEAD")
         head_value = head_after.stdout.strip() if head_after.returncode == 0 else ""
         if fast_forward.returncode != 0 or head_value != plan.target:
