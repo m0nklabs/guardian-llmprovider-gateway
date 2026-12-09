@@ -284,6 +284,13 @@ Rules:
   `config/guardian.keys.yaml` -> `<token>.metadata.scopes: [client, operator]`.
   `admin` implies `operator`, `client` and `capture-export`; `operator` implies
   `client`; `capture-export` implies nothing else.
+- Least-privilege end state (2026-12-09): the dashboard's read-only GETs
+  (`/api/stats`, `/api/keys`, `/api/cloud/catalog`, `/api/benchmark`) need
+  `operator`; the mutating routes it drives (`POST /api/keys`,
+  `POST /api/cloud/catalog/refresh`, `POST /api/config/reload`, the benchmark
+  controls) stay `admin`. The enforced route -> scope table is
+  `docs/decisions/G1-01-privilege-scopes.md` §3, pinned in code by
+  `app/proxy/scopes.py:ROUTE_SCOPES`.
 - **Absent/unparseable value enforces immediately** (fail-closed): a missing
   section, a typo'd timestamp or a non-ISO value never re-opens the permissive
   window. The same applies to an absent `auth` section.
@@ -293,10 +300,11 @@ Rules:
 - Moving the timestamp is itself an `admin` operation (it widens or narrows every
   legacy key's privilege), so it is not part of the `client`-reachable surface.
 - Shipped default rationale: two weeks after the decision record, so the
-  operator can scope the existing named keys (dashboard, monitoring, lifecycle
-  scripts, export tooling) without an unattended break. Change the date in place
-  when the migration is scheduled; the value is documented in the file's own
-  comments as well.
+  operator can scope the existing named keys (dashboard read-only `[operator]`,
+  dashboard controls and key minting `[admin]`, monitoring, lifecycle scripts,
+  export tooling) without an unattended break. Change the date in place when the
+  migration is scheduled; the value is documented in the file's own comments as
+  well.
 
 ## 10. `admission` — bounded ingress (G1-03, 2026-10-28)
 
