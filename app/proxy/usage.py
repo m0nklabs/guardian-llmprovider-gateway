@@ -50,6 +50,11 @@ LIVE_ROW_MAX_AGE_S = 7200.0
 #: request; ``live_eligible`` marks the difference for the dashboard.
 UNAUTHENTICATED_CLIENT_ID = "unauthenticated"
 
+#: Phases in which a request can actually be producing stream output. A row
+#: whose phase is ``queued`` has not started streaming yet, so silence says
+#: nothing about it and the absolute age bound applies instead.
+_STREAMING_PHASES = frozenset({"running", "handling", "cancelling"})
+
 ATTRIBUTION_FIELDS = (
     "project_prefix",
     "key_prefix",
@@ -579,12 +584,19 @@ class ApiUsageTracker:
     def _live_row_is_stale(self, row: dict[str, Any], now: float) -> bool:
         """Return whether *row* is old enough that it cannot still be live.
 
-        See :data:`LIVE_ROW_MAX_SILENCE_S` / :data:`LIVE_ROW_MAX_AGE_S` for the
-        two bounds and why neither can cut a request that is still running.
+        The silence bound only judges a row that is actually streaming: a
+        request still waiting in the queue produces no SSE traffic at all (the
+        flag is set after the queue grants the slot), and judging it on silence
+        would drop a row that is legitimately waiting. Such a row keeps the
+        absolute age bound, so nothing is unbounded — only bounded more slowly.
+        See :data:`LIVE_ROW_MAX_SILENCE_S` / :data:`LIVE_ROW_MAX_AGE_S`.
         """
         started_at = _safe_float(row.get("started_at", now)) or now
         last_update_at = _safe_float(row.get("last_update_at", started_at)) or started_at
-        if bool(row.get("streamed")):
+        is_streaming_now = bool(row.get("streamed")) and str(
+            row.get("phase") or ""
+        ) in _STREAMING_PHASES
+        if is_streaming_now:
             return (now - max(last_update_at, started_at)) > self._live_row_silence_s
         return (now - started_at) > self._live_row_max_age_s
 

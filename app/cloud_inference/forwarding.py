@@ -1654,6 +1654,20 @@ async def forward_to_cloud_provider(
                         duration_ms=(time.monotonic() - cloud_capture_start_time) * 1000 if cloud_capture_start_time else None,
                     )
 
+    async def _release_cloud_stream_ownership(status_code: int) -> None:
+        """Finish the row and close the upstream legs of an abandoned body.
+
+        The generator's ``finally`` is the normal path; this covers a response
+        that is closed before its first iteration, where that ``finally`` never
+        runs and the upstream stream and its client would stay open.
+        """
+        # Sync first: a re-entrant cancellation can cut the awaits below.
+        _finish_live_request_usage(request, status_code=status_code)
+        with suppress(asyncio.CancelledError, Exception):
+            await resp.aclose()
+        with suppress(asyncio.CancelledError, Exception):
+            await stream_response_client.aclose()
+
     return OwnedStreamingResponse(
         StreamingResponse(
             cloud_stream(),
@@ -1664,7 +1678,5 @@ async def forward_to_cloud_provider(
                 **debug_headers,
             },
         ),
-        on_close=lambda status_code: _finish_live_request_usage(
-            request, status_code=status_code
-        ),
+        on_close=_release_cloud_stream_ownership,
     )

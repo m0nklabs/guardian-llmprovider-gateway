@@ -1184,18 +1184,24 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         await client.aclose()
                     await _stop_background_task(disconnect_task)
 
-            def _release_stream_ownership(status_code: int) -> None:
+            async def _release_stream_ownership(status_code: int) -> None:
                 """Release everything the stream owned, whichever exit ran.
 
                 The generator's ``finally`` is the normal path; this runs when
-                the body ends or is abandoned, and covers the one case the
-                generator cannot: a response that is closed before its first
-                iteration. Every step is idempotent, so the two paths cannot
-                double-count or double-release.
+                the body ends or is abandoned, and covers what the generator
+                cannot: a response that is closed before its first iteration
+                never runs its ``finally`` at all. Every step is idempotent, so
+                the two paths cannot double-count or double-release.
                 """
+                # Sync first: a re-entrant cancellation can cut any await
+                # below, and these are the steps that must have happened.
                 _finish_live_request_usage(request, status_code=status_code)
                 _slot.release()
                 _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
+                # Then the upstream resources the generator would have closed
+                # had it started.
+                await _close_stream_resources(resp, client)
+                await _stop_background_task(disconnect_task)
 
             queue_wait_ms = _inference_queue.get_queue_wait_ms(request_id)
             response = OwnedStreamingResponse(

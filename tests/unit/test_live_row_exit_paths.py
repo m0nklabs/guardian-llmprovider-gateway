@@ -136,6 +136,7 @@ class _BackendClient:
         # ``transport``/``kwargs`` come from guarded_async_client's own call.
         self._response = response
         self._on_send = on_send
+        self.closed = False
 
     async def __aenter__(self):
         return self
@@ -152,7 +153,7 @@ class _BackendClient:
         return self._response
 
     async def aclose(self) -> None:
-        return None
+        self.closed = True
 
 
 def _sse_generator(*lines: str):
@@ -625,6 +626,13 @@ async def test_response_cut_before_its_first_chunk_still_frees_the_slot(live_tra
     queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
     request = _request(stream=True)
     gateway_usage.start_live_request_usage(request)
+    upstream = _UpstreamStream()
+    backend_clients: list[_BackendClient] = []
+
+    def backend_factory(**kwargs):
+        client = _BackendClient(response=upstream, **kwargs)
+        backend_clients.append(client)
+        return client
 
     async def send(_message):
         raise ConnectionResetError("client vanished before the body started")
@@ -633,9 +641,7 @@ async def test_response_cut_before_its_first_chunk_still_frees_the_slot(live_tra
         await asyncio.Event().wait()
 
     with ExitStack() as stack:
-        for patch_cm in _routing_patches(
-            live_tracker, queue, partial(_BackendClient, response=_UpstreamStream())
-        ):
+        for patch_cm in _routing_patches(live_tracker, queue, backend_factory):
             stack.enter_context(patch_cm)
         response = await _open_local_stream(stack, request)
         assert queue.active_count == 1
@@ -645,6 +651,10 @@ async def test_response_cut_before_its_first_chunk_still_frees_the_slot(live_tra
 
     assert _rows(live_tracker) == []
     assert queue.active_count == 0, "a body that never started kept the queue slot"
+    assert upstream.closed, "the unstarted body left the upstream stream open"
+    assert backend_clients and all(client.closed for client in backend_clients), (
+        "the unstarted body left its backend client open"
+    )
 
 
 # ── Age bound: the last line of defence ───────────────────────────────
@@ -742,6 +752,28 @@ def test_unauthenticated_row_is_not_eligible_to_be_the_live_request(live_tracker
     assert row["live_eligible"] is False
     # Freshness is published so a client can prefer the row that is moving.
     assert "since_update_ms" in row
+
+def test_queued_row_is_not_judged_on_stream_silence(frozen_tracker):
+    """A request still waiting in the queue produces no SSE traffic at all.
+
+    The streamed flag is set after the queue grants the slot, so a row that is
+    still ``queued`` must be judged on the absolute age bound — the queue wait
+    budget (1800 s) is far longer than the stream silence bound.
+    """
+    tracker, clock = frozen_tracker
+    request = _request(stream=True)
+    gateway_usage.start_live_request_usage(request)
+    # The state a reordered route would produce: the streamed intent is known
+    # before the queue grants the slot, so there is no SSE traffic to judge.
+    gateway_usage.set_request_usage_metadata(request, streamed=True)
+    gateway_usage.update_live_request_usage(request, phase="queued", queue_request_id="q-1")
+
+    clock.now += usage_module.LIVE_ROW_MAX_SILENCE_S + 1.0
+    assert len(_rows(tracker)) == 1, "a queued request was dropped as a silent stream"
+
+    clock.now += usage_module.LIVE_ROW_MAX_AGE_S
+    assert _rows(tracker) == [], "the absolute bound no longer applies to a queued row"
+
 
 # ── Dashboard selection (source contract, no JS runner) ───────────────
 

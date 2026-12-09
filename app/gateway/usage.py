@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import inspect
 import math
 import time
 import uuid
@@ -398,7 +399,9 @@ async def _close_owned_body(response, on_close, status_code: int) -> None:
     finally:
         if on_close is not None:
             try:
-                on_close(status_code)
+                pending = on_close(status_code)
+                if inspect.isawaitable(pending):
+                    await pending
             except Exception:  # pragma: no cover - must not mask the exit
                 pass
 
@@ -444,7 +447,9 @@ class OwnedStreamingResponse(StreamingResponse):
 
     ``on_close`` runs once the body is done (or abandoned) with the status the
     request should be recorded under: the response's own, or
-    ``CLIENT_CLOSED_STATUS_CODE`` when a cancellation was the reason.
+    ``CLIENT_CLOSED_STATUS_CODE`` when a cancellation was the reason. It may be
+    sync or async; an async callback lets the owner release the upstream
+    resources of a body that never started.
     """
 
     def __init__(self, response: StreamingResponse, on_close=None) -> None:
