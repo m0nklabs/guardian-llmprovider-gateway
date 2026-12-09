@@ -556,10 +556,14 @@ def test_build_falls_back_to_first_local(monkeypatch: pytest.MonkeyPatch) -> Non
 
     asyncio.run(client.close())
 
-async def test_client_timeout_hot_reloadable_from_config(monkeypatch):
-    """Per-request daemon timeouts come from the live ``caretaker`` config
-    section (F5 follow-up): the /ensure call uses the configured timeout, not
-    only the constructor default — POST /api/config/reload retunes it."""
+async def test_control_timeout_hot_reloadable_from_config(monkeypatch):
+    """Per-request CONTROL timeouts come from the live ``caretaker`` section.
+
+    The poll windows and the control budget retune through
+    ``POST /api/config/reload`` instead of a restart.  This covers the control
+    surface (status/unload/release); the ACTIVATION call has its own budget since
+    guardian#192 — see ``tests/unit/test_activation_deadline.py``.
+    """
     import httpx
 
     from app.config_loader import CONFIG, load_caretaker_runtime_config
@@ -573,24 +577,18 @@ async def test_client_timeout_hot_reloadable_from_config(monkeypatch):
 
     def handler(req: httpx.Request) -> httpx.Response:
         captured["url"] = str(req.url)
-        return _ok({"ok": True, "loaded_model": "m", "needs_reload": False})
+        captured["timeout"] = req.extensions.get("timeout")
+        return _ok({"ok": True})
 
     # Constructor timeout distinct from every other value in this test, so
     # the constructor-fallback assertion below cannot pass "for the wrong
     # reason" (the config built-in default is 5.0, the patched value 9.0).
     client = _make_client(handler, timeout=3.0)
-    called_with: dict = {}
 
-    real_post = client._client.post
-
-    async def _spy_post(url: str, **kwargs):
-        called_with["timeout"] = kwargs.get("timeout")
-        return await real_post(url, **kwargs)
-
-    client._client.post = _spy_post
-    result = await client.ensure("m")
+    result = await client.status()
     assert result["ok"] is True
-    assert called_with["timeout"] == httpx.Timeout(9.0)
+    assert captured["url"].endswith("/status")
+    assert captured["timeout"]["read"] == 9.0
     # Fallback 1: section removed -> the accessor returns the built-in
     # default (5.0), NOT the constructor timeout — proves the config default
     # path works while the section exists but is empty.

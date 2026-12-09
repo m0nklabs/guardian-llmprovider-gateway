@@ -14,6 +14,17 @@ Decision logic:
 - ``CaretakerClient`` built and reachable → ``POST /ensure``; on 200 the
   manager state is mirrored via ``mark_loaded_by_caretaker`` and the result is
   ``"remote"``.
+- ACTIVATION DEADLINE (#192): the ensure (and, when a start conflict licenses
+  it, the swap that follows) is one bounded WAIT, not a probe.  Caretaker holds
+  ``/<engine>/ensure`` open until the engine is ready — measured cold starts
+  here are 50 s (loop profile) and ~64 s (MTP profile) — so it is measured
+  against ``caretaker.activation_deadline_seconds`` (180 s default) and never
+  against the 5 s control timeout.  The request waits; there is no
+  client-visible retry loop.  When the deadline passes the raise is
+  :class:`ModelActivationTimeout`, typed and naming the measured elapsed time,
+  so the 503 it becomes carries a diagnosis.  A typed refusal (crash, VRAM
+  limit, start conflict, wrong engine) is not slowed down by this: ``wait_for``
+  re-raises it the moment it arrives.
 - SWITCHES (``pre_switch_save=True``) restore the target's session context
   only when the daemon reports ``fresh_load`` (observed via
   ``CaretakerClient.supports_fresh_load``, re-validated on every /ensure
@@ -101,6 +112,7 @@ from app.gateway.caretaker_client import (
     CaretakerModelNotFound,
     CaretakerUnavailable,
     CaretakerVramExceeded,
+    activation_deadline_seconds,
 )
 from app.log_safety import clean_log_value
 
@@ -141,6 +153,43 @@ class EngineSwapError(ModelLoadError):
         self.engine = engine
         self.model = model
         self.released = released
+
+
+class ModelActivationTimeout(ModelLoadError):
+    """The engine did not become ready inside the activation deadline.
+
+    The one case where waiting is the wrong answer: the request held for the
+    whole budget (``caretaker.activation_deadline_seconds``) and the engine is
+    still not ready.  It says so — the model, the engine, the route that was
+    called, the deadline that bounded it and the MEASURED elapsed seconds — so
+    the client's 503 carries a diagnosis instead of a bare "did not load".
+
+    A :class:`ModelLoadError` subclass on purpose: every existing hotpath handler
+    (``except ModelLoadError`` → the ``503 model_switch_failed`` detail, crash
+    recording) keeps working untouched, while the condition stays distinguishable
+    from a load that failed, a refusal and an unreachable daemon.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        engine: str | None,
+        route: str,
+        deadline_seconds: float,
+        elapsed_seconds: float,
+    ) -> None:
+        engine_name = engine or "llama"
+        super().__init__(
+            f"Engine '{engine_name}' did not become ready in time for model "
+            f"'{model}': waited {elapsed_seconds:.1f}s of a "
+            f"{deadline_seconds:.1f}s activation deadline on caretaker {route}"
+        )
+        self.model = model
+        self.engine = engine
+        self.route = route
+        self.deadline_seconds = deadline_seconds
+        self.elapsed_seconds = elapsed_seconds
 
 
 # ── engine-swap bookkeeping ──────────────────────────────────────────
@@ -920,15 +969,17 @@ async def _swap_engine(
     caller runs :func:`_complete_remote` on the returned result), so identity and
     vision validation are not duplicated here.
 
-    The retried ensure is a COLD start (the engine was just released), and the
-    caretaker client timeout (``caretaker.client_timeout_seconds``, 5 s by
-    default) can be shorter than that. A retry that outlives it fails closed with
-    ``stage="ensure"`` — never a success claim the gateway cannot verify — while
-    the daemon's in-flight start keeps running, so the next ensure finds the
-    requested model warm and adopts it (this exit advances the generation like any
-    other, so a waiter that observed the same conflict re-ensures instead of
-    releasing the start in flight). Closing that window is the readiness work
-    tracked in #192, deliberately not changed here.
+    The retried ensure is a COLD start (the engine was just released), so it is
+    measured against the ACTIVATION deadline (``caretaker.
+    activation_deadline_seconds``, #192) and not against the 5 s control timeout:
+    caretaker holds the call open until the engine is ready, and a cold profile
+    takes 50-64 s on this host. A retry that still outlives the deadline fails
+    closed with ``stage="ensure"`` — never a success claim the gateway cannot
+    verify — and the caller raises :class:`ModelActivationTimeout` with the
+    measured wait. The daemon's own start keeps running server-side, so the next
+    ensure finds the requested model warm and adopts it (this exit advances the
+    generation like any other, so a waiter that observed the same conflict
+    re-ensures instead of releasing the start in flight).
     """
     key = _swap_key(engine)
     engine_label = clean_log_value(key)
@@ -1155,6 +1206,17 @@ async def ensure_backend(
     through the same :func:`_complete_remote` validation as a normal ensure.
     Every other rejection keeps the typed, non-destructive behaviour below, so an
     unrelated 4xx/5xx can never unload a warm engine.
+
+    The whole activation attempt — the ensure and that swap — runs under ONE
+    deadline (``caretaker.activation_deadline_seconds``, #192), because both are
+    the same request waiting for the same engine to become ready.  A cold start
+    is a known, bounded operation (50-64 s measured here) and the request WAITS
+    for it instead of being failed fast and retried by the client; when the
+    deadline passes the raise is :class:`ModelActivationTimeout`, which names the
+    elapsed seconds.  Concurrent requests for one target do not each start an
+    activation: the caller holds its model-switch lock and re-reads the current
+    model under it, so a waiter finds nothing to do once the winner stamped the
+    loaded model.
     """
     if engine is None:
         engine = _activation_engine(model)
@@ -1229,25 +1291,69 @@ async def ensure_backend(
     # request is serving or starting.
     swap_observed_generation = _swap_generations.get(_swap_key(engine), 0)
 
+    async def _activate() -> dict:
+        """One activation attempt: the ensure, and the swap a conflict licenses.
+
+        Both halves are inside the deadline because both are the same request
+        waiting for the same engine to become ready — a swap's retried ensure is
+        a COLD start (the engine was just released) and must be covered by the
+        activation budget, not by the control timeout.
+        """
+        try:
+            return await _ensure_with_retry(
+                model,
+                engine=engine,
+                enable_vision=enable_vision,
+                context_hint=context_hint,
+            )
+        except CaretakerEngineStartConflict as conflict:
+            # The engine surface's own refusal ("release, then ensure"). This is
+            # the ONLY rejection that may unload the engine: it says the model is
+            # right and the warm profile is the obstacle. Everything else stays
+            # typed.
+            return await _swap_engine(
+                model,
+                engine=engine,
+                conflict=conflict,
+                observed_generation=swap_observed_generation,
+                enable_vision=enable_vision,
+                context_hint=context_hint,
+            )
+
+    # The activation deadline (#192).  A cold start is a known, bounded operation
+    # — caretaker holds the ensure request open until the engine is ready, so its
+    # response time IS the cold-start duration (measured here: 50 s loop profile,
+    # ~64 s MTP profile).  Bounding that by the 5 s control timeout made every
+    # cold start a transport timeout the gateway reported as a 503, which the
+    # client could only get past by retrying until the engine happened to be warm.
+    #
+    # Holding the request is the fix, and this is the bound on it: the wait is
+    # one deadline, never a client-visible retry loop.  A typed refusal (crash,
+    # VRAM limit, start conflict, wrong engine) still raises immediately and is
+    # NOT retried until the deadline — only the wait itself is bounded, because
+    # `wait_for` re-raises whatever the attempt raised.
+    deadline_seconds = activation_deadline_seconds()
+    activation_started = time.monotonic()
     try:
-        result = await _ensure_with_retry(
-            model,
-            engine=engine,
-            enable_vision=enable_vision,
-            context_hint=context_hint,
+        result = await asyncio.wait_for(_activate(), timeout=deadline_seconds)
+    except TimeoutError:
+        elapsed_seconds = time.monotonic() - activation_started
+        logger.error(
+            "ACTIVATION_DEADLINE_EXCEEDED engine=%s model=%s route=%s "
+            "deadline=%.1fs elapsed=%.1fs — the engine did not become ready in time",
+            clean_log_value(_swap_key(engine)),
+            clean_log_value(model),
+            route,
+            deadline_seconds,
+            elapsed_seconds,
         )
-    except CaretakerEngineStartConflict as conflict:
-        # The engine surface's own refusal ("release, then ensure"). This is the
-        # ONLY rejection that may unload the engine: it says the model is right
-        # and the warm profile is the obstacle. Everything else stays typed.
-        result = await _swap_engine(
-            model,
+        raise ModelActivationTimeout(
+            model=model,
             engine=engine,
-            conflict=conflict,
-            observed_generation=swap_observed_generation,
-            enable_vision=enable_vision,
-            context_hint=context_hint,
-        )
+            route=route,
+            deadline_seconds=deadline_seconds,
+            elapsed_seconds=elapsed_seconds,
+        ) from None
     except CaretakerUnavailable as exc:
         if not _llama_engine(engine):
             # A non-llama engine has no local lifecycle at all, so the
