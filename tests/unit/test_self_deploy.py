@@ -608,6 +608,87 @@ def test_run_fast_forwards_gates_and_schedules_the_detached_unit(tmp_path, capsy
     assert "SCHEDULED" in output and "Plan (nothing has changed yet)" in output
 
 
+def _modes_during_fsync(monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path) -> list:
+    """Every mode *directory* holds at each ``os.fsync`` the writer performs.
+
+    ``os.fsync`` runs after the content is written and before the mode is
+    tightened, so this observes exactly the window a concurrent user could read.
+    """
+    seen: list[tuple[str, int]] = []
+    real_fsync = os.fsync
+
+    def spy(descriptor):
+        for entry in directory.iterdir():
+            seen.append((entry.name, stat.S_IMODE(entry.stat().st_mode)))
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(tool.os, "fsync", spy)
+    return seen
+
+
+def _modes_before_chmod(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Modes of each path at the moment the tool tightens it."""
+    seen: list[tuple[str, int]] = []
+    real_chmod = os.chmod
+
+    def spy(path, mode, *args, **kwargs):
+        target = pathlib.Path(path)
+        try:
+            seen.append((target.name, stat.S_IMODE(target.stat().st_mode)))
+        except OSError:
+            pass
+        return real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(tool.os, "chmod", spy)
+    return seen
+
+
+@pytest.mark.parametrize("name", ["local-delta-x.patch", "gate-x.log"])
+def test_private_files_never_exist_with_the_umask_mode(tmp_path, monkeypatch, name):
+    """Under umask 022 a plain ``open()`` leaves the capture 0644 before the chmod."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    seen = _modes_during_fsync(monkeypatch, shared)
+    previous = os.umask(0o022)
+    try:
+        tool._write_private(shared / name, "config: operator secret\n")
+    finally:
+        os.umask(previous)
+
+    assert seen, "the write never reached fsync"
+    assert all(mode == 0o600 for _entry, mode in seen), seen
+    assert stat.S_IMODE((shared / name).stat().st_mode) == 0o600
+
+
+def test_state_file_never_exists_with_the_umask_mode(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    store = tool.StateStore(shared / "state.json")
+    seen = _modes_during_fsync(monkeypatch, shared)
+    previous = os.umask(0o022)
+    try:
+        store.save({"schema": 1, "runs": [{"run_id": "run-1", "status": "planned"}]})
+    finally:
+        os.umask(previous)
+
+    assert seen and all(mode == 0o600 for _entry, mode in seen), seen
+    assert stat.S_IMODE((shared / "state.json").stat().st_mode) == 0o600
+
+
+def test_the_state_directory_is_created_private_not_tightened_later(tmp_path, monkeypatch):
+    state_directory = tmp_path / "fresh" / "self-deploy"
+    store = tool.StateStore(state_directory / "state.json")
+    seen = _modes_before_chmod(monkeypatch)
+    previous = os.umask(0o022)
+    try:
+        store.ensure_directory()
+    finally:
+        os.umask(previous)
+
+    assert stat.S_IMODE(state_directory.stat().st_mode) == 0o700
+    assert seen and all(mode == 0o700 for _entry, mode in seen), seen
+
+
 def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, capsys):
     deployment = make_deployment(tmp_path)
     world = FakeWorld(deployment, gate_rc=1)

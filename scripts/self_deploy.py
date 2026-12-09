@@ -67,7 +67,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence, TextIO
 
 #: The systemd unit that runs the deployed checkout.
 DEFAULT_UNIT = "guardian-llmprovider-gateway"
@@ -799,6 +799,32 @@ def build_restart_argv(unit: str) -> list[str]:
     return ["sudo", "-n", "systemctl", "restart", unit]
 
 
+def _open_private_temp(path: pathlib.Path) -> TextIO:
+    """Create *path* exclusively with mode 0600 before any content is written.
+
+    ``path.open("w")`` inherits the umask, so under ``022`` a captured delta or
+    gate log exists as 0644 until the later ``chmod``; an interruption in that
+    window leaves the operator's configuration readable by every user.  Creating
+    the file exclusively also refuses to follow a pre-existing symlink.
+    """
+    path = pathlib.Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    for _attempt in range(3):
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except FileExistsError:
+            # A crashed run can leave the fixed temporary name behind.  Unlinking
+            # removes that name (a symlink is not followed) and the next attempt
+            # creates a fresh 0600 file.
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            continue
+        return os.fdopen(descriptor, "w", encoding="utf-8")
+    raise SelfDeployError(f"cannot create a private temporary file at {path}")
+
+
 # ── State store ───────────────────────────────────────────────────────
 
 
@@ -812,7 +838,9 @@ class StateStore:
     def ensure_directory(self) -> None:
         if self.directory.exists():
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # The mode is set at creation, not tightened afterwards: under umask 022
+        # a later chmod leaves a window where the state and its captures are 0755.
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.directory, 0o700)
 
     def load(self) -> dict:
@@ -837,12 +865,11 @@ class StateStore:
         if isinstance(runs, list) and len(runs) > HISTORY_LIMIT:
             del runs[: len(runs) - HISTORY_LIMIT]
         temporary = self.path.with_name(self.path.name + ".tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
+        with _open_private_temp(temporary) as handle:
             json.dump(document, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
         os.replace(temporary, self.path)
         _fsync_directory(self.directory)
 
@@ -921,15 +948,14 @@ def _fsync_directory(directory: pathlib.Path) -> None:
 def _write_private(path: pathlib.Path, text: str) -> None:
     """Write a 0600 file atomically; state and gate logs may contain local config."""
     path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
+    with _open_private_temp(temporary) as handle:
         handle.write(text)
         if text and not text.endswith("\n"):
             handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.chmod(temporary, 0o600)
     os.replace(temporary, path)
     _fsync_directory(path.parent)
 
