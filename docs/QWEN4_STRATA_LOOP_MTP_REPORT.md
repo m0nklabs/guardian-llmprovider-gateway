@@ -152,12 +152,22 @@ strata generate: loop adapter loaded (T=2 core=[12,28) coda=12 hooks=56 mode=dua
 ```
 
 It names the pass count, the core range, the mode and the hook count, so it proves the adapter is
-loaded rather than inferred. VRAM is a weak proxy and easy to misread: the same physical figure is
-`24,554` in MiB (what `nvidia-smi` prints) and `23.98` in GiB, so a reader who mixes the two units in
-one sentence is already off by a factor of 1024. Separately, treating the binary prefix as decimal
-(1000 instead of 1024) is a 2.4% error, which is the same order as the ~4% difference between a
-drafter-on and a drafter-off start — close enough that memory alone cannot decide which one ran.
-Report memory in MiB as an observation and gate on the marker plus the argv.
+loaded rather than inferred.
+
+**VRAM is a weak proxy, and the first version of this paragraph got the units wrong — the review was
+right to flag it.** The original sentence compared MiB with GiB and quoted a 2.4% difference. Two
+different mistakes were folded into one claim:
+
+| comparison | factor | error |
+|---|---|---|
+| MiB → GiB (same quantity, other unit) | 1/1024 | a factor, not a percentage |
+| 1024 vs 1000 (the kilo step alone) | 1.024 | 2.4% |
+| **MiB vs MB (2^20 vs 10^6)** | **1.048576** | **4.86%** |
+
+The figure that matters here is the last one: `nvidia-smi` prints **MiB**, and a reader who takes it as
+MB is 4.86% off. That is larger than the ~4% difference between a drafter-on and a drafter-off start,
+so memory alone cannot tell the two apart. Report memory in MiB (the unit the tool prints) as an
+observation, and gate on the marker plus the argv.
 
 Assert on presence, never on the argument count. A count tells you that something is missing, not
 *what*: 27 instead of 33 arguments could mean the Loop flags are absent, that `--layer-split auto`
