@@ -338,6 +338,20 @@ async def test_cancellation_group_from_the_middleware_removes_the_live_row(live_
     assert [row["status_code"] for row in _recent(live_tracker)] == [499]
 
 
+async def test_client_that_vanished_before_the_response_is_not_a_server_error(live_tracker):
+    """A dropped connection at the middleware is a client close, not a 500."""
+    request = _request(stream=False)
+
+    async def call_next(_request):
+        raise ConnectionResetError("client vanished")
+
+    with pytest.raises(ConnectionResetError):
+        await gateway_usage.track_api_usage(request, call_next)
+
+    assert _rows(live_tracker) == []
+    assert [row["status_code"] for row in _recent(live_tracker)] == [499]
+
+
 async def test_unexpected_exception_removes_the_live_row(live_tracker):
     request = _request(stream=False)
 

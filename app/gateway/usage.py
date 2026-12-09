@@ -331,9 +331,10 @@ async def track_api_usage(request: Request, call_next):
         try:
             response = await call_next(request)
         except BaseException as exc:
-            cancellation_status = _cancellation_status_code(exc)
-            if cancellation_status is not None:
-                status_code = cancellation_status
+            # A client that vanished before the response existed is not a
+            # server error: cancellation, OSError and ClientDisconnect all
+            # record as a client close (guardian#200).
+            status_code = _exit_status_code(exc, status_code)
             raise
         # ``call_next`` always hands back Starlette's internal
         # ``_StreamingResponse``, which subclasses ``Response`` — not
