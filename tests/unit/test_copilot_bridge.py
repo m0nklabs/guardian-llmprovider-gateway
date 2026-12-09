@@ -1,4 +1,5 @@
 """Dynamic catalog discovery, protocol selection and boundary tests."""
+import json
 from unittest.mock import AsyncMock
 
 import time
@@ -144,3 +145,167 @@ def test_settings_validate_nondefault_and_invalid(tmp_path, monkeypatch):
     p.write_text(p.read_text() + "timeout_seconds: -1\n")
     with pytest.raises(ValueError):
         Settings.load(p)
+
+
+# ---------------------------------------------------------------------------
+# A rejected parameter must be diagnosable on every carrier, while genuinely
+# unavailable models keep their existing error shape.
+# ---------------------------------------------------------------------------
+
+TEMPERATURE_MESSAGE = (
+    "litellm.UnsupportedParamsError: gpt-6.1-sol doesn't support temperature=0 while "
+    "reasoning is active. Only temperature=1 is supported unless reasoning.effort resolves "
+    "to 'none'. To drop unsupported params set `litellm.drop_params = True`"
+)
+
+
+class UnsupportedParamsError(Exception):
+    """Stand-in for litellm.exceptions.UnsupportedParamsError."""
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def mounted_app(completion, endpoints=None):
+    upstream = httpx.AsyncClient()
+    app = create_app(SETTINGS, upstream, completion, AsyncMock())
+    model = normalize_model(entry(endpoints=endpoints))
+    app.state.catalog.models = {model["id"]: model}
+    app.state.catalog.last_success = time.time()
+    app.state.catalog._last_success_monotonic = time.monotonic()
+    return app, upstream
+
+
+def chat_body(**extra):
+    return {"model": "anthropic/new-opus", "messages": [{"role": "user", "content": "Hi"}], **extra}
+
+
+@pytest.mark.asyncio
+async def test_parameter_rejection_names_parameter_and_supported_value():
+    completion = AsyncMock(side_effect=UnsupportedParamsError(TEMPERATURE_MESSAGE))
+    app, upstream = mounted_app(completion)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(temperature=0),
+                                  headers={"Authorization": "Bearer client-secret"})
+    finally:
+        await upstream.aclose()
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert error["code"] == "unsupported_parameter"
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "temperature"
+    assert "temperature=1" in error["message"]
+    assert "litellm" not in str(r.text)
+    # The client's value reaches the SDK unchanged; nothing is rewritten or dropped.
+    assert completion.call_args.kwargs["temperature"] == 0
+
+
+@pytest.mark.asyncio
+async def test_parameter_rejection_is_named_when_streaming_was_requested():
+    completion = AsyncMock(side_effect=UnsupportedParamsError(TEMPERATURE_MESSAGE))
+    app, upstream = mounted_app(completion)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(temperature=0, stream=True),
+                                  headers={"Authorization": "Bearer client-secret"})
+    finally:
+        await upstream.aclose()
+    # The rejection happens before any SSE byte exists; same typed body.
+    assert r.status_code == 400
+    assert r.json()["error"]["param"] == "temperature"
+
+
+@pytest.mark.asyncio
+async def test_parameter_rejection_is_named_in_a_stream_error_frame():
+    class RejectingStream:
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            raise UnsupportedParamsError(TEMPERATURE_MESSAGE)
+        async def aclose(self):
+            pass
+
+    app, upstream = mounted_app(AsyncMock(return_value=RejectingStream()))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(temperature=0, stream=True),
+                                  headers={"Authorization": "Bearer client-secret"})
+    finally:
+        await upstream.aclose()
+    assert r.status_code == 200
+    frames = [line for line in r.text.splitlines() if line.startswith("data: ")]
+    errors = [json.loads(line[6:])["error"] for line in frames if '"error"' in line]
+    assert errors and errors[0]["code"] == "unsupported_parameter"
+    assert errors[0]["param"] == "temperature"
+    assert "temperature=1" in errors[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_model_and_upstream_errors_keep_their_shape():
+    app, upstream = mounted_app(AsyncMock())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            headers = {"Authorization": "Bearer client-secret"}
+            unknown = await client.post("/v1/chat/completions",
+                                        json=chat_body(model="anthropic/nonexistent"), headers=headers)
+            assert unknown.status_code == 404
+            assert unknown.json() == {"detail": "model_not_served"}
+
+    finally:
+        await upstream.aclose()
+
+    class UpstreamNotFound(Exception):
+        status_code = 404
+
+    app, upstream = mounted_app(AsyncMock(side_effect=UpstreamNotFound("no such model")))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(),
+                                  headers={"Authorization": "Bearer client-secret"})
+    finally:
+        await upstream.aclose()
+    assert r.status_code == 404
+    assert r.json()["error"] == {"message": "Copilot upstream rejected the request.",
+                                 "type": "invalid_request_error", "param": None,
+                                 "code": "upstream_request_rejected"}
+
+
+@pytest.mark.asyncio
+async def test_a_normal_request_is_untouched():
+    completion = AsyncMock(return_value=Reply())
+    app, upstream = mounted_app(completion)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(temperature=1),
+                                  headers={"Authorization": "Bearer client-secret"})
+    finally:
+        await upstream.aclose()
+    assert r.status_code == 200
+    assert r.json() == {"model": "upstream-model", "choices": []}
+    kwargs = completion.call_args.kwargs
+    assert kwargs["temperature"] == 1
+    assert kwargs["model"] == "openai/new-opus"
+    assert kwargs["max_retries"] == 0 and kwargs["num_retries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_field_is_named_and_client_keys_are_bounded():
+    app, upstream = mounted_app(AsyncMock(return_value=Reply()))
+    long_key = "x" * 200
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            headers = {"Authorization": "Bearer client-secret"}
+            top_k = await client.post("/v1/chat/completions", json=chat_body(top_k=5), headers=headers)
+            assert top_k.status_code == 400
+            assert top_k.json()["error"]["code"] == "unsupported_parameter"
+            assert top_k.json()["error"]["param"] == "top_k"
+            assert "top_k" in top_k.json()["error"]["message"]
+
+            odd = await client.post("/v1/chat/completions", json=chat_body(**{long_key: 1}), headers=headers)
+            assert odd.status_code == 400
+            assert odd.json()["error"]["param"] is None
+            assert long_key not in odd.json()["error"]["message"]
+    finally:
+        await upstream.aclose()
