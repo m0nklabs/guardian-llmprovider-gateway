@@ -392,6 +392,63 @@ def test_the_fast_forward_never_overwrites_ignored_files():
     ]
 
 
+NOPASSWD_LISTING = """\
+User flip may run the following commands on test-host:
+{body}
+"""
+
+
+def _nopasswd(body: str, command_argv: list[str]) -> bool:
+    return tool._nopasswd_covers(NOPASSWD_LISTING.format(body=body), command_argv)
+
+
+@pytest.mark.parametrize(
+    ("body", "command_argv", "expected"),
+    [
+        # A whole-command grant authorizes any argument list.
+        ("    (root) NOPASSWD: /usr/bin/systemd-run", ["systemd-run", "--unit=x"], True),
+        ("    (ALL : ALL) NOPASSWD: ALL", ["systemctl", "restart", UNIT], True),
+        # An argument-restricted grant must match the complete command we run.
+        (
+            f"    (root) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            True,
+        ),
+        (
+            "    (root) NOPASSWD: /usr/bin/systemctl restart other-unit",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        # ``systemctl status`` must never stand in for ``systemctl restart``.
+        (
+            f"    (root) NOPASSWD: /usr/bin/systemctl status {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        (
+            f"    (root) NOPASSWD: /usr/bin/systemd-run, /usr/bin/systemctl status {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        # A command that is not granted at all grants nothing.
+        ("    (root) NOPASSWD: /usr/bin/systemd-run", ["systemctl", "restart", UNIT], False),
+        # No NOPASSWD tag means a password (or a stale ticket) is required.
+        (f"    (root) /usr/bin/systemctl restart {UNIT}", ["systemctl", "restart", UNIT], False),
+        # Unprovable argument patterns (sudo's own wildcards, ``""``) fail closed.
+        ("    (root) NOPASSWD: /usr/bin/systemctl restart *", ["systemctl", "restart", UNIT], False),
+        ("    (root) NOPASSWD: /usr/bin/systemctl \"\"", ["systemctl", "restart", UNIT], False),
+        # A negated grant wins over a permissive one.
+        (
+            "    (root) NOPASSWD: ALL, !/usr/bin/systemctl",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+    ],
+)
+def test_nopasswd_matching_requires_the_complete_command(body, command_argv, expected):
+    assert _nopasswd(body, command_argv) is expected
+
+
 # ── Refusals: real git, faked systemd only ───────────────────────────
 
 
@@ -586,6 +643,76 @@ def test_refuses_passwordless_sudo_that_does_not_cover_the_restart(tmp_path, cap
     assert "systemctl" in error
     assert world.schedule_calls == []
 
+
+def _sudo_listing_world(deployment: Deployment, body: str) -> FakeWorld:
+    class Listing(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[:3] == ["sudo", "-n", "-l"]:
+                return tool.CommandResult(
+                    tuple(argv),
+                    0,
+                    "User flip may run the following commands on test-host:\n" + body,
+                    "",
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    return Listing(deployment)
+
+
+def test_refuses_a_passwordless_systemctl_status_grant_for_the_restart(tmp_path, capsys):
+    """``NOPASSWD: systemctl status`` must not authorize ``systemctl restart``.
+
+    The parser used to split arguments into separate tokens, so any NOPASSWD
+    clause naming ``/usr/bin/systemctl`` (even only for ``status``) covered the
+    restart; the worker then could not restart anything after advancing the tree.
+    """
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        "    (root) NOPASSWD: /usr/bin/systemd-run, "
+        f"/usr/bin/systemctl status {UNIT}\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
+def test_accepts_a_passwordless_grant_for_the_complete_restart_command(tmp_path):
+    """An argument-restricted rule counts when it names the exact command we run."""
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        "    (root) NOPASSWD: /usr/bin/systemd-run\n"
+        f"    (root) NOPASSWD: /usr/bin/systemctl restart {UNIT}\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_OK
+    assert len(world.schedule_calls) == 1
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+
+
+def test_refuses_a_complete_grant_that_names_a_different_unit(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        "    (root) NOPASSWD: /usr/bin/systemd-run\n"
+        "    (root) NOPASSWD: /usr/bin/systemctl restart some-other-unit\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert "REFUSED [sudo_password_required]" in capsys.readouterr().err
+    assert world.schedule_calls == []
 
 # ── The successful path and its rollback ─────────────────────────────
 

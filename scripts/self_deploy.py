@@ -644,34 +644,120 @@ def systemctl_show(prop: str, name: str, run: CommandRunner = run_command) -> st
 PASSWORDLESS_SUDO_COMMANDS = ("systemd-run", "systemctl")
 
 
-def _nopasswd_covers(listing: str, command: str) -> bool:
-    """Whether a ``sudo -n -l`` listing grants *command* without a password.
+def _sudo_arguments(argv: Sequence[str]) -> list[str]:
+    """The command ``sudo`` would run, from a ``sudo -n <command> ...`` argv."""
+    parts = [str(part) for part in argv]
+    return parts[2:] if parts[:2] == ["sudo", "-n"] else parts
 
-    ``sudo -n true`` only proves that this terminal's cached ticket works; the
-    transient unit runs without that terminal, so the policy itself is what
-    counts.  Output that cannot be parsed grants nothing: this fails closed.
-    """
-    granted_all = False
-    granted = False
-    denied = False
+
+def passwordless_sudo_requirements(plan: "DeployPlan") -> dict[str, tuple[str, ...]]:
+    """The complete commands the detached worker needs without a password."""
+    invocations = {
+        "systemd-run": build_transient_argv(plan),
+        "systemctl": build_restart_argv(plan.unit),
+    }
+    return {
+        command: tuple(_sudo_arguments(invocations[command]))
+        for command in PASSWORDLESS_SUDO_COMMANDS
+    }
+
+
+def _split_sudoers_specs(text: str) -> list[str]:
+    """Split a sudoers command list on the commas that separate specifications."""
+    specs: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for character in text:
+        if escaped:
+            current.append(character)
+            escaped = False
+        elif character == "\\":
+            current.append(character)
+            escaped = True
+        elif character == ",":
+            specs.append("".join(current))
+            current = []
+        else:
+            current.append(character)
+    specs.append("".join(current))
+    return [spec.strip() for spec in specs if spec.strip()]
+
+
+def _strip_runas(spec: str) -> str:
+    """Drop a leading ``(user : group)`` runas list from a specification."""
+    spec = spec.strip()
+    if spec.startswith("("):
+        closing = spec.find(")")
+        if closing != -1:
+            return spec[closing + 1 :].strip()
+    return spec
+
+
+def _nopasswd_specs(listing: str) -> Iterator[tuple[str, bool]]:
+    """Every ``(spec, negated)`` a ``sudo -n -l`` listing tags with ``NOPASSWD``."""
     for line in listing.replace("\\\n", " ").splitlines():
         if "NOPASSWD:" not in line:
             continue
         clause = line.split("NOPASSWD:", 1)[1]
-        for token in clause.replace(",", " ").split():
-            token = token.strip()
-            if not token:
-                continue
-            negated = token.startswith("!")
-            name = token.lstrip("!").rsplit("/", 1)[-1]
-            if name == command:
-                if negated:
-                    denied = True
-                else:
-                    granted = True
-            elif name == "ALL" and not negated:
-                granted_all = True
-    return (granted or granted_all) and not denied
+        for spec in _split_sudoers_specs(clause):
+            spec = _strip_runas(spec)
+            negated = spec.startswith("!")
+            if negated:
+                spec = _strip_runas(spec[1:].strip())
+            if spec:
+                yield spec, negated
+
+
+def _spec_arguments(spec: str) -> tuple[str, tuple[str, ...]]:
+    """The command name and argument list a sudoers specification authorizes."""
+    parts = spec.split()
+    if not parts:
+        return "", ()
+    return parts[0].rsplit("/", 1)[-1], tuple(parts[1:])
+
+
+def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
+    """Whether a ``sudo -n -l`` listing grants *command_argv* without a password.
+
+    ``sudo -n true`` only proves that this terminal's cached ticket works; the
+    transient unit runs without that terminal, so the policy itself is what
+    counts.  The match is on the **complete** command specification: a grant for
+    the whole command covers any argument list, an argument-restricted grant
+    covers only the exact argument list it names, and anything unprovable
+    (sudo's own wildcards, ``""``, an unparsable listing) grants nothing.  Token
+    splitting used to let ``NOPASSWD: /usr/bin/systemctl status <unit>``
+    authorize ``systemctl restart <unit>``; this fails closed instead.
+    """
+    argv = [str(part) for part in command_argv]
+    if not argv:
+        return False
+    command = argv[0].rsplit("/", 1)[-1]
+    needed = tuple(argv[1:])
+    granted = False
+    denied = False
+    for spec, negated in _nopasswd_specs(listing):
+        name, arguments = _spec_arguments(spec)
+        if name == "ALL" and not arguments:
+            covers = True
+        elif name != command:
+            continue
+        elif not arguments:
+            covers = True
+        elif arguments == ('""',):
+            # ``/usr/bin/x ""`` authorizes the command with no arguments only.
+            covers = not needed
+        elif any(character in "".join(arguments) for character in "*?["):
+            # sudo's argument wildcards cannot be re-proven here.
+            continue
+        else:
+            covers = arguments == needed
+        if not covers:
+            continue
+        if negated:
+            denied = True
+        else:
+            granted = True
+    return granted and not denied
 
 
 def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> None:
@@ -728,15 +814,16 @@ def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> N
         )
     missing = [
         command
-        for command in PASSWORDLESS_SUDO_COMMANDS
-        if not _nopasswd_covers(listing.stdout, command)
+        for command, command_argv in passwordless_sudo_requirements(plan).items()
+        if not _nopasswd_covers(listing.stdout, command_argv)
     ]
     if missing:
         raise Refusal(
             "sudo_password_required",
             f"sudo requires a password for {', '.join(missing)}; a cached terminal ticket does "
             "not reach the detached unit, so both restart attempts would fail after the "
-            "checkout had already advanced. Grant NOPASSWD for both commands",
+            "checkout had already advanced. Grant NOPASSWD for the complete command(s): an "
+            "argument-restricted rule must name exactly the argv the worker runs",
             {"missing": missing},
         )
 
