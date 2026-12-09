@@ -120,12 +120,24 @@ def get_live_usage_request_id(request: Request) -> str | None:
 
 
 def start_live_request_usage(request: Request) -> None:
-    """Register the current API request as in-flight for dashboard polling."""
+    """Register the current API request as in-flight for dashboard polling.
+
+    Idempotent per request. The usage middleware opens the live entry, and the
+    cloud forwarding path calls this again to pick up the model/streamed
+    metadata it only learns later. A second fresh id would register a second
+    row (the dashboard then shows the same request twice) and ``finish`` only
+    pops the latest one, leaving the first row in ``active_requests`` forever —
+    a phantom request that reports ``tokens_per_second: 0.0`` with nothing
+    running. Re-using the id keeps exactly one live row per request, which is
+    also the row every update and the widget read.
+    """
     if not isinstance(get_request_auth_context(request), dict):
         set_request_auth_context(request, build_request_auth_context(request))
-    live_request_id = str(uuid.uuid4())
-    request.state.guardian_usage_request_id = live_request_id
-    request.state.guardian_usage_started_monotonic = time.monotonic()
+    live_request_id = get_live_usage_request_id(request)
+    if live_request_id is None:
+        live_request_id = str(uuid.uuid4())
+        request.state.guardian_usage_request_id = live_request_id
+        request.state.guardian_usage_started_monotonic = time.monotonic()
     _state.api_usage.start_request(
         request_id=live_request_id,
         client_id=get_usage_client_id(request),

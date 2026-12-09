@@ -16,6 +16,16 @@ logger = logging.getLogger("guardian-usage")
 
 LOOPBACK_SOURCES = {"127.0.0.1", "::1", "localhost"}
 
+#: Characters per token used ONLY to label a live derived rate. Most
+#: OpenAI-compatible providers report ``usage`` once — in the final chunk, or
+#: not at all — so a measured token rate cannot move while a stream is open.
+#: The estimate is derived from the character stream the tracker already counts
+#: and lives in its own explicitly named field (``estimated_tokens_per_second``
+#: / ``throughput_source: "estimated"``); it never becomes the measured
+#: ``tokens_per_second``. 4.0 is the usual English-text ratio and is documented
+#: here so the number is never mistaken for a measurement.
+LIVE_RATE_CHARS_PER_TOKEN = 4.0
+
 ATTRIBUTION_FIELDS = (
     "project_prefix",
     "key_prefix",
@@ -877,6 +887,33 @@ class ApiUsageTracker:
                     completion_tokens / elapsed_seconds,
                     1,
                 ) if completion_tokens > 0 and elapsed_seconds > 0 else 0.0
+                output_chars = active_row["output_chars"]
+                active_row["output_chars_per_second"] = round(
+                    output_chars / elapsed_seconds,
+                    1,
+                ) if output_chars > 0 and elapsed_seconds > 0 else 0.0
+                # Derived live rate: the only signal that can move before the
+                # provider reports usage. Gated on a streaming request so a
+                # blocking request can never fabricate a rate, and suppressed
+                # as soon as measured tokens exist — the measured value wins
+                # for the rest of the request.
+                estimated_tokens_per_second = 0.0
+                if (
+                    active_row["tokens_per_second"] <= 0
+                    and bool(row.get("streamed"))
+                    and active_row["output_chars_per_second"] > 0
+                ):
+                    estimated_tokens_per_second = round(
+                        active_row["output_chars_per_second"] / LIVE_RATE_CHARS_PER_TOKEN,
+                        1,
+                    )
+                active_row["estimated_tokens_per_second"] = estimated_tokens_per_second
+                if active_row["tokens_per_second"] > 0:
+                    active_row["throughput_source"] = "measured"
+                elif estimated_tokens_per_second > 0:
+                    active_row["throughput_source"] = "estimated"
+                else:
+                    active_row["throughput_source"] = None
                 active_requests.append(active_row)
             active_requests.sort(
                 key=lambda row: (
