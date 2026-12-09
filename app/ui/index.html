@@ -836,8 +836,18 @@
             return Boolean(normalized) && normalized !== 'unauthenticated';
         }
 
+        function isLiveEligible(entry) {
+            // The tracker decides who may be presented as the live request:
+            // it marks a row that never authenticated (and drops one that
+            // outlived the silence bound) instead of leaving that judgement to
+            // the widget. Older payloads carry no marker at all.
+            return Boolean(entry) && entry.live_eligible !== false;
+        }
+
         function pickLiveRequest(activeRequests) {
-            const authenticatedRequests = activeRequests.filter(entry => isAuthenticatedClientId(entry.client_id));
+            const eligibleRequests = (Array.isArray(activeRequests) ? activeRequests : [])
+                .filter(isLiveEligible);
+            const authenticatedRequests = eligibleRequests.filter(entry => isAuthenticatedClientId(entry.client_id));
             const inferenceRequests = authenticatedRequests.filter(entry => {
                 const endpoint = String(entry.endpoint || '');
                 const category = String(entry.category || '');
@@ -881,7 +891,11 @@
                 request_id: telemetryEntry?.request_id || queueEntry?.request_id || merged.request_id || null,
                 queue_request_id: queueRequestId || null,
                 telemetry_attached: Boolean(telemetryEntry),
-                client_id: merged.client_id || 'unknown',
+                // The pre-auth placeholder is not an identity: the queue knows
+                // who owns the slot even when the row does not.
+                client_id: (merged.client_id && merged.client_id !== 'unauthenticated')
+                    ? merged.client_id
+                    : (queueEntry?.client_id || merged.client_id || 'unknown'),
                 model: merged.model || '—',
                 phase: merged.phase || merged.status || 'handling',
                 endpoint: merged.endpoint || 'queue-managed inference',
@@ -903,16 +917,29 @@
         }
 
         function resolveLiveRequest(activeRequests, queueActiveRequests) {
+            const telemetryEntry = pickLiveRequest(activeRequests);
             const queueEntry = pickQueueActiveRequest(queueActiveRequests);
             if (queueEntry) {
                 const queueRequestId = String(queueEntry.request_id || '').trim();
-                const telemetryEntry = activeRequests.find(entry => {
+                const matchingEntry = (Array.isArray(activeRequests) ? activeRequests : []).find(entry => {
                     const candidateId = String(entry.queue_request_id || entry.request_id || '').trim();
                     return Boolean(candidateId) && candidateId === queueRequestId;
                 }) || null;
-                return buildLiveRequestFromQueue(queueEntry, telemetryEntry);
+                // A queue slot the tracker knows nothing about is a slot that
+                // outlived its request. It must not mask the row that is
+                // actually moving — that is how the widget came to render
+                // 0.00 tok/s while a real stream was running (guardian#200).
+                if (matchingEntry && isLiveEligible(matchingEntry)) {
+                    return buildLiveRequestFromQueue(queueEntry, matchingEntry);
+                }
+                // No row the tracker stands behind explains this slot, so the
+                // slot itself is not evidence of a live request — promoting it
+                // is how a phantom slot kept rendering zeros after its request
+                // was gone. The queue table still lists it; this widget stays
+                // honest and reports idle.
+                return telemetryEntry;
             }
-            return pickLiveRequest(activeRequests);
+            return telemetryEntry;
         }
 
         function renderQueueContents(queueStatus) {

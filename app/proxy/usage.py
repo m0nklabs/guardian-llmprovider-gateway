@@ -26,6 +26,35 @@ LOOPBACK_SOURCES = {"127.0.0.1", "::1", "localhost"}
 #: here so the number is never mistaken for a measurement.
 LIVE_RATE_CHARS_PER_TOKEN = 4.0
 
+#: Second line of defence for the live row list (guardian#200). Every request
+#: exit path finishes its row, so these bounds only catch a row that escaped
+#: all of them — a leaked row can never be shown as "the live request" forever.
+#:
+#: A *streaming* row is judged on **silence**, not on age: the SSE path
+#: refreshes ``last_update_at`` on every chunk and on every keepalive comment
+#: (``proxy.stream_heartbeat_seconds``, 15 s), so a stream that is still
+#: producing can never be silent for this long — which is exactly why the bound
+#: cannot cut a genuinely long consult. A stream that stops producing is dead
+#: even when its generator was never closed.
+LIVE_ROW_MAX_SILENCE_S = 120.0
+
+#: A *blocking* request legitimately sends no update at all while the backend
+#: works, so it is judged on total age instead. The longest a real request can
+#: take is ``queue.queue_timeout_seconds`` (1800 s) plus the largest
+#: ``timeouts.tiers.*.timeout_seconds`` (3600 s); 7200 s is that sum doubled,
+#: so no request that could still be running is ever shown as finished.
+LIVE_ROW_MAX_AGE_S = 7200.0
+
+#: The row is opened by the usage middleware, before the request authenticates.
+#: This placeholder is not a client and must never be presented as the live
+#: request; ``live_eligible`` marks the difference for the dashboard.
+UNAUTHENTICATED_CLIENT_ID = "unauthenticated"
+
+#: Phases in which a request can actually be producing stream output. A row
+#: whose phase is ``queued`` has not started streaming yet, so silence says
+#: nothing about it and the absolute age bound applies instead.
+_STREAMING_PHASES = frozenset({"running", "handling", "cancelling"})
+
 ATTRIBUTION_FIELDS = (
     "project_prefix",
     "key_prefix",
@@ -102,9 +131,18 @@ def _category_for_endpoint(endpoint: str) -> str:
 class ApiUsageTracker:
     """Track authenticated API usage in memory and persist it for restarts."""
 
-    def __init__(self, recent_limit: int = 1000, state_file: Path | str | None = None):
+    def __init__(
+        self,
+        recent_limit: int = 1000,
+        state_file: Path | str | None = None,
+        *,
+        live_row_silence_s: float = LIVE_ROW_MAX_SILENCE_S,
+        live_row_max_age_s: float = LIVE_ROW_MAX_AGE_S,
+    ):
         self._lock = Lock()
         self._recent_limit = recent_limit
+        self._live_row_silence_s = max(float(live_row_silence_s), 0.0)
+        self._live_row_max_age_s = max(float(live_row_max_age_s), 0.0)
         self._state_file = Path(state_file) if state_file is not None else DATA_DIR / "api_usage_state.json"
         with self._lock:
             self._clear_state_locked()
@@ -499,7 +537,7 @@ class ApiUsageTracker:
         row: dict[str, Any] = {
             "request_id": normalized_request_id,
             "queue_request_id": None,
-            "client_id": normalized_client or "unauthenticated",
+            "client_id": normalized_client or UNAUTHENTICATED_CLIENT_ID,
             "endpoint": endpoint,
             "method": method,
             "model": model,
@@ -528,6 +566,10 @@ class ApiUsageTracker:
             existing = self._active_requests.get(normalized_request_id)
             if existing is not None:
                 row["started_at"] = existing.get("started_at", now)
+                # A re-registration that resolved the client replaces the
+                # pre-auth placeholder; one that did not keeps what is known.
+                if row["client_id"] == UNAUTHENTICATED_CLIENT_ID:
+                    row["client_id"] = existing.get("client_id", row["client_id"])
                 row["request_bytes"] = max(_safe_int(existing.get("request_bytes", 0)), row["request_bytes"])
                 row["response_bytes"] = _safe_int(existing.get("response_bytes", 0))
                 row["prompt_tokens"] = _safe_int(existing.get("prompt_tokens", 0))
@@ -539,10 +581,53 @@ class ApiUsageTracker:
                 row["queue_wait_ms"] = _safe_float(existing.get("queue_wait_ms", 0.0))
             self._active_requests[normalized_request_id] = row
 
+    def _live_row_is_stale(self, row: dict[str, Any], now: float) -> bool:
+        """Return whether *row* is old enough that it cannot still be live.
+
+        The silence bound only judges a row that is actually streaming: a
+        request still waiting in the queue produces no SSE traffic at all (the
+        flag is set after the queue grants the slot), and judging it on silence
+        would drop a row that is legitimately waiting. Such a row keeps the
+        absolute age bound, so nothing is unbounded — only bounded more slowly.
+        See :data:`LIVE_ROW_MAX_SILENCE_S` / :data:`LIVE_ROW_MAX_AGE_S`.
+        """
+        started_at = _safe_float(row.get("started_at", now)) or now
+        last_update_at = _safe_float(row.get("last_update_at", started_at)) or started_at
+        is_streaming_now = bool(row.get("streamed")) and str(
+            row.get("phase") or ""
+        ) in _STREAMING_PHASES
+        if is_streaming_now:
+            return (now - max(last_update_at, started_at)) > self._live_row_silence_s
+        return (now - started_at) > self._live_row_max_age_s
+
+    def _prune_stale_active_locked(self, now: float) -> None:
+        """Drop live rows that escaped every finish path (guardian#200).
+
+        Dropping is deliberately NOT folding: the row is only a dashboard view,
+        so a request that finishes normally after its row was dropped is still
+        recorded exactly once by ``finish_request`` (which records even when the
+        active row is gone). Folding here would double-count that request.
+        """
+        stale = [
+            request_id
+            for request_id, row in self._active_requests.items()
+            if isinstance(row, dict) and self._live_row_is_stale(row, now)
+        ]
+        for request_id in stale:
+            row = self._active_requests.pop(request_id, None) or {}
+            logger.warning(
+                "Dropped a stale live request row: id=%s endpoint=%s streamed=%s started %.0fs ago",
+                request_id[:8],
+                row.get("endpoint"),
+                bool(row.get("streamed")),
+                max(now - (_safe_float(row.get("started_at", now)) or now), 0.0),
+            )
+
     def update_active_request(
         self,
         *,
         request_id: object,
+        client_id: str | None = None,
         model: str | None = None,
         streamed: bool | None = None,
         queue_request_id: str | None = None,
@@ -562,6 +647,12 @@ class ApiUsageTracker:
             row = self._active_requests.get(normalized_request_id)
             if row is None:
                 return
+            # The row is opened before authentication resolves, so the only
+            # chance to replace the "unauthenticated" placeholder is once the
+            # request knows who it is (guardian#200).
+            normalized_client = _normalize_client_id(client_id)
+            if normalized_client is not None:
+                row["client_id"] = normalized_client
             if model not in (None, ""):
                 row["model"] = model
             if streamed is not None:
@@ -608,7 +699,7 @@ class ApiUsageTracker:
         duration_value = round(float(duration_ms), 1) if duration_ms is not None else None
         request_row: dict[str, Any] = {
             "timestamp": now,
-            "client_id": normalized_client or "unauthenticated",
+            "client_id": normalized_client or UNAUTHENTICATED_CLIENT_ID,
             "endpoint": endpoint,
             "method": method,
             "status_code": int(status_code),
@@ -691,7 +782,7 @@ class ApiUsageTracker:
             resolved_client = client_id
             if resolved_client in (None, "") and isinstance(active, dict):
                 resolved_client = active.get("client_id")
-                if resolved_client == "unauthenticated":
+                if resolved_client == UNAUTHENTICATED_CLIENT_ID:
                     resolved_client = None
 
             resolved_endpoint = endpoint or (active.get("endpoint") if isinstance(active, dict) else None)
@@ -869,11 +960,22 @@ class ApiUsageTracker:
                 average_duration_ms = round(self.total_duration_ms / self.requests_with_duration, 1)
             active_requests = []
             phase_order = {"running": 0, "queued": 1, "cancelling": 2, "handling": 3}
+            self._prune_stale_active_locked(now)
             for row in self._active_requests.values():
                 started_at = _safe_float(row.get("started_at", now)) or now
                 elapsed_seconds = max(now - started_at, 0.0)
+                last_update_at = _safe_float(row.get("last_update_at", started_at)) or started_at
                 completion_tokens = _safe_int(row.get("completion_tokens", 0))
                 active_row = dict(row)
+                # Who the live request is must be answered where the truth
+                # lives, not only in the dashboard (guardian#200): a row that
+                # never authenticated is not the live request, and a row that
+                # stopped moving is only served with its own silence visible.
+                active_row["live_eligible"] = (
+                    _normalize_client_id(active_row.get("client_id"))
+                    not in (None, UNAUTHENTICATED_CLIENT_ID)
+                )
+                active_row["since_update_ms"] = round(max(now - last_update_at, 0.0) * 1000.0, 1)
                 active_row["prompt_tokens"] = _safe_int(active_row.get("prompt_tokens", 0))
                 active_row["completion_tokens"] = completion_tokens
                 active_row["total_tokens"] = _safe_int(active_row.get("total_tokens", 0))
