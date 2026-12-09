@@ -385,8 +385,11 @@ The procedure, from a checkout that tracks `main`:
 
 1. **Preflight (no checkout/state/service change).**
    `./venv/bin/python scripts/self_deploy.py preflight` proves the tree is the one the unit runs, that the unit is loaded,
-   that sudo is passwordless for `systemd-run` and `systemctl restart` (a cached
-   terminal ticket does not reach the detached worker) and that no self-deploy
+   that sudo is passwordless for the complete `systemd-run` and
+   `systemctl restart <unit>` commands the worker runs (a cached terminal ticket
+   does not reach the detached worker, and an argument-restricted rule counts
+   only when it names exactly that argv — e.g. `systemctl status` does not
+   authorize `systemctl restart`) and that no self-deploy
    is pending, then runs
    `scripts/pre_restart_check.py` in that tree with `--expect-head
    <origin/main>`. It refuses when the checkout is not on `origin/main`; `run`
@@ -396,7 +399,11 @@ The procedure, from a checkout that tracks `main`:
    - fetches `origin/main` and refuses unless the target is exactly that tip;
    - refuses when `app/` or `scripts/` is dirty, when the checkout has diverged
      from `main`, when a local change or untracked file would be overwritten,
-     when the index holds staged changes the delta capture cannot represent,
+     when a locally **ignored** file would be overwritten because the target
+     starts tracking it (`git status` hides those, so the check compares the
+     changed paths against `HEAD` and the working tree directly and the merge
+     runs with `--no-overwrite-ignore`), when the index holds staged changes the
+     delta capture cannot represent,
      when untracked data sits under a tracked path a rollback would restore,
      when the tree is not the unit's `WorkingDirectory`, or when
      `guardian-self-deploy.timer`/`.service` is still active;
@@ -408,12 +415,15 @@ The procedure, from a checkout that tracks `main`:
      an interrupted gate or an unwritable gate log restores the previous commit
      and the captured delta, and schedules nothing;
    - re-fetches `origin/main` after the gate, so a main that moved mid-run
-     cannot be scheduled;
+     cannot be scheduled; an interrupted re-fetch (or interrupt before the
+     submission) restores the previous checkout and the delta like a red gate
+     and records `interrupted_before_schedule`;
    - submits `sudo -n systemd-run --unit=guardian-self-deploy --on-active=+5s
      --collect --uid=<user> --gid=<group> --working-directory=<checkout>
      <venv-python> scripts/self_deploy.py execute ...` and prints exactly what
      will fire. The agent turn ends before the timer fires.
-3. **The transient unit.** After the delay it waits (bounded) for `run` to
+3. **The transient unit.** After the delay it waits (bounded, and longer than
+   `run` can hold the lock while it submits) for `run` to
    release the state lock, rechecks that `HEAD` is the gated commit and that
    `app/`/`scripts/` did not change after the gate, then restarts
    `guardian-llmprovider-gateway`, polls `scripts/verify_post_restart.py --json`
@@ -421,8 +431,9 @@ The procedure, from a checkout that tracks `main`:
    `rolled_back` or `rollback_failed` to the state file. On failure it runs
    `git reset --hard <previous>`, re-applies the captured local delta and
    restarts the previous commit. A rollback counts as complete only when the
-   checkout **and** the delta are restored; if either fails it records
-   `rollback_failed` and exits non-zero rather than claiming success.
+   checkout **and** the delta are restored; a capture the state recorded as
+   non-empty that is now missing, empty or unappliable counts as lost, and it
+   records `rollback_failed` and exits non-zero rather than claiming success.
 4. **Next run.** The current session usually does not survive the restart.
    `./venv/bin/python scripts/self_deploy.py status` reports the planned run,
    its gate, the health attempts and the final outcome; `--json` is the

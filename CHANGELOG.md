@@ -12,6 +12,19 @@
   deploying (see `docs/HANDOFF.md`).
 
 ### Fixed
+- Self-deploy hardening from the PR #183 review. The captured local delta, the
+  gate log and the state file are now created `0600` exclusively (state
+  directory `0700`) before any content is written, instead of inheriting the
+  umask and being tightened afterwards. A locally ignored file the target starts
+  tracking is refused before the merge, and the fast-forward runs with
+  `--no-overwrite-ignore`. A delta the state recorded as non-empty that is
+  missing, empty or unappliable now makes the rollback `rollback_failed` instead
+  of reading as "nothing to restore". Passwordless sudo must cover the complete
+  `systemd-run` and `systemctl restart <unit>` commands (an argument-restricted
+  `systemctl status` grant no longer counts). The worker's scheduling-lock wait
+  now outlasts the `systemd-run` call, and an interrupt during the post-gate
+  fetch or before the unit is submitted restores the advanced checkout and the
+  captured delta.
 - Cloud-catalog disk-cache writes are now **additive**: `_persist_cache` keeps
   every entry already on the file and overwrites only the providers the writing
   instance actually holds data for. Previously the whole document was rewritten

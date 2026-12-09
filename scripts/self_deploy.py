@@ -20,20 +20,38 @@ Hard rules encoded here:
   ``app/`` or ``scripts/`` and no local change the fast-forward would clobber,
   no staged index and no untracked data under a path a rollback would restore
   (the captured patch cannot represent those);
+* a locally **ignored** file the target starts tracking is refused too:
+  ``git status`` hides it, so the proof inspects the changed paths against
+  ``HEAD`` and the working tree directly, and the merge itself runs with
+  ``--no-overwrite-ignore``;
 * ``scripts/pre_restart_check.py`` must pass **in the deployed tree**, pinned
   with ``--expect-head``, before anything is scheduled; ``0`` is the gate's own
   "all blocking gates passed" verdict, and its WARN/SKIP lines stay visible in
   the saved log rather than being re-judged here;
+* every interruption after the fast-forward but before the timer is submitted
+  (a red gate, Ctrl-C during the gate, the re-fetch or the state write) restores
+  the previous checkout and the captured delta, so a retry is not refused as
+  ``already_at_target``;
 * a restart is never executed in this process; ``systemd-run`` is the only
   path, and the unit is created with a short ``--on-active`` delay so the
-  operator can see the plan before it fires;
+  operator can see the plan before it fires.  Its worker waits longer for the
+  scheduling lock than ``run`` can hold it;
 * the worker re-checks ``HEAD`` and the deployment-code paths immediately before
   restarting, so code changed after the gate is neither restarted nor reported
   as deployed;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  Recovery counts
-  as complete only when both the checkout and the delta are restored.
+  as complete only when both the checkout and the delta are restored; a capture
+  the state records as non-empty must still exist and apply, or the outcome is
+  ``rollback_failed``;
+* the state file, gate log and delta patch are created ``0600`` exclusively
+  (and the state directory ``0700``) before any content is written, so a
+  shared ``--state-file`` directory and a permissive umask cannot expose them;
+* passwordless sudo must cover the **complete** ``systemd-run`` and
+  ``systemctl restart <unit>`` commands the worker runs: a cached ticket does
+  not survive the detached unit, and an argument-restricted grant covers only
+  the exact argv it names.
 
 State lives in ``data/self-deploy/`` (gitignored): ``state.json`` records every
 planned and executed deploy, ``gate-*.log`` keeps the gate output and
