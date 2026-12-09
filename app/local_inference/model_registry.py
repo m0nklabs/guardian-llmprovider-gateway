@@ -38,6 +38,10 @@ MISMATCH_MODEL_NAME = "__MISMATCH__"
 # adopts these per-model values at read time instead of carrying copies.
 # ``engines`` is the per-model engine-variant block that engine-suffix routing
 # (``<model-id>@<engine>``) advertises and routes; absent means no variants.
+# ``default_engine`` is the engine a BARE name is served by (caretaker's own
+# resolution rule), which selects the upstream engine URL and the caretaker
+# activation route — both are engine-selection data caretaker owns, exactly
+# like ``path`` and ``kv_type``.
 # Identity fields (canonical name, ``brand``) stay registry-owned.
 _LAUNCH_SOURCED_FIELDS: frozenset[str] = frozenset({
     "path",
@@ -62,6 +66,7 @@ _LAUNCH_SOURCED_FIELDS: frozenset[str] = frozenset({
     "benchmark_context_limit",
     "model_type",
     "engines",
+    "default_engine",
 })
 
 

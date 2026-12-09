@@ -389,12 +389,20 @@ async def test_e_last_separator_wins(monkeypatch):
 
 
 async def test_e_a_real_at_sign_in_the_model_name_stays_a_model_name(monkeypatch):
-    """Without a configured-engine tail, an ``@`` is part of the model id."""
-    _install_engine_urls(monkeypatch, {"strata": STRATA_URL})
+    """Without a configured-engine tail, an ``@`` is part of the model id.
+
+    The entry declares llama as its default engine so this pins the PARSER
+    (the ``@`` is not a suffix), not the bare-name engine resolution: a
+    single-variant strata entry is served by strata, which
+    ``test_bare_name_follows_the_single_declared_variant`` covers.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
     response = await _post(
         monkeypatch,
         NESTED,
-        models={NESTED: {"engines": {"strata": {}}}},
+        models={
+            NESTED: {"engines": {"llama": {}, "strata": {}}, "default_engine": "llama"}
+        },
         current=NESTED,
     )
 
@@ -405,12 +413,20 @@ async def test_e_a_real_at_sign_in_the_model_name_stays_a_model_name(monkeypatch
 
 
 async def test_f_a_suffixless_id_routes_exactly_as_before(monkeypatch):
-    """(f) The plain id keeps the default upstream and its own body model."""
+    """(f) A plain id whose default engine is llama keeps the default upstream.
+
+    The entry declares llama explicitly: a model whose catalogue default is
+    another engine follows that engine instead (see
+    ``test_bare_name_follows_the_declared_default_engine``), which is the
+    behaviour this task changed on purpose.
+    """
     _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
     response = await _post(
         monkeypatch,
         MODEL,
-        models={MODEL: {"engines": {"strata": {}}}},
+        models={
+            MODEL: {"engines": {"llama": {}, "strata": {}}, "default_engine": "llama"}
+        },
     )
 
     assert response.status_code == 200

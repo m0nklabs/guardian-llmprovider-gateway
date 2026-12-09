@@ -218,15 +218,39 @@ not listed.
   model name in the request body.
 - `/v1/models/{id}` resolves a listed suffixed id as well.
 
+### The bare name and the activation route
+
+- A model requested by its **bare** id is served by the engine its catalogue
+  entry resolves to: `default_engine` (adopted with the `engines` block), the
+  entry's only variant when it declares exactly one, or a flat `kind:` entry —
+  caretaker's own resolution rule, so the two sides cannot disagree about who
+  serves a name.
+- That resolved engine decides **both** the upstream hop and the caretaker
+  activation route. A non-llama default uses its `engine_urls` base instead of
+  `base_url` (the llama port cannot serve it); llama keeps `base_url`. For the
+  activation, llama keeps `POST /ensure` and every other engine has its own
+  `POST /<engine>/ensure` surface (caretaker #53). The route is chosen **once**
+  from the resolved engine: there is deliberately no `/ensure` →
+  `/<engine>/ensure` fallback chain, which would activate two engines and hide
+  the real refusal.
+- Only an engine present in `engine_urls` is routable — for a bare name exactly
+  as for a suffix — so an installation without the field keeps today's routing.
+- A caretaker rejection of the activation stays a typed error that **names the
+  route** (`… rejected the request on /strata/ensure (status 409) …`) and never
+  becomes a local-backend fallback: a live caretaker owns the backend, and
+  Guardian must not become a second controller.
+
 ### Caretaker catalogue contract
 
 Caretaker owns the model settings. An engine variant is declared per model in
 the document referenced by `launch_settings_file:`; Guardian adopts the block
-through the normal launch-field merge (`engines` is one of the adopted fields):
+through the normal launch-field merge (`engines` and `default_engine` are
+adopted fields — a value the provider document sets itself still wins):
 
 ```yaml
 models:
   qwen4-35b-a3b:
+    default_engine: strata         # engine a BARE id is served by
     engines:
       strata: {context: 262144}   # mapping form; a list of names also works
 ```

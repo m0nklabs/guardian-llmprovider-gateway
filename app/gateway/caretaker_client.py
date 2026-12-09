@@ -11,6 +11,9 @@ This module is a thin, dependency-light HTTP client for the three caretaker
 endpoints (m0nklabs/caretaker-llamacpp contract):
 
 - ``POST {management_url}/ensure``  body ``{model, enable_vision?, context_hint?}``
+- ``POST {management_url}/{engine}/ensure``  for every engine but llama — the
+  same body on that engine's own control surface (caretaker #53: exactly one
+  route per engine, a typed ``409`` when a model is sent to the wrong one)
 - ``POST {management_url}/unload``
 - ``GET  {management_url}/status``
 
@@ -29,6 +32,7 @@ from typing import Any, Self
 import httpx
 
 from app.destination_policy import guarded_async_client
+from app.gateway.engine_routing import caretaker_ensure_path
 
 logger = logging.getLogger("Guardian")
 
@@ -198,15 +202,25 @@ class CaretakerClient:
         self,
         model: str,
         *,
+        engine: str | None = None,
         enable_vision: bool | None = None,
         context_hint: int | None = None,
     ) -> dict:
-        """POST /ensure — idempotently load (or switch to) ``model``.
+        """POST the engine's ensure route — idempotently load (or switch to) ``model``.
+
+        ``engine`` is the resolved engine of ``model`` (``engine_routing``
+        decides it once, from the request's ``@engine`` suffix or the entry's
+        ``default_engine``). It selects caretaker's control surface: ``/ensure``
+        drives llama, every other engine has its own ``/<engine>/ensure``
+        surface (caretaker #53). The route is picked ONCE and there is no
+        fallback chain: trying the other route "just in case" would activate
+        two engines and hide the real refusal.
 
         Success returns the caretaker response dict (``{ok, loaded_model, ...}``).
         HTTP error bodies are parsed into the specific :class:`CaretakerError`
         subclasses; transport/timeout failures become :class:`CaretakerUnavailable`.
         """
+        route = caretaker_ensure_path(engine)
         payload: dict[str, Any] = {"model": model}
         if enable_vision is not None:
             payload["enable_vision"] = bool(enable_vision)
@@ -214,7 +228,7 @@ class CaretakerClient:
             payload["context_hint"] = int(context_hint)
         try:
             resp = await self._client.post(
-                f"{self._management_url}/ensure",
+                f"{self._management_url}{route}",
                 json=payload,
                 headers=self._headers(),
                 timeout=self._request_timeout(),
@@ -224,11 +238,13 @@ class CaretakerClient:
             # (default 5s) which fires routinely while the caretaker is in a
             # ~30s reload cycle — the gateway recovers via the adopt-poll, so
             # this is expected and self-healing, not an operational failure.
-            logger.warning("Caretaker /ensure transport error (recovering via adopt-poll): %s", exc)
+            logger.warning(
+                "Caretaker %s transport error (recovering via adopt-poll): %s", route, exc
+            )
             raise CaretakerUnavailable(self._management_url) from exc
 
         if resp.status_code == 200:
-            value = await self._ok_json(resp, "/ensure")
+            value = await self._ok_json(resp, route)
             if isinstance(value, dict):
                 # Capability is re-validated on EVERY successful /ensure: the
                 # daemon may be rolled back/downgraded later, and a stale True
@@ -240,12 +256,20 @@ class CaretakerClient:
             return value
 
         body = _safe_json(resp)
-        if resp.status_code == 404:
+        # ``404 model_not_found`` is the llama route's contract. An engine route
+        # answers a model it cannot serve with ``422`` (or a typed ``409`` for a
+        # model owned by another engine), so a 404 there means the ROUTE is
+        # missing — a caretaker that predates #53, or a wrong management_url —
+        # and reporting it as "unknown model" would send the operator after the
+        # wrong thing. That case falls through to the unexpected-status branch:
+        # typed, and the local fallback stays forbidden.
+        if resp.status_code == 404 and route == "/ensure":
             raise CaretakerModelNotFound(model)
         if resp.status_code == 503:
             # The caretaker error body is top-level:
-            #   {"error": "model_load_failed"|"vram_limit_exceeded",
-            #    "message": ..., "crash_details": ...}
+            #   {"error": "model_load_failed"|"vram_limit_exceeded", ...} on the
+            #   llama route, a flat engine code (e.g. "strata_wake_timeout") on
+            #   an engine route, with "message" in both cases.
             error_code = body.get("error")
             if error_code == "vram_limit_exceeded":
                 raise CaretakerVramExceeded(model)
@@ -257,9 +281,13 @@ class CaretakerClient:
         # success from an unknown caretaker response.  The status is carried
         # on the exception so the runtime can tell "daemon gone" (transport)
         # from "daemon alive but rejected the gateway" (e.g. 401/403 after a
-        # key rotation) and refuse the local-lifecycle fallback for the latter.
+        # key rotation, or the 409 a model lands on when it is sent to another
+        # engine's route) and refuse the local-lifecycle fallback for the latter.
         logger.error(
-            "Caretaker /ensure unexpected status %s: %s", resp.status_code, _safe_body_text(resp)
+            "Caretaker %s unexpected status %s: %s",
+            route,
+            resp.status_code,
+            _safe_body_text(resp),
         )
         raise CaretakerUnavailable(self._management_url, status_code=resp.status_code)
 
