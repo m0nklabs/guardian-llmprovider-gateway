@@ -117,21 +117,33 @@ def loop_drops_mtp(build, backend=None, loop=None) -> bool:
 
 **`--spec 2` is restored, not lost.** The drop substitutes `GGUF_PLAIN_SPEC = ["--spec", "2"]` (`qwen4_family.py:636`), so a Loop profile that loses the drafter still carries a plain speculative setting rather than no `--spec` at all.
 
-**The strip sites are asymmetric, and there are six of them.** Every `_without(...)` call that removes the drafter flags, with the exact flag list and whether the plain spec is substituted back:
+**Where the decision lives, and what a flip would actually do.**
 
-| site | flags stripped | restores `["--spec","2"]` | note |
+`loop_drops_mtp` (`strata_control/qwen4_family.py:391`) is called from **four** places, and those are the decision points rather than the strip sites:
+
+| caller | asks the gate about |
+|---|---|
+| `control/setup.py:12134` | what to tell the operator during setup |
+| `serve/qwen4_kind.py:222` | whether to strip in the GGUF engine path |
+| `serve/qwen4_kind.py:335` | whether to strip in the `.strata`-tier path |
+| `strata_control/qwen4_family.py:935` | which spec arguments the builder appends |
+
+**A flip is therefore one function, not six sites.** Setting `loop_drops_mtp` to return `False` makes the strips that depend on it unreachable everywhere at once — no search-and-replace through the files. That is why the upstream issue points at a single function.
+
+**The strips themselves are a consequence, and only two of the six depend on the gate.** This is the part a flip changes the meaning of:
+
+| site | strips | restores `["--spec","2"]` | depends on |
 |---|---|---|---|
-| `serve/qwen4_kind.py:208` | `--mtp --spec --spec-min-p --batch-mtp` | yes | draft layer off |
-| `serve/qwen4_kind.py:216` | same four | yes | draft files missing |
-| **`serve/qwen4_kind.py:224`** | **`--mtp --spec --spec-min-p`** | yes | **the Loop branch — leaves `--batch-mtp` standing** |
-| `serve/qwen4_kind.py:337` | `--mtp --spec` | **no** | `.strata` tier, Loop on |
-| `serve/qwen4_kind.py:341` | `--mtp --spec` | **no** | engine without a draft layer |
-| `serve/qwen4_kind.py:350` | four | **no** | `.strata` tier |
+| `serve/qwen4_kind.py:208` | 4 flags (incl. `--batch-mtp`) | yes | `draft_layer_off(cfg)` — the "drafting off" switch |
+| `serve/qwen4_kind.py:216` | 4 flags | yes | `mtp_files_missing(...)` |
+| **`serve/qwen4_kind.py:224`** | **3 flags** | yes | **`loop_drops_mtp`** |
+| `serve/qwen4_kind.py:337` | 2 flags | **no** | **`loop_drops_mtp`** |
+| `serve/qwen4_kind.py:341` | 2 flags | **no** | `mtp_ready(...)` |
+| `serve/qwen4_kind.py:350` | 4 flags | **no** | `.strata` tier with drafting off |
 
-Three sites restore the plain spec, three do not, and the flag lists differ between two, three and four flags. Two consequences for anyone writing the upstream flip:
+After a flip, four strips remain, each for its own reason. Someone who reads "the gate was flipped, so the stripping is gone" will be wrong the next time they configure a machine — and that misreading is the whole reason this table exists.
 
-1. **A flip that only changes the GGUF paths leaves three sites stripping `--spec` without substituting the plain value** — a half-converted gate, the same failure class as a field that silently does not take part.
-2. **The Loop branch (224) leaves `--batch-mtp` behind while removing its precondition.** The engine documents the flag as `--batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per window`. Whether this build ignores it, warns, or misbehaves is **not verified** — that would need a start with `--batch-mtp` present, which this deployment never sends. It is recorded here because the next person should check it rather than assume the flag is inert.
+**The loose `--batch-mtp` is a live problem, not a flip consequence.** Site 224 is the Loop branch, and it is reached today, with the gate still `True`: it removes `--mtp` and `--spec` and leaves `--batch-mtp` standing, while the engine documents that flag as `--batch (opt-in, needs --mtp and --spec)`. Anyone who has `--batch-mtp` in a run config and turns Loop on hits that now. This deployment's arguments do not contain it, so it is not a live risk here — but it is independent of #8296 and worth its own line upstream. Whether this build ignores the orphaned flag, warns, or misbehaves is **not verified**, and it would need a start that sends it.
 
 **Acceptance evidence for a Loop profile: use the load marker, not the VRAM.** The engine logs this line on a successful Loop load (three occurrences in this host's logs):
 
