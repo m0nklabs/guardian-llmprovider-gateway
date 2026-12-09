@@ -893,13 +893,19 @@ class ApiUsageTracker:
                     1,
                 ) if output_chars > 0 and elapsed_seconds > 0 else 0.0
                 # Derived live rate: the only signal that can move before the
-                # provider reports usage. Gated on a streaming request so a
-                # blocking request can never fabricate a rate, and suppressed
-                # as soon as measured tokens exist — the measured value wins
-                # for the rest of the request.
+                # provider reports usage. Two gates keep it honest:
+                #   * only while NO usage has arrived (``completion_tokens``),
+                #     never based on the rounded display rate — 1 token over
+                #     21 s rounds to 0.0 tok/s, and that 0.0 IS the
+                #     measurement, not a reason to publish a 0.1 estimate;
+                #   * only for a streaming request, so a blocking request can
+                #     never fabricate a rate.
+                # Because the gate is token presence, a request that once had
+                # a measurement can never revert to an estimate as elapsed
+                # time grows.
                 estimated_tokens_per_second = 0.0
                 if (
-                    active_row["tokens_per_second"] <= 0
+                    completion_tokens <= 0
                     and bool(row.get("streamed"))
                     and active_row["output_chars_per_second"] > 0
                 ):
@@ -908,7 +914,7 @@ class ApiUsageTracker:
                         1,
                     )
                 active_row["estimated_tokens_per_second"] = estimated_tokens_per_second
-                if active_row["tokens_per_second"] > 0:
+                if completion_tokens > 0:
                     active_row["throughput_source"] = "measured"
                 elif estimated_tokens_per_second > 0:
                     active_row["throughput_source"] = "estimated"

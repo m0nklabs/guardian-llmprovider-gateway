@@ -1055,16 +1055,19 @@
             const measuredThroughput = Number(liveRequest.tokens_per_second || 0);
             const estimatedThroughput = Number(liveRequest.estimated_tokens_per_second || 0);
             const outputCharsPerSecond = Number(liveRequest.output_chars_per_second || 0);
-            const throughputIsEstimated = measuredThroughput <= 0
-                && estimatedThroughput > 0
-                && String(liveRequest.throughput_source || '') !== 'measured';
+            const throughputSource = String(liveRequest.throughput_source || '');
+            // A measurement exists whenever the tracker says so — including a
+            // measured rate that rounds to 0.00. The estimate is for "no usage
+            // has arrived yet", never for "the measurement is small".
+            const throughputMeasured = throughputSource === 'measured' || measuredThroughput > 0;
+            const throughputIsEstimated = !throughputMeasured && estimatedThroughput > 0;
             const throughputLabel = throughputIsEstimated ? 'Live Throughput (est.)' : 'Live Throughput';
             const throughputValue = throughputIsEstimated
                 ? `≈${formatRate(estimatedThroughput)} tok/s`
                 : `${formatRate(measuredThroughput)} tok/s`;
             const throughputTitle = throughputIsEstimated
                 ? `Estimated from ${formatRate(outputCharsPerSecond)} output chars/s (≈4 chars per token) — no measured provider usage yet`
-                : (measuredThroughput > 0 ? 'Measured from provider-reported token usage' : 'No provider usage reported yet');
+                : (throughputMeasured ? 'Measured from provider-reported token usage' : 'No provider usage reported yet');
             const updatedLabel = liveRequest.last_update_at ? formatIso(liveRequest.last_update_at) : 'just now';
             const requestKind = liveRequest.telemetry_attached
                 ? (liveRequest.streamed ? 'Streaming' : 'Blocking')

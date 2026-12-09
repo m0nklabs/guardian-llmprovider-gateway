@@ -557,3 +557,31 @@ def test_row_without_output_reports_no_rate_at_all(tmp_path, monkeypatch):
     assert row["tokens_per_second"] == 0.0
     assert row["estimated_tokens_per_second"] == 0.0
     assert row["throughput_source"] is None
+
+
+def test_small_measured_rate_is_still_the_measurement(tmp_path, monkeypatch):
+    """Review finding: gate on the presence of usage, not on the rounded rate.
+
+    1 completion token after 21 s rounds to 0.0 tok/s. That 0.0 is the
+    measurement; publishing the 0.1 tok/s character estimate instead (and
+    labelling it "estimated") contradicts the label. A later, larger elapsed
+    time must not revert a measured request to estimated either.
+    """
+    tracker, clock = _live_tracker(tmp_path, monkeypatch)  # elapsed 1 s
+    tracker.update_active_request(request_id="live-req", output_chars_delta=8)
+
+    clock.now += 20.0  # elapsed 21 s
+    tracker.update_active_request(request_id="live-req", completion_tokens=1)
+
+    row = _live_row(tracker)
+    assert row["output_chars"] == 8
+    assert row["output_chars_per_second"] == 0.4  # 8 chars / 21 s
+    assert row["tokens_per_second"] == 0.0  # 1 token / 21 s rounds to 0.0
+    assert row["estimated_tokens_per_second"] == 0.0  # NOT the 0.1 estimate
+    assert row["throughput_source"] == "measured"
+
+    clock.now += 30.0  # elapsed 51 s: the measured rate shrinks further
+    row = _live_row(tracker)
+    assert row["tokens_per_second"] == 0.0
+    assert row["estimated_tokens_per_second"] == 0.0
+    assert row["throughput_source"] == "measured"

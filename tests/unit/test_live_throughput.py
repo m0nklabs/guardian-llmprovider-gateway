@@ -584,7 +584,10 @@ def test_dashboard_widget_labels_the_estimate_and_prefers_measured():
     assert "estimated_tokens_per_second" in UI_SOURCE
     assert "output_chars_per_second" in UI_SOURCE
     assert "throughput_source" in UI_SOURCE
-    assert "const throughputIsEstimated = measuredThroughput <= 0" in UI_SOURCE
+    assert "const throughputMeasured = throughputSource === 'measured' || measuredThroughput > 0" in UI_SOURCE
+    assert "const throughputIsEstimated = !throughputMeasured" in UI_SOURCE
+    # a measured rate that rounds to 0.00 still counts as measured
+    assert "'Measured from provider-reported token usage'" in UI_SOURCE
     assert "'Live Throughput (est.)'" in UI_SOURCE
     assert "≈${formatRate(estimatedThroughput)} tok/s" in UI_SOURCE
     assert "`${formatRate(measuredThroughput)} tok/s`" in UI_SOURCE
