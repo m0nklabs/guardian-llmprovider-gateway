@@ -652,6 +652,9 @@ async def test_response_cut_before_its_first_chunk_still_frees_the_slot(live_tra
     assert _rows(live_tracker) == []
     assert queue.active_count == 0, "a body that never started kept the queue slot"
     assert upstream.closed, "the unstarted body left the upstream stream open"
+    assert [row["status_code"] for row in _recent(live_tracker)] == [499], (
+        "a client that vanished before the body started was recorded as a success"
+    )
     assert backend_clients and all(client.closed for client in backend_clients), (
         "the unstarted body left its backend client open"
     )
@@ -795,12 +798,12 @@ def test_queue_slot_without_telemetry_cannot_mask_the_live_row():
         "\n        }", 1
     )[0]
     # Only a telemetry row the tracker stands behind may answer for the queue
-    # slot; anything else falls through to the eligible selection.
+    # slot; a slot with no such row is not evidence of a live request.
     assert "if (matchingEntry && isLiveEligible(matchingEntry)) {" in resolve
-    assert (
-        "return telemetryEntry || buildLiveRequestFromQueue(queueEntry, matchingEntry);"
-        in resolve
-    )
+    assert "return telemetryEntry;" in resolve
+    assert "buildLiveRequestFromQueue(queueEntry, matchingEntry)" in resolve
+    # the unverified-slot promotion is gone
+    assert "telemetryEntry || buildLiveRequestFromQueue" not in resolve
 
 
 def test_queue_view_never_inherits_the_unauthenticated_placeholder():

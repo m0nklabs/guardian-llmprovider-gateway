@@ -932,9 +932,12 @@
                 if (matchingEntry && isLiveEligible(matchingEntry)) {
                     return buildLiveRequestFromQueue(queueEntry, matchingEntry);
                 }
-                // The tracker will not stand behind that row: show the row it
-                // did select, or the queue's own view of the request.
-                return telemetryEntry || buildLiveRequestFromQueue(queueEntry, matchingEntry);
+                // No row the tracker stands behind explains this slot, so the
+                // slot itself is not evidence of a live request — promoting it
+                // is how a phantom slot kept rendering zeros after its request
+                // was gone. The queue table still lists it; this widget stays
+                // honest and reports idle.
+                return telemetryEntry;
             }
             return telemetryEntry;
         }

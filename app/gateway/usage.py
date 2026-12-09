@@ -16,6 +16,8 @@ import time
 import uuid
 from typing import Any
 
+from starlette.requests import ClientDisconnect
+
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -382,6 +384,21 @@ def _cancellation_status_code(exc: BaseException) -> int | None:
     return None
 
 
+def _exit_status_code(exc: BaseException, default: int) -> int:
+    """Status to record for a response that ended with *exc*.
+
+    A client that disappears mid-response surfaces either as a cancellation or
+    as a connection error (``OSError``; Starlette's own ``ClientDisconnect`` on
+    the newer ASGI path). Neither is a successful request, and both must not be
+    recorded as the upstream's status.
+    """
+    if _cancellation_status_code(exc) is not None:
+        return CLIENT_CLOSED_STATUS_CODE
+    if isinstance(exc, OSError | ClientDisconnect):
+        return CLIENT_CLOSED_STATUS_CODE
+    return default
+
+
 async def _close_owned_body(response, on_close, status_code: int) -> None:
     """Close a response's body iterator, then run its close callback.
 
@@ -427,8 +444,7 @@ class OwnedResponse:
         try:
             await self._response(scope, receive, send)
         except BaseException as exc:
-            if _cancellation_status_code(exc) is not None:
-                status_code = CLIENT_CLOSED_STATUS_CODE
+            status_code = _exit_status_code(exc, status_code)
             raise
         finally:
             await _close_owned_body(self._response, self._on_close, status_code)
@@ -463,8 +479,7 @@ class OwnedStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         except BaseException as exc:
-            if _cancellation_status_code(exc) is not None:
-                status_code = CLIENT_CLOSED_STATUS_CODE
+            status_code = _exit_status_code(exc, status_code)
             raise
         finally:
             await self._close_body(status_code)
