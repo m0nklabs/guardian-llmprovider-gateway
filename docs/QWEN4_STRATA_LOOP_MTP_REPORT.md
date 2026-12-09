@@ -151,7 +151,26 @@ After a flip, four strips remain, each for its own reason. Someone who reads "th
 strata generate: loop adapter loaded (T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1)
 ```
 
-It names the pass count, the core range, the mode and the hook count, so it proves the adapter is loaded rather than inferred. VRAM is a weak proxy and easy to get wrong by a factor of 1024: the same figure quoted in MiB and GiB differs by ~2.4%, which is larger than the difference between a drafter-on and drafter-off start. Report memory in MiB (what `nvidia-smi` prints) as an observation, and gate on the marker plus the argv.
+It names the pass count, the core range, the mode and the hook count, so it proves the adapter is
+loaded rather than inferred. VRAM is a weak proxy and easy to misread: the same physical figure is
+`24,554` in MiB (what `nvidia-smi` prints) and `23.98` in GiB, so a reader who mixes the two units in
+one sentence is already off by a factor of 1024. Separately, treating the binary prefix as decimal
+(1000 instead of 1024) is a 2.4% error, which is the same order as the ~4% difference between a
+drafter-on and a drafter-off start — close enough that memory alone cannot decide which one ran.
+Report memory in MiB as an observation and gate on the marker plus the argv.
+
+Assert on presence, never on the argument count. A count tells you that something is missing, not
+*what*: 27 instead of 33 arguments could mean the Loop flags are absent, that `--layer-split auto`
+is missing, or that the entry carries fewer arguments than assumed — three causes, one number.
+These seven are the evidence:
+
+| must be present | must be absent |
+|---|---|
+| `--loop-adapter <path>` · `--loop-passes 2` · `--loop-coda universal` · `--spec 2` · `--layer-split auto` | `--mtp` · `--spec-min-p` |
+
+And note what a silently dropped Loop key does: `extra_args` removes every Loop flag without a
+print or a note when the key is absent, so the engine starts normally, serves normally, and runs
+without Loop while the log says nothing. The load marker is the only signal that survives that.
 
 ## 6. What this does not establish
 
