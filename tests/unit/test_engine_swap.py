@@ -556,3 +556,229 @@ async def test_a_failed_swap_logs_the_failure_with_the_stage(caplog) -> None:
     assert "stage=release" in line
     assert "released=none" in line
     assert f"started={REQUESTED_MODEL}" in line
+
+
+# ── every exit invalidates the conflict (the stale-release race) ──────
+#
+# Reviewer finding on #194: when two requests observe the same conflict, the
+# first can release the old model and then fail (or be cancelled) during the
+# cold ensure while the daemon keeps starting it.  While the generation advanced
+# only on SUCCESS, the waiter treated its original conflict as current and issued
+# a SECOND destructive release against that start.  The fix advances it on every
+# exit of the attempt; these tests pin the property on the RECORDED CALL
+# SEQUENCE, because a status-code assertion alone cannot tell "B joined the
+# in-flight start" from "B unloaded it and started it again".
+
+
+class _RacingCaretaker(_FakeCaretaker):
+    """Caretaker whose cold start outlives (or is cancelled inside) the client.
+
+    The race needs a waiter that observed the conflict BEFORE the first attempt
+    ended.  Events make that interleaving deterministic instead of
+    timing-dependent: ``release_reached`` is set when a swap's release arrives
+    (so the swap holds the lock), and the release is only ANSWERED once both
+    callers have been refused with the start conflict — so the waiter has always
+    read its generation before the attempt exits.
+
+    ``cold_start`` chooses how the post-release ensure behaves:
+
+    * ``"timeout"`` — the client times out twice (its own re-probe lands inside
+      the same window) while the daemon's start keeps running, so the attempt
+      ends in a typed failure and the engine comes up afterwards;
+    * ``"hang"`` — the ensure never answers, so the test cancels the swap task;
+      the daemon's start survives that cancellation, like caretaker's in-flight
+      start;
+    * ``"success"`` — the cold start completes.
+
+    ``release_raises`` makes the FIRST release raise an unexpected exception (not
+    a caretaker failure), to pin that exit too.  A release that arrives while a
+    start is in flight reports the STARTING profile as what it stopped — that is
+    the destructive act the old head performed on stale evidence.
+    """
+
+    def __init__(
+        self,
+        *,
+        cold_start: str = "timeout",
+        release_raises: Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self.cold_start = cold_start
+        self.release_raises = release_raises
+        self.cold_ensures = 0
+        self.conflicts = 0
+        self.starting: str | None = None
+        self.release_reached = asyncio.Event()  # a swap's release arrived
+        self.both_conflicted = asyncio.Event()  # both callers were refused
+        self.start_parked = asyncio.Event()  # the "hang" ensure is waiting
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0)
+        path = request.url.path
+        body = json.loads(request.content or b"{}")
+        if path == "/strata/ensure":
+            return await self._racing_ensure(body.get("model") or "")
+        if path == "/strata/release":
+            return await self._racing_release()
+        raise AssertionError(f"unexpected caretaker call: {request.method} {path}")
+
+    async def _racing_ensure(self, model: str) -> httpx.Response:
+        if self.warm is not None and self.warm != model:
+            self.calls.append(("POST", "/strata/ensure", 503))
+            self.conflicts += 1
+            if self.conflicts >= 2:
+                # Everyone who is going to observe this conflict has observed it.
+                self.both_conflicted.set()
+            return httpx.Response(503, json=_conflict_body(self.warm, model))
+        if self.warm == model:
+            self.calls.append(("POST", "/strata/ensure", 200))
+            return httpx.Response(
+                200, json=_ensure_body(model, already_running=True)
+            )
+        # The engine is down: this is the cold start after a release.
+        self.cold_ensures += 1
+        if self.cold_start == "timeout" and self.cold_ensures <= 2:
+            self.starting = model
+            self.calls.append(("POST", "/strata/ensure", "timeout"))
+            raise httpx.ReadTimeout("caretaker did not answer within 5s")
+        if self.cold_start == "hang" and self.cold_ensures == 1:
+            self.starting = model
+            self.calls.append(("POST", "/strata/ensure", "hang"))
+            self.start_parked.set()
+            await asyncio.Event().wait()  # the test cancels the request
+        self.warm = model
+        self.starting = None
+        self.calls.append(("POST", "/strata/ensure", 200))
+        return httpx.Response(200, json=_ensure_body(model))
+
+    async def _racing_release(self) -> httpx.Response:
+        self.release_reached.set()
+        await asyncio.wait_for(self.both_conflicted.wait(), timeout=5)
+        if self.release_raises is not None:
+            error, self.release_raises = self.release_raises, None
+            self.calls.append(("POST", "/strata/release", "raised"))
+            raise error
+        # A start in flight is what this release stops — the destructive act.
+        released = self.starting if self.starting is not None else self.warm
+        self.released_models.append(released)
+        self.warm = None
+        self.starting = None
+        self.calls.append(("POST", "/strata/release", 200))
+        return httpx.Response(200, json=_release_body(released))
+
+
+async def _race(
+    fake: _RacingCaretaker,
+) -> tuple[BaseException | str, BaseException | str]:
+    """Run A, then B while A holds the swap lock, and return both outcomes."""
+    first = asyncio.create_task(_activate())
+    await asyncio.wait_for(fake.release_reached.wait(), timeout=5)
+    second = asyncio.create_task(_activate())
+    results = await asyncio.wait_for(
+        asyncio.gather(first, second, return_exceptions=True), timeout=5
+    )
+    return results[0], results[1]
+
+
+async def test_a_cold_start_timeout_does_not_license_a_second_release() -> None:
+    """The reviewer's regression: A times out, B must not release the start again.
+
+    A observes the conflict, releases the warm profile, and its cold ensure
+    outlives the client timeout while the daemon keeps starting the requested
+    model.  B observed the SAME conflict before A's attempt ended, so on the old
+    head its generation test still said "current" and it released again —
+    unloading the start A had just triggered (visible as
+    ``released_models == [WARM_MODEL, REQUESTED_MODEL]``).
+
+    With every exit invalidating, B passes the staleness test, joins the start
+    without a release, and succeeds.  The assertion is on the recorded sequence:
+    exactly ONE ``/strata/release`` call in the whole race.
+    """
+    fake = _RacingCaretaker(cold_start="timeout")
+    _wire(fake)
+
+    first, second = await _race(fake)
+
+    # A fails closed (typed, stage=ensure) — never a success claim it cannot
+    # verify; the daemon's start is left running for the next ensure.
+    assert isinstance(first, crt.EngineSwapError)
+    assert first.stage == "ensure"
+    assert first.released == WARM_MODEL
+    # B is satisfied by joining the in-flight start.
+    assert second == "remote"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),  # A: the start conflict
+        ("POST", "/strata/ensure", 503),  # B: the same conflict, observed first
+        ("POST", "/strata/release", 200),  # A: the ONE destructive call
+        ("POST", "/strata/ensure", "timeout"),  # A: cold start outlives the client
+        ("POST", "/strata/ensure", "timeout"),  # A: its own re-probe, same window
+        ("POST", "/strata/ensure", 200),  # B: joins the start, no release
+    ], "the waiter must not issue a second release after A's attempt exited"
+    assert len(fake.release_calls) == 1, "exactly one release for one conflict"
+    assert fake.released_models == [WARM_MODEL], "no in-flight start was unloaded"
+    assert fake.warm == REQUESTED_MODEL
+
+
+async def test_cancelling_a_swap_leaves_no_stale_conflict_behind() -> None:
+    """Cancellation mid-swap invalidates too: B joins instead of releasing.
+
+    A released the warm profile and its cold ensure is in flight when the request
+    is cancelled (client disconnect).  The release already reached the daemon and
+    nothing came back to prove the engine's state, so A's attempt must invalidate
+    the conflicts observed before it exactly like a completed or failed one.  B —
+    which observed the same conflict before A was cancelled — then joins the
+    daemon's surviving start instead of unloading it.
+    """
+    fake = _RacingCaretaker(cold_start="hang")
+    _wire(fake)
+
+    cancelled = asyncio.create_task(_activate())
+    await asyncio.wait_for(fake.release_reached.wait(), timeout=5)
+    waiter = asyncio.create_task(_activate())
+    await asyncio.wait_for(fake.start_parked.wait(), timeout=5)
+
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    assert await asyncio.wait_for(waiter, timeout=5) == "remote"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),  # A: the start conflict
+        ("POST", "/strata/ensure", 503),  # B: the same conflict, observed first
+        ("POST", "/strata/release", 200),  # A: released before it was cancelled
+        ("POST", "/strata/ensure", "hang"),  # A: cancelled during the cold start
+        ("POST", "/strata/ensure", 200),  # B: joins the start, no release
+    ]
+    assert len(fake.release_calls) == 1, "the cancelled attempt released once"
+    assert fake.released_models == [WARM_MODEL], "the surviving start was not unloaded"
+    assert fake.warm == REQUESTED_MODEL
+
+
+async def test_an_unexpected_failure_also_invalidates_the_conflict() -> None:
+    """An exception that is not a caretaker failure invalidates as well.
+
+    The release path can blow up with something that is not a ``CaretakerError``
+    (a client bug, an unexpected transport failure).  That attempt still began
+    with the only destructive call in the path, so its exit must invalidate the
+    waiter's conflict — otherwise a crash turns into a second release.  B fails
+    TYPED instead (the engine is still warm with the old profile and B may not
+    release against the engine the failed attempt touched).
+    """
+    fake = _RacingCaretaker(release_raises=RuntimeError("boom"))
+    _wire(fake)
+
+    first, second = await _race(fake)
+
+    assert isinstance(first, RuntimeError)
+    assert first.args == ("boom",)
+    # The waiter fails closed (typed), it does not unload the engine.
+    assert isinstance(second, crt.EngineSwapError)
+    assert second.stage == "ensure"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),  # A: the start conflict
+        ("POST", "/strata/ensure", 503),  # B: the same conflict, observed first
+        ("POST", "/strata/release", "raised"),  # A: the unexpected failure
+        ("POST", "/strata/ensure", 503),  # B: joins, conflicts, fails typed
+    ]
+    assert len(fake.release_calls) == 1, "no second release after an unexpected exit"
+    assert fake.released_models == []

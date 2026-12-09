@@ -152,11 +152,16 @@ class EngineSwapError(ModelLoadError):
 # Keyed per engine so a Strata swap cannot block a llama reload.
 _swap_locks: dict[str, asyncio.Lock] = {}
 
-# Completed swaps per engine.  A request that detected its conflict BEFORE a swap
-# completed re-ensures instead of releasing again: its conflict evidence is stale,
-# and a release there would unload the model that swap just started.  The counter
-# is read before the first ensure (the fail-SAFE side: the worst case is a
-# spurious typed failure, never an unloading of a serving engine).
+# Swap-generation per engine: advanced on EVERY exit of a swap attempt (success,
+# typed failure, unexpected exception, cancellation — see ``_swap_engine``).  A
+# request that detected its conflict BEFORE a swap attempt ended re-ensures
+# instead of releasing again: the attempt may have released the engine, so the
+# conflict evidence is stale, and a release there would unload an engine another
+# request is serving or starting.  The counter is read before the first ensure
+# (the fail-SAFE side: the worst case is a spurious typed failure, never an
+# unloading of a serving engine).  It carries no other meaning — in particular it
+# is not a "model is loaded"/"engine is up" flag, and there is deliberately only
+# one of these per engine.
 _swap_generations: dict[str, int] = {}
 
 
@@ -867,38 +872,51 @@ async def _swap_engine(
       conflict means something else owns the engine now, and repeating the pair
       would let one request unload another request's freshly started model;
     * serialised per engine (``_swap_lock``): a concurrent request cannot release
-      twice or start two engines. A waiter whose conflict predates a completed
-      swap re-ensures instead of releasing, so the model the winner just started
-      is never unloaded — and, for the same target, never loaded twice;
+      twice or start two engines. A waiter whose conflict predates the END of
+      another attempt re-ensures instead of releasing, so an engine the winner is
+      serving or still starting is never unloaded — and, for the same target,
+      never loaded twice;
+    * invalidating on EVERY exit of the attempt (``try/finally``): success, typed
+      failure, an unexpected exception and cancellation all advance the
+      generation. This is what closes the race that used to leave a stale
+      conflict behind — a first request that released the engine and then failed
+      (or was cancelled) during the cold ensure no longer licenses a second
+      destructive release from a waiter that observed the same conflict;
     * fail closed with :class:`EngineSwapError` naming the failed stage.
 
-    ``observed_generation`` is the swap counter the caller read BEFORE its first
-    ensure: only a swap that completed after that point makes the caller's
-    conflict stale. `"remote"` consumers see the ordinary success path afterwards
-    (the caller runs :func:`_complete_remote` on the returned result), so identity
-    and vision validation are not duplicated here.
+    ``observed_generation`` is the swap generation the caller read BEFORE its
+    first ensure: an attempt that ended after that point makes the caller's
+    conflict stale. The worst case of a false "stale" verdict is a spurious typed
+    failure (the waiter re-ensures and conflicts again); the case this must never
+    allow is a release that unloads an engine another request is serving or
+    starting. `"remote"` consumers see the ordinary success path afterwards (the
+    caller runs :func:`_complete_remote` on the returned result), so identity and
+    vision validation are not duplicated here.
 
     The retried ensure is a COLD start (the engine was just released), and the
     caretaker client timeout (``caretaker.client_timeout_seconds``, 5 s by
     default) can be shorter than that. A retry that outlives it fails closed with
     ``stage="ensure"`` — never a success claim the gateway cannot verify — while
-    the daemon's in-flight start keeps running, so the next request finds the
-    requested model warm and adopts it. Closing that window is the readiness
-    work tracked in #192, deliberately not changed here.
+    the daemon's in-flight start keeps running, so the next ensure finds the
+    requested model warm and adopts it (this exit advances the generation like any
+    other, so a waiter that observed the same conflict re-ensures instead of
+    releasing the start in flight). Closing that window is the readiness work
+    tracked in #192, deliberately not changed here.
     """
     key = _swap_key(engine)
     engine_label = clean_log_value(key)
     model_label = clean_log_value(model)
     async with _swap_lock(engine):
         if _swap_generations.get(key, 0) > observed_generation:
-            # Another request swapped the engine while this one waited for the
-            # lock, so this request's conflict is stale evidence. Re-ensure into
-            # what that swap started: releasing here would unload a model that is
-            # serving right now, and for the same target it would pay a second
-            # full load for nothing.
+            # Another request's swap attempt ENDED while this one waited for the
+            # lock — it may have released and restarted the engine, or failed or
+            # been cancelled after releasing it. Either way this request's conflict
+            # is stale evidence. Re-ensure instead: releasing here could unload an
+            # engine that is serving or still starting, and for the same target it
+            # would pay a second full load for nothing.
             logger.info(
-                "ENGINE_SWAP_JOIN engine=%s model=%s — a concurrent swap settled "
-                "the engine while this request waited for it; retrying the ensure "
+                "ENGINE_SWAP_JOIN engine=%s model=%s — a concurrent swap attempt "
+                "ended while this request waited for it; retrying the ensure "
                 "without a release",
                 engine_label,
                 model_label,
@@ -927,65 +945,94 @@ async def _swap_engine(
                     joined=True,
                 ) from exc
 
-        # The release: caretaker's documented repair, and the only destructive
-        # call in this module's request path.
+        # ── the attempt ──────────────────────────────────────────────
+        # EVERY exit of the attempt below invalidates the conflicts that were
+        # observed before it: success, typed failure, an unexpected exception,
+        # and cancellation.  The release is what makes a concurrent waiter's
+        # conflict stale — once it has been issued, the engine is stopping or
+        # restarting, so "the engine is warm with another profile" no longer
+        # describes the engine that waiter would act on.
+        #
+        # The failure and cancellation exits need this just as much as the
+        # success exit (the founding bug: A released, its cold ensure timed out
+        # while the daemon kept starting the model, and B — whose conflict was
+        # observed before A's attempt — treated that conflict as current and
+        # issued a SECOND destructive release against the start in flight).
+        # A cancelled attempt is the same gap: the release may already have
+        # reached the daemon, and nothing came back to prove what state the
+        # engine ended in.
+        #
+        # ``try/finally`` rather than ``except`` clauses because this must also
+        # cover ``asyncio.CancelledError`` (a BaseException, so no exception
+        # list catches it) with ONE bookkeeping path instead of one per exit.
+        # It sits INSIDE the lock so the counter advances before a waiter can
+        # acquire the lock and read it; a context manager would work too and
+        # save nothing here — the increment is a single statement whose
+        # relationship to the exits is clearer in place.
         try:
-            released_body = await _caretaker_client.release(engine)
-        except CaretakerError as exc:
-            logger.error(
-                "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
-                "stage=release error=%s",
-                engine_label,
-                model_label,
-                clean_log_value(str(exc)),
+            # The release: caretaker's documented repair, and the only
+            # destructive call in this module's request path.
+            try:
+                released_body = await _caretaker_client.release(engine)
+            except CaretakerError as exc:
+                logger.error(
+                    "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
+                    "stage=release error=%s",
+                    engine_label,
+                    model_label,
+                    clean_log_value(str(exc)),
+                )
+                raise _swap_failure(
+                    stage="release",
+                    model=model,
+                    engine=engine,
+                    released=None,
+                    cause=exc,
+                ) from exc
+            released = _released_model_name(released_body)
+            released_label = (
+                clean_log_value(released) if released is not None else "unknown"
             )
-            raise _swap_failure(
-                stage="release",
-                model=model,
-                engine=engine,
-                released=None,
-                cause=exc,
-            ) from exc
-        released = _released_model_name(released_body)
-        released_label = clean_log_value(released) if released is not None else "unknown"
 
-        # ONE retry. A conflict here means something else owns the engine again;
-        # a loop would unload whatever that is on every iteration.
-        try:
-            result = await _ensure_with_retry(
-                model,
-                engine=engine,
-                enable_vision=enable_vision,
-                context_hint=context_hint,
-            )
-        except (CaretakerError, ModelLoadError) as exc:
-            logger.error(
-                "ENGINE_SWAP_FAILED engine=%s released=%s started=%s "
-                "stage=ensure error=%s",
+            # ONE retry. A conflict here means something else owns the engine
+            # again; a loop would unload whatever that is on every iteration.
+            try:
+                result = await _ensure_with_retry(
+                    model,
+                    engine=engine,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                )
+            except (CaretakerError, ModelLoadError) as exc:
+                logger.error(
+                    "ENGINE_SWAP_FAILED engine=%s released=%s started=%s "
+                    "stage=ensure error=%s",
+                    engine_label,
+                    released_label,
+                    model_label,
+                    clean_log_value(str(exc)),
+                )
+                raise _swap_failure(
+                    stage="ensure",
+                    model=model,
+                    engine=engine,
+                    released=released,
+                    cause=exc,
+                ) from exc
+
+            logger.info(
+                "ENGINE_SWAP engine=%s released=%s started=%s trigger=%s",
                 engine_label,
                 released_label,
                 model_label,
-                clean_log_value(str(exc)),
+                clean_log_value(conflict.code),
             )
-            raise _swap_failure(
-                stage="ensure",
-                model=model,
-                engine=engine,
-                released=released,
-                cause=exc,
-            ) from exc
-
-        # A completed swap invalidates every conflict that was observed before
-        # it: those callers must re-ensure, not release again.
-        _swap_generations[key] = _swap_generations.get(key, 0) + 1
-        logger.info(
-            "ENGINE_SWAP engine=%s released=%s started=%s trigger=%s",
-            engine_label,
-            released_label,
-            model_label,
-            clean_log_value(conflict.code),
-        )
-        return result
+            return result
+        finally:
+            # Advance the generation on the way out, whatever the exit was:
+            # a conflict observed before this attempt must never license a
+            # second release against the engine this attempt touched.
+            _swap_generations[key] = _swap_generations.get(key, 0) + 1
 
 
 async def verify_requested_model_served(model: str) -> str | None:
@@ -1126,10 +1173,12 @@ async def ensure_backend(
             )
         await _model_manager.save_current_context()
 
-    # Read the completed-swap counter BEFORE the ensure. It is the fail-SAFE side
-    # of the staleness test in _swap_engine: a conflict is treated as stale only
-    # when a swap finished after this point, so the worst case is a spurious typed
-    # failure — never a release that unloads a model another request just started.
+    # Read the swap-generation BEFORE the ensure. It is the fail-SAFE side of the
+    # staleness test in _swap_engine: a conflict is treated as stale when a swap
+    # ATTEMPT ended after this point (success or not — a failed or cancelled
+    # attempt may already have released the engine), so the worst case is a
+    # spurious typed failure — never a release that unloads an engine another
+    # request is serving or starting.
     swap_observed_generation = _swap_generations.get(_swap_key(engine), 0)
 
     try:
