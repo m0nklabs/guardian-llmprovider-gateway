@@ -293,6 +293,34 @@ async def test_f_activation_without_a_named_engine_resolves_the_catalogue_defaul
     assert client.ensure.await_args.kwargs["engine"] == "strata"
 
 
+async def test_f_activation_resolves_an_alias_to_the_canonical_engine(
+    monkeypatch,
+) -> None:
+    """(f) An ALIAS targets the canonical entry's engine, not llama's route.
+
+    ``ensure_backend`` is also called with a client-facing alias (the Ollama
+    bridge does, and caretaker resolves aliases itself), while the engine
+    declaration lives on the canonical entry. A direct name lookup would send an
+    alias of a strata model to llama's ``/ensure`` and get the same 409.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client = _StubClient(result=_strata_ensure_body())
+    manager = _runtime_manager(
+        {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}}
+    )
+    manager.resolve_model = Mock(
+        side_effect=lambda name: MODEL if name == "qwen" else name
+    )
+    crt.init(model_manager=manager, caretaker_client=client)
+
+    result = await crt.ensure_backend(model="qwen", local_fallback=AsyncMock())
+
+    assert result == "remote"
+    # The caller's id travels unchanged; caretaker resolves the alias itself.
+    assert client.ensure.await_args.args[0] == "qwen"
+    assert client.ensure.await_args.kwargs["engine"] == "strata"
+
+
 async def test_f_activation_of_a_llama_model_sends_no_engine(monkeypatch) -> None:
     """(f) The historical llama model resolves to llama's route, unchanged."""
     _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
@@ -463,6 +491,52 @@ async def test_g_a_bare_name_follows_the_single_declared_variant(monkeypatch) ->
     url, _body = _single_call()
     assert url == f"{STRATA_URL}/chat/completions"
     assert client.ensure.await_args.kwargs["engine"] == "strata"
+
+
+async def test_g_a_bare_name_follows_the_list_form_variants(monkeypatch) -> None:
+    """(g) The list form ``engines: [strata]`` declares the same variant.
+
+    Both declaration forms are documented (#190 normalizes them through
+    ``declared_engines``), so a list-shaped entry must not read as "no
+    engines": that would keep llama's hop AND llama's activation for a
+    strata-only model — the 409 this PR removes.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client = _StubClient(result=_strata_ensure_body())
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+    models = {MODEL: {"engines": ["strata"]}}
+
+    response = await _post(monkeypatch, MODEL, models=models)
+
+    assert response.status_code == 200
+    url, _body = _single_call()
+    assert url == f"{STRATA_URL}/chat/completions"
+    assert client.ensure.await_args.kwargs["engine"] == "strata"
+
+
+def test_g_resolved_engine_normalizes_both_declaration_forms() -> None:
+    """(g) Mapping and list form resolve identically; nothing else is invented."""
+    urls = {"strata": STRATA_URL, "llama": LLAMA_URL}
+    for entry in (
+        {"engines": {"strata": {}}},
+        {"engines": ["strata"]},
+        {"engines": ["strata"], "default_engine": "strata"},
+    ):
+        assert engine_routing.resolved_engine(entry, urls) == "strata", entry
+    assert (
+        engine_routing.resolved_engine(
+            {"engines": ["llama", "strata"], "default_engine": "strata"},
+            urls,
+            selected="llama",
+        )
+        == "llama"
+    )
+    # A configured engine the entry does not offer, and an entry with no
+    # engine declaration, stay unresolvable: no route is guessed.
+    assert engine_routing.resolved_engine({"engines": ["vllm"]}, urls) is None
+    assert engine_routing.resolved_engine({}, urls) is None
+    # Without engine routing configured, nothing resolves at all.
+    assert engine_routing.resolved_engine({"engines": ["strata"]}, {}) is None
 
 
 async def test_g_an_explicit_llama_suffix_beats_a_strata_default(monkeypatch) -> None:

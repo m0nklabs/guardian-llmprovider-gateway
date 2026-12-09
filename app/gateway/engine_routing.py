@@ -367,7 +367,8 @@ def resolved_engine(
     ``_default_engine`` rule (``caretaker/manager_llamacpp.py``) so the two
     sides cannot disagree about who serves a BARE name:
 
-    - an ``engines`` entry: its ``default_engine``, otherwise its only variant
+    - an ``engines`` entry (mapping **or** list form — :func:`declared_engines`
+      normalizes both): its ``default_engine``, otherwise its only variant
       (a single variant is its own default — the reason caretaker lets the
       field be omitted with one variant);
     - a flat entry: its own ``kind`` discriminator, when the registry carries
@@ -385,15 +386,14 @@ def resolved_engine(
         return selected
     if not isinstance(model_entry, Mapping):
         return None
-    engines = model_entry.get("engines")
+    declared = declared_engines(model_entry)
     candidate: str | None = None
-    if isinstance(engines, Mapping) and engines:
-        declared = model_entry.get("default_engine")
-        if isinstance(declared, str) and declared.strip():
-            candidate = declared.strip()
-        elif len(engines) == 1:
-            only = next(iter(engines))
-            candidate = only.strip() if isinstance(only, str) else None
+    if declared:
+        configured = model_entry.get("default_engine")
+        if isinstance(configured, str) and configured.strip():
+            candidate = configured.strip()
+        elif len(declared) == 1:
+            candidate = declared[0]
     else:
         kind = model_entry.get("kind")
         if isinstance(kind, str) and kind.strip():

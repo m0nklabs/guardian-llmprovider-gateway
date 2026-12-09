@@ -155,13 +155,24 @@ def _activation_engine(model: str) -> str | None:
     the same resolver, so a strata-only model never lands on caretaker's llama
     ``/ensure`` (which refuses it with a typed 409).
 
+    A client-facing **alias** is a valid target too (caretaker resolves it
+    against its own alias map), but the engine declaration lives on the
+    CANONICAL entry: resolve first — exactly like the post-ensure identity
+    comparison does — or an alias of a strata model would fall back to llama's
+    ``/ensure`` and get the same 409.
+
     ``None`` means "no engine routing for this target": the historical llama
     model, or an installation without ``engine_urls``.
     """
     if _model_manager is None:
         return None
+    name = model
+    try:
+        name = _model_manager.resolve_model(model)
+    except ValueError:
+        name = model
     return engine_routing.resolved_engine(
-        engine_routing.catalog_entry(_model_manager, model),
+        engine_routing.catalog_entry(_model_manager, name),
         engine_routing.configured_engine_urls(),
     )
 
