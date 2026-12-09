@@ -8,6 +8,8 @@ dependency is the server ``State`` object (its ``api_usage`` tracker).
 
 from __future__ import annotations
 
+import asyncio
+import builtins
 import math
 import time
 import uuid
@@ -23,6 +25,12 @@ from app.proxy.auth import (
 )
 
 logger = None  # reserved; no logging currently
+
+#: Status recorded for a request whose client went away before a response was
+#: delivered (nginx's ``client closed request`` convention).
+CLIENT_CLOSED_STATUS_CODE = 499
+
+HTTP_500_INTERNAL_SERVER_ERROR = 500
 
 # ── Injected (set once at startup by init()) ─────────────────────────
 _state = None
@@ -153,6 +161,7 @@ def start_live_request_usage(request: Request) -> None:
 def update_live_request_usage(
     request: Request,
     *,
+    client_id: str | None = None,
     model: str | None = None,
     streamed: bool | None = None,
     queue_request_id: str | None = None,
@@ -169,6 +178,7 @@ def update_live_request_usage(
         return
     _state.api_usage.update_active_request(
         request_id=live_request_id,
+        client_id=client_id,
         model=model,
         streamed=streamed,
         queue_request_id=queue_request_id,
@@ -222,7 +232,15 @@ def set_request_usage_metadata(
         request.state.guardian_usage_model = model
     if streamed is not None:
         request.state.guardian_usage_streamed = streamed
-    update_live_request_usage(request, model=model, streamed=streamed)
+    # The middleware opens the row before authentication runs, so this is the
+    # first point that knows the real client. Without the refresh the dashboard
+    # shows a live request as "unauthenticated" (guardian#200).
+    update_live_request_usage(
+        request,
+        client_id=get_usage_client_id(request),
+        model=model,
+        streamed=streamed,
+    )
 
 
 def record_request_token_usage(
@@ -280,23 +298,171 @@ def record_usage_from_payload(
 
 
 async def track_api_usage(request: Request, call_next):
-    """Track aggregate API usage for dashboard monitoring."""
+    """Track aggregate API usage for dashboard monitoring.
+
+    The live row's lifetime is the request's lifetime, so the one ``finally``
+    below is what guarantees it is removed on *every* exit (guardian#200):
+
+    * cancellation raises ``asyncio.CancelledError`` — a ``BaseException``, and
+      through ``BaseHTTPMiddleware``'s anyio task group a
+      ``BaseExceptionGroup`` wrapping it, which is why the old
+      ``except Exception`` never saw it and the row leaked;
+    * a timeout or any other late failure unwinds the same way, as does a
+      client disconnect that reaches this task;
+    * a normal response finishes the row once, with its real status code.
+
+    Only a streaming body takes ownership of the row, because the body outlives
+    this call. ``StreamingResponse.__call__`` never closes its iterator, so the
+    route hands back an :class:`OwnedStreamingResponse`; that, plus the row's
+    age bound in the tracker, is what closes a stream's exits.
+    """
     path = request.url.path
     if not should_track_api_usage(path):
         return await call_next(request)
 
     start_live_request_usage(request)
+    status_code = HTTP_500_INTERNAL_SERVER_ERROR
+    response_bytes = 0
+    handed_off_to_stream = False
     try:
-        response = await call_next(request)
-    except Exception:
-        finish_live_request_usage(request, status_code=500, response_bytes=0)
-        raise
+        try:
+            response = await call_next(request)
+        except BaseException as exc:
+            cancellation_status = _cancellation_status_code(exc)
+            if cancellation_status is not None:
+                status_code = cancellation_status
+            raise
+        # ``call_next`` always hands back Starlette's internal
+        # ``_StreamingResponse``, which subclasses ``Response`` — not
+        # ``StreamingResponse``. The old type check therefore never matched, and
+        # every streaming row was finished as soon as its headers were ready:
+        # the dashboard never saw a request while it streamed (guardian#200).
+        # A body iterator is the honest signal that the body outlives this call.
+        if bool(getattr(request.state, "guardian_usage_streamed", False)) and hasattr(
+            response, "body_iterator"
+        ):
+            # The body owns the row from here; finish_live_request_usage() is
+            # idempotent, so the body's own finish wins and this wrapper only
+            # guarantees the row is removed when the body ends or is abandoned.
+            handed_off_to_stream = True
+            if isinstance(response, OwnedStreamingResponse):
+                return response
+            return OwnedResponse(
+                response,
+                on_close=lambda status_code: finish_live_request_usage(
+                    request, status_code=status_code
+                ),
+            )
+        status_code = getattr(response, "status_code", status_code)
+        response_bytes = response_size_bytes(response)
+        return response
+    finally:
+        if not handed_off_to_stream:
+            finish_live_request_usage(
+                request,
+                status_code=status_code,
+                response_bytes=response_bytes,
+            )
 
-    is_streaming_response = bool(getattr(request.state, "guardian_usage_streamed", False)) and isinstance(response, StreamingResponse)
-    if not is_streaming_response:
-        finish_live_request_usage(
-            request,
-            status_code=response.status_code,
-            response_bytes=response_size_bytes(response),
-        )
-    return response
+
+def _cancellation_status_code(exc: BaseException) -> int | None:
+    """Return the status that records a cancelled request, or ``None``.
+
+    ``BaseHTTPMiddleware`` re-raises a cancelled downstream app as a
+    ``BaseExceptionGroup`` rather than a bare ``CancelledError``, so a plain
+    ``isinstance`` check is not enough.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return CLIENT_CLOSED_STATUS_CODE
+    if isinstance(exc, builtins.BaseExceptionGroup):
+        for nested in exc.exceptions:
+            if _cancellation_status_code(nested) is not None:
+                return CLIENT_CLOSED_STATUS_CODE
+    return None
+
+
+async def _close_owned_body(response, on_close, status_code: int) -> None:
+    """Close a response's body iterator, then run its close callback.
+
+    Closing the body can itself be interrupted (a re-entrant cancellation), so
+    the callback that finishes the row runs even then — it is synchronous and
+    cannot be cut.
+    """
+    try:
+        close = getattr(getattr(response, "body_iterator", None), "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:  # pragma: no cover - best-effort resource close
+                pass
+    finally:
+        if on_close is not None:
+            try:
+                on_close(status_code)
+            except Exception:  # pragma: no cover - must not mask the exit
+                pass
+
+
+class OwnedResponse:
+    """Delegating wrapper that closes a streamed body when the call ends.
+
+    Used where the response object must stay opaque: the middleware's
+    ``call_next`` returns a response the gateway did not build, so its
+    ``__call__`` is delegated unchanged (keepalives, ``pathsend`` messages,
+    debug info) and only the close callback is added.
+    """
+
+    def __init__(self, response, on_close=None) -> None:
+        self._response = response
+        self._on_close = on_close
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    async def __call__(self, scope, receive, send):
+        status_code = getattr(self._response, "status_code", CLIENT_CLOSED_STATUS_CODE)
+        try:
+            await self._response(scope, receive, send)
+        except BaseException as exc:
+            if _cancellation_status_code(exc) is not None:
+                status_code = CLIENT_CLOSED_STATUS_CODE
+            raise
+        finally:
+            await _close_owned_body(self._response, self._on_close, status_code)
+
+
+class OwnedStreamingResponse(StreamingResponse):
+    """A streaming response that closes its body when the ASGI call ends.
+
+    ``StreamingResponse.__call__`` iterates ``body_iterator`` and never closes
+    it. When a client stops draining its socket, the producer is parked on a
+    ``yield`` while the request task is cancelled, so the generator's
+    ``finally`` — the only code that finishes the live row and releases the
+    queue slot — never runs and both are leaked (guardian#200). Closing the
+    iterator in this class's ``finally`` makes that unwind deterministic; the
+    bookkeeping inside the generator itself stays where it is.
+
+    ``on_close`` runs once the body is done (or abandoned) with the status the
+    request should be recorded under: the response's own, or
+    ``CLIENT_CLOSED_STATUS_CODE`` when a cancellation was the reason.
+    """
+
+    def __init__(self, response: StreamingResponse, on_close=None) -> None:
+        # Inherit the built response verbatim (iterator, status, headers,
+        # media type, background) instead of re-running header initialization.
+        self.__dict__.update(response.__dict__)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        status_code = getattr(self, "status_code", CLIENT_CLOSED_STATUS_CODE)
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException as exc:
+            if _cancellation_status_code(exc) is not None:
+                status_code = CLIENT_CLOSED_STATUS_CODE
+            raise
+        finally:
+            await self._close_body(status_code)
+
+    async def _close_body(self, status_code: int) -> None:
+        await _close_owned_body(self, self._on_close, status_code)

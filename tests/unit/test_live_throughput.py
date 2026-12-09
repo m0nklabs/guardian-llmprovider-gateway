@@ -16,13 +16,14 @@ rather than sampled.
 
 import asyncio
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+import pytest
 
 from app.cloud_inference import forwarding
 from app.gateway import usage as gateway_usage
@@ -592,3 +593,90 @@ def test_dashboard_widget_labels_the_estimate_and_prefers_measured():
     assert "≈${formatRate(estimatedThroughput)} tok/s" in UI_SOURCE
     assert "`${formatRate(measuredThroughput)} tok/s`" in UI_SOURCE
     assert "no measured provider usage yet" in UI_SOURCE
+
+# ── Cloud stream exits (guardian#200) ─────────────────────────────────
+
+
+async def _drive_cloud_response(response, tracker, *, mode: str, timeout: float = 10.0) -> list[int]:
+    """Drive the cloud response through ASGI with a client that stops reading.
+
+    Returns the row count observed at each body chunk, so a test can prove the
+    row existed and moved *while* the stream was open.
+    """
+    rows_per_chunk: list[int] = []
+    first_body = asyncio.Event()
+    release_send = asyncio.Event()
+    disconnect = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            rows_per_chunk.append(len(_active_rows(tracker)))
+            first_body.set()
+            await release_send.wait()  # the client stops draining its socket
+
+    async def receive():
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+        "query_string": b"", "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 40000), "server": ("guardian.test", 80), "root_path": "",
+    }
+    task = asyncio.create_task(response(scope, receive, send))
+    await asyncio.wait_for(first_body.wait(), timeout)
+    await asyncio.sleep(0.05)  # the producer parks on its yield
+    if mode == "cancel":
+        task.cancel()
+    else:
+        disconnect.set()
+    with suppress(asyncio.CancelledError, Exception):
+        await asyncio.wait_for(task, timeout)
+    release_send.set()
+    await asyncio.sleep(0.05)
+    return rows_per_chunk
+
+
+@pytest.mark.parametrize("mode", ["cancel", "disconnect"])
+async def test_cloud_stream_that_is_cut_leaves_no_live_row(monkeypatch, tmp_path, mode):
+    """The cloud stream owns the row after the middleware returns.
+
+    ``StreamingResponse.__call__`` never closes its iterator, so a client that
+    stops reading used to leave the row — and its counters — behind forever.
+    """
+    tracker, _clock = _install_live_tracker(monkeypatch, tmp_path)
+    request = _Request()
+    gateway_usage.start_live_request_usage(request)  # tracking middleware
+
+    stream = await _open_cloud_stream(monkeypatch, request, _NO_USAGE_SSE)
+    rows_while_streaming = await _drive_cloud_response(stream, tracker, mode=mode)
+
+    assert rows_while_streaming, "the row must exist while the stream is open"
+    assert set(rows_while_streaming) == {1}
+    assert _active_rows(tracker) == [], "the cut stream kept its live row"
+
+
+async def test_cloud_stream_updates_the_row_it_started(monkeypatch, tmp_path):
+    """Start id, update id and finish id are one row.
+
+    The lead measurement suggested the start row was never updated (0 chars,
+    0 bytes) while the request streamed; these are the counters that row must
+    receive, from the same id the middleware opened.
+    """
+    tracker, _clock = _install_live_tracker(monkeypatch, tmp_path)
+    request = _Request()
+    gateway_usage.start_live_request_usage(request)
+
+    stream = await _open_cloud_stream(monkeypatch, request, _NO_USAGE_SSE)
+    iterator = stream.body_iterator
+    await iterator.__anext__()
+    row = _only_row(tracker)
+
+    assert row["request_id"] == request.state.guardian_usage_request_id
+    assert row["output_chars"] > 0
+    assert row["response_bytes"] > 0
+    assert row["last_update_at"] >= row["started_at"]
+
+    assert [chunk async for chunk in iterator]
+    assert _active_rows(tracker) == []

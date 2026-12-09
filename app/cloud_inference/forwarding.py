@@ -42,6 +42,7 @@ from app.gateway.queue_helpers import (
     watch_client_disconnect,
 )
 from app.gateway.streaming import StreamProgressWatchdog, extract_assistant_delta_text
+from app.gateway.usage import OwnedStreamingResponse
 from app.log_safety import clean_log_value
 from app.proxy.providers import ProviderRegistry, _expand_env
 from app.sse import sse_data_payload
@@ -1542,8 +1543,13 @@ async def forward_to_cloud_provider(
         except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
             _cloud_stream_cancelled = True
         finally:
-            await resp.aclose()
-            await stream_response_client.aclose()
+            # ── Bookkeeping first, awaits after ──────────────────────
+            # This is the only place a cloud stream folds its counters and
+            # finishes its live row (guardian#200). It can run while the
+            # request is being cancelled — a client disconnect, or the
+            # generator closed while parked on a ``yield`` — and a re-entrant
+            # CancelledError can be raised at ANY await. Everything that must
+            # hold afterwards is therefore finished before the first await.
             _record_request_token_usage(
                 client_id,
                 f"/v1/{path}",
@@ -1554,8 +1560,12 @@ async def forward_to_cloud_provider(
             )
             _finish_live_request_usage(
                 request,
-                status_code=resp.status_code,
+                status_code=499 if _cloud_stream_cancelled else resp.status_code,
             )
+            with suppress(asyncio.CancelledError, Exception):
+                await resp.aclose()
+            with suppress(asyncio.CancelledError, Exception):
+                await stream_response_client.aclose()
             # ── Capture: request_completed or request_cancelled (streaming, cloud) ──
             if capture_ctx is not None:
                 if _cloud_stream_cancelled:
@@ -1644,12 +1654,17 @@ async def forward_to_cloud_provider(
                         duration_ms=(time.monotonic() - cloud_capture_start_time) * 1000 if cloud_capture_start_time else None,
                     )
 
-    return StreamingResponse(
-        cloud_stream(),
-        status_code=resp.status_code,
-        media_type="text/event-stream",
-        headers={
-            **_sanitize_proxied_response_headers(resp.headers),
-            **debug_headers,
-        },
+    return OwnedStreamingResponse(
+        StreamingResponse(
+            cloud_stream(),
+            status_code=resp.status_code,
+            media_type="text/event-stream",
+            headers={
+                **_sanitize_proxied_response_headers(resp.headers),
+                **debug_headers,
+            },
+        ),
+        on_close=lambda status_code: _finish_live_request_usage(
+            request, status_code=status_code
+        ),
     )
