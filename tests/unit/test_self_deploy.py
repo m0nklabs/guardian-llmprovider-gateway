@@ -1048,6 +1048,14 @@ def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_pat
     assert record["status"] == "deployed"
 
 
+def test_worker_lock_wait_outlasts_the_scheduler_holding_the_lock():
+    """``run`` holds the lock across the systemd-run call, bounded by its timeout.
+
+    A wait shorter than that bound recreates the race the bounded wait closes.
+    """
+    assert tool.EXECUTE_LOCK_WAIT_S > tool.SCHEDULE_TIMEOUT_S
+
+
 def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_path, capsys):
     deployment = make_deployment(tmp_path)
     execute_argv = scheduled_execute_argv(deployment)
