@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+import json
 import logging
 
 import httpx
@@ -20,9 +21,11 @@ import pytest
 
 from app.gateway.caretaker_client import (
     CaretakerClient,
+    CaretakerEngineStartConflict,
     CaretakerInvalidRequest,
     CaretakerModelLoadFailed,
     CaretakerModelNotFound,
+    CaretakerReleaseFailed,
     CaretakerUnavailable,
     CaretakerUnloadFailed,
     CaretakerVramExceeded,
@@ -604,3 +607,156 @@ async def test_client_timeout_hot_reloadable_from_config(monkeypatch):
     monkeypatch.setattr(config_loader, "load_caretaker_runtime_config", _raise)
     assert client._request_timeout() == httpx.Timeout(3.0)
     await client.close()
+
+
+# ── engine routes: the start conflict and the release half ────────────
+
+
+def _conflict_body(running: str = "qwen4-35b-a3b") -> dict:
+    return {
+        "error": "strata_start_conflict",
+        "message": (
+            f"this caretaker started the engine for model {running!r}; release it "
+            "before starting model 'qwen4-35b-a3b-loop'"
+        ),
+    }
+
+
+async def test_ensure_start_conflict_is_typed_on_the_503_carrier() -> None:
+    """The one refusal with a documented repair gets its own type.
+
+    Caretaker's strata surface answers every lifecycle failure as a 503 with the
+    code in the body, so the start conflict arrives as ``503
+    strata_start_conflict`` — and must be distinguishable from a failed load,
+    which is what a release would be destructive (and pointless) for.
+    """
+    client = _make_client(lambda req: _err(503, "strata_start_conflict", "release it"))
+
+    with pytest.raises(CaretakerEngineStartConflict) as excinfo:
+        await client.ensure("qwen4-35b-a3b-loop", engine="strata")
+
+    error = excinfo.value
+    assert error.code == "strata_start_conflict"
+    assert error.status_code == 503
+    assert error.engine == "strata"
+    assert error.model == "qwen4-35b-a3b-loop"
+    assert not isinstance(error, CaretakerModelLoadFailed)
+
+
+async def test_ensure_start_conflict_is_typed_on_a_409_carrier_too() -> None:
+    """The code is the discriminator, not the status.
+
+    The reported incident saw a 409; caretaker's strata surface currently uses
+    503 for the same typed code. Both carriers must reach the same type, and
+    neither may be mistaken for the unrelated 409s below.
+    """
+    client = _make_client(lambda req: httpx.Response(409, json=_conflict_body()))
+
+    with pytest.raises(CaretakerEngineStartConflict) as excinfo:
+        await client.ensure("qwen4-35b-a3b-loop", engine="strata")
+
+    assert excinfo.value.status_code == 409
+    assert "release it" in excinfo.value.detail
+
+
+async def test_ensure_other_refusals_are_not_start_conflicts() -> None:
+    """No other code/status pair may be promoted into a swap signal.
+
+    ``model_engine_not_served`` (wrong route), ``strata_start_failed`` (a start
+    that genuinely failed) and a bare 503 keep their established types: a release
+    on any of them would unload an engine that is not the obstacle.
+    """
+    cases = [
+        (409, "model_engine_not_served", CaretakerUnavailable),
+        (409, "strata_engine_running", CaretakerUnavailable),
+        (503, "strata_start_failed", CaretakerModelLoadFailed),
+        (503, "strata_wake_timeout", CaretakerModelLoadFailed),
+        (503, "vram_limit_exceeded", CaretakerVramExceeded),
+    ]
+    for status, code, expected in cases:
+        client = _make_client(lambda req, s=status, c=code: _err(s, c, "nope"))
+        with pytest.raises(expected) as excinfo:
+            await client.ensure("qwen4-35b-a3b-loop", engine="strata")
+        assert not isinstance(excinfo.value, CaretakerEngineStartConflict), code
+
+
+async def test_release_posts_the_engine_release_route_with_an_empty_json_body() -> None:
+    """``engine="strata"`` → ``POST /strata/release`` with ``{}``."""
+    captured: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured["method"] = req.method
+        captured["path"] = req.url.path
+        captured["body"] = req.content
+        captured["authorization"] = req.headers.get("authorization")
+        return _ok({"ok": True, "up": False, "model": "qwen4-35b-a3b"})
+
+    client = _make_client(handler)
+    result = await client.release("strata")
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/strata/release"
+    assert json.loads(captured["body"]) == {}
+    assert captured["authorization"] == "Bearer secret"
+    assert result["model"] == "qwen4-35b-a3b"
+
+
+async def test_release_without_an_engine_keeps_llamas_unload_route() -> None:
+    """``None`` and ``llama`` are the pre-existing unload contract."""
+    for engine in (None, "llama"):
+        captured: dict = {}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            captured["path"] = req.url.path
+            return _ok({"ok": True, "is_unloaded": True})
+
+        await _make_client(handler).release(engine)
+        assert captured["path"] == "/unload", engine
+
+
+async def test_release_typed_503_carries_the_daemons_code() -> None:
+    """A failed stop is a typed release failure, not a generic error."""
+    client = _make_client(
+        lambda req: _err(503, "strata_stop_failed", "process group survived SIGKILL")
+    )
+
+    with pytest.raises(CaretakerReleaseFailed) as excinfo:
+        await client.release("strata")
+
+    error = excinfo.value
+    assert error.code == "strata_stop_failed"
+    assert error.status_code == 503
+    assert error.engine == "strata"
+    assert "strata_stop_failed" in str(error)
+    assert "SIGKILL" in str(error)
+
+
+async def test_release_auth_rejection_is_availability_not_a_stop_failure() -> None:
+    """401/403/404 mean the release was NOT processed (key/route mismatch).
+
+    Classified as availability, exactly like ``/unload``: a deployment mismatch
+    must not be reported as "the engine refused to stop".
+    """
+    for status in (401, 403, 404):
+        client = _make_client(lambda req, s=status: httpx.Response(s, json={}))
+        with pytest.raises(CaretakerUnavailable) as excinfo:
+            await client.release("strata")
+        assert excinfo.value.status_code == status
+        assert not isinstance(excinfo.value, CaretakerReleaseFailed), status
+
+
+async def test_release_transport_error_is_unavailable() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("conn refused")
+
+    client = _make_client(handler)
+    with pytest.raises(CaretakerUnavailable) as excinfo:
+        await client.release("strata")
+    assert excinfo.value.status_code is None
+
+
+async def test_release_non_json_200_is_unavailable() -> None:
+    """Same defensive 200 parsing as every other endpoint."""
+    client = _make_client(lambda req: httpx.Response(200, text="<html>oops</html>"))
+    with pytest.raises(CaretakerUnavailable):
+        await client.release("strata")

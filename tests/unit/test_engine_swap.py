@@ -1,0 +1,558 @@
+"""Engine swap: a start conflict releases the warm engine, then retries once.
+
+Measured defect (2026-12-09): two catalogue entries share ONE Strata engine on
+port 11460 and only one can be warm (~24.2 GiB each on a 28 GiB host).  Asking
+Guardian for the other model made the activation path POST ``/strata/ensure``,
+caretaker answered its typed ``strata_start_conflict`` (caretaker's remedy is
+literally "release, then ensure") and Guardian surfaced that as an error.  A
+model switch through the gateway was therefore impossible without an operator.
+
+Operator decision (2026-12-09, verbatim): "als guardian een ander model
+aanspreekt via dezelfde caretaker, dan moet het oude model/profiel unloaden, en
+het andere profiel/model geladen worden".
+
+Contract pinned here:
+
+* ONLY the typed start conflict (``strata_start_conflict``) triggers a swap;
+  every other rejection — including a ``409`` for another reason — keeps
+  today's typed failure and touches no engine (killing a running engine because
+  of an unrelated 400/500 is the failure mode this must not introduce);
+* the swap is bounded: exactly one release and ONE retry of the ensure, never a
+  retry loop;
+* it is serialised: a second request during a swap neither releases again nor
+  starts a second swap — it waits, then re-ensures into the engine the first
+  request started;
+* fail closed: a failed release or a failed retry raises a typed error naming
+  the FAILED STAGE, so the client never sees a silent success or a half-swapped
+  engine reported as healthy;
+* the swap is logged as one greppable line naming BOTH models, so a
+  measurement can tell a swap happened.
+
+The caretaker here is a hermetic stand-in behind ``httpx.MockTransport``: by
+default a state machine that mirrors the real surface (``/strata/ensure``
+refuses another model while one is warm, ``/strata/release`` frees it), and for
+error cases a scripted responder.  It records ``(method, path, status)`` in call
+order, so the tests assert the exact call sequence rather than just the final
+status.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+
+from app.engine.manager import ModelLoadError
+from app.gateway import caretaker_runtime as crt
+from app.gateway.caretaker_client import CaretakerClient
+
+STRATA_URL = "http://127.0.0.1:11460/v1"
+LLAMA_URL = "http://127.0.0.1:11440/v1"
+MANAGEMENT_URL = "http://caretaker.test:11441"
+
+ENGINE = "strata"
+# The two catalogue entries that share the one engine: the normal qwen4 profile
+# and the Loop variant.  Only one can be warm at a time.
+WARM_MODEL = "qwen4-35b-a3b"
+REQUESTED_MODEL = "qwen4-35b-a3b-loop"
+
+CONFLICT_CODE = "strata_start_conflict"
+
+
+def _conflict_body(running: str = WARM_MODEL, wanted: str = REQUESTED_MODEL) -> dict:
+    """The real ``strata_start_conflict`` body (caretaker's top-level shape)."""
+    return {
+        "error": CONFLICT_CODE,
+        "message": (
+            f"this caretaker started the engine for model {running!r} "
+            f"(profile '/state/strata/{running}.profile.json'); release it "
+            f"before starting model {wanted!r} "
+            f"(profile '/state/strata/{wanted}.profile.json')"
+        ),
+    }
+
+
+def _ensure_body(model: str, *, already_running: bool = False) -> dict:
+    """``POST /strata/ensure`` 200 body, as caretaker actually returns it."""
+    return {
+        "engine": ENGINE,
+        "up": True,
+        "pid": None,
+        "candidates": [model],
+        "configured": True,
+        "model": model,
+        "profile": f"/state/strata/{model}.profile.json",
+        "profile_source": "model",
+        "idle_seconds": 600.0,
+        "idle_error": None,
+        "ok": True,
+        "already_running": already_running,
+    }
+
+
+def _release_body(released: str | None) -> dict:
+    """``POST /strata/release`` 200 body (caretaker's ``_snapshot(up=False)``)."""
+    return {
+        "engine": ENGINE,
+        "up": False,
+        "pid": None,
+        "candidates": [WARM_MODEL, REQUESTED_MODEL],
+        "configured": False,
+        "model": released,
+        "profile": None if released is None else f"/state/strata/{released}.profile.json",
+        "profile_source": "model" if released else "env",
+        "idle_seconds": 600.0,
+        "idle_error": None,
+        "ok": True,
+    }
+
+
+def _stopped_body() -> dict:
+    return {
+        "error": "strata_stop_failed",
+        "message": "strata did not stop: process group survived SIGKILL",
+    }
+
+
+def _wake_timeout_body() -> dict:
+    return {"error": "strata_wake_timeout", "message": "strata did not become ready within 120s"}
+
+
+class _FakeCaretaker:
+    """Caretaker's strata surface behind ``httpx.MockTransport``.
+
+    Two modes:
+
+    * ``ensure_script`` given — the ensures are answered from that list, in
+      order (error cases and exact boundedness).  An extra ensure raises, so a
+      retry loop cannot pass silently.
+    * otherwise — a state machine: ``warm`` is the model currently served
+      (``None`` = down).  An ensure for another model is refused with the real
+      ``strata_start_conflict`` body, exactly like caretaker's
+      ``_refuse_target_switch``; a release frees the engine and reports which
+      model it released, exactly like ``_snapshot(up=False)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        warm: str | None = WARM_MODEL,
+        release_status: int = 200,
+        ensure_script: list[tuple[int, dict]] | None = None,
+    ) -> None:
+        self.warm = warm
+        self.release_status = release_status
+        self.ensure_script = list(ensure_script) if ensure_script is not None else None
+        self.calls: list[tuple[str, str, int]] = []
+        self.released_models: list[str | None] = []
+        self.release_bodies: list[dict] = []
+        self.ensure_bodies: list[dict] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        # A real yield point: concurrent callers interleave exactly like they
+        # would against the daemon (the swap lock is what serialises them).
+        await asyncio.sleep(0)
+        path = request.url.path
+        body = json.loads(request.content or b"{}")
+        if path == "/strata/ensure":
+            self.ensure_bodies.append(body)
+            status, payload = self._ensure(body.get("model"))
+        elif path == "/strata/release":
+            self.release_bodies.append(body)
+            status, payload = self._release()
+        else:  # pragma: no cover - a wrong route is a test bug, not a case
+            raise AssertionError(f"unexpected caretaker call: {request.method} {path}")
+        self.calls.append((request.method, path, status))
+        return httpx.Response(status, json=payload)
+
+    def _ensure(self, model: str | None) -> tuple[int, dict]:
+        if self.ensure_script is not None:
+            if not self.ensure_script:
+                raise AssertionError("unexpected extra /strata/ensure (retry loop?)")
+            return self.ensure_script.pop(0)
+        if self.warm is not None and self.warm != model:
+            return 503, _conflict_body(self.warm, model or "")
+        already_running = self.warm == model
+        self.warm = model
+        return 200, _ensure_body(model or "", already_running=already_running)
+
+    def _release(self) -> tuple[int, dict]:
+        if self.release_status != 200:
+            return self.release_status, _stopped_body()
+        released = self.warm
+        self.released_models.append(released)
+        self.warm = None
+        return 200, _release_body(released)
+
+    def client(self) -> CaretakerClient:
+        return CaretakerClient(
+            management_url=MANAGEMENT_URL,
+            api_key="secret",
+            _transport=httpx.MockTransport(self),
+        )
+
+    @property
+    def release_calls(self) -> list[tuple[str, str, int]]:
+        return [call for call in self.calls if call[1] == "/strata/release"]
+
+    @property
+    def ensure_calls(self) -> list[tuple[str, str, int]]:
+        return [call for call in self.calls if call[1] == "/strata/ensure"]
+
+
+def _manager() -> SimpleNamespace:
+    """The ModelManager surface the activation path touches, in memory only."""
+    models = {
+        WARM_MODEL: {"engines": {ENGINE: {}}, "default_engine": ENGINE},
+        REQUESTED_MODEL: {"engines": {ENGINE: {}}, "default_engine": ENGINE},
+    }
+    return SimpleNamespace(
+        models=models,
+        is_switch_allowed=Mock(return_value=True),
+        resolve_model=Mock(side_effect=lambda name: name),
+        current_runtime_uses_mmproj=Mock(return_value=False),
+        current_model=WARM_MODEL,
+        save_current_context=AsyncMock(),
+        restore_current_context=AsyncMock(),
+        mark_loaded_by_caretaker=Mock(),
+        backend_serves_model=AsyncMock(return_value=False),
+        backend_health_ok=AsyncMock(return_value=False),
+        _config_drifted=Mock(return_value=False),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_state():
+    """Reset the runtime's module-global state (dependencies + swap bookkeeping).
+
+    ``getattr`` keeps the fixture from masking the behaviour under test on a
+    head that has no swap state: the tests must fail on the missing swap, not on
+    the fixture.
+    """
+    crt.init(model_manager=None, caretaker_client=None)
+    getattr(crt, "_swap_locks", {}).clear()
+    getattr(crt, "_swap_generations", {}).clear()
+    yield
+    crt.init(model_manager=None, caretaker_client=None)
+    getattr(crt, "_swap_locks", {}).clear()
+    getattr(crt, "_swap_generations", {}).clear()
+
+
+def _wire(fake: _FakeCaretaker) -> SimpleNamespace:
+    manager = _manager()
+    crt.init(model_manager=manager, caretaker_client=fake.client())
+    return manager
+
+
+async def _activate(model: str = REQUESTED_MODEL) -> str:
+    """Run the activation path exactly as the request hotpath does."""
+    return await crt.ensure_backend(
+        model=model,
+        engine=ENGINE,
+        local_fallback=AsyncMock(),
+    )
+
+
+# ── the swap itself ──────────────────────────────────────────────────
+
+
+async def test_a_start_conflict_swaps_and_succeeds_with_the_exact_sequence() -> None:
+    """The whole point: ensure → conflict → release → ensure → 200.
+
+    The recorded sequence is the evidence — a passing final status alone could
+    also come from a restart or a lucky retry.
+    """
+    fake = _FakeCaretaker()
+    manager = _wire(fake)
+
+    result = await _activate()
+
+    assert result == "remote"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/release", 200),
+        ("POST", "/strata/ensure", 200),
+    ]
+    # The release reported the warm profile, and the retry asked for the
+    # requested model — not a repeat of the model that was just released.
+    assert fake.released_models == [WARM_MODEL]
+    assert [body["model"] for body in fake.ensure_bodies] == [
+        REQUESTED_MODEL,
+        REQUESTED_MODEL,
+    ]
+    assert fake.warm == REQUESTED_MODEL
+    # The swap ends exactly like a normal remote ensure: the requested model is
+    # mirrored into the gateway state, so the request forwards to the engine.
+    manager.mark_loaded_by_caretaker.assert_called_once_with(
+        REQUESTED_MODEL, enable_vision=False, context_hint=None
+    )
+
+
+async def test_a_start_conflict_carried_as_a_409_still_swaps() -> None:
+    """The conflict is recognised by its CODE, whichever status carries it.
+
+    The issue reported this refusal as ``409``; caretaker's own strata surface
+    answers ``503`` for every ``StrataLifecycleError`` (``caretaker/server.py``).
+    Keying the swap on the status alone would either never fire or fire on
+    unrelated 409s; the typed code is the discriminator, and both carriers
+    reach the same bounded swap.
+    """
+    fake = _FakeCaretaker(
+        ensure_script=[(409, _conflict_body()), (200, _ensure_body(REQUESTED_MODEL))]
+    )
+    _wire(fake)
+
+    result = await _activate()
+
+    assert result == "remote"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 409),
+        ("POST", "/strata/release", 200),
+        ("POST", "/strata/ensure", 200),
+    ]
+
+
+# ── everything else keeps today's behaviour ──────────────────────────
+
+
+async def test_another_409_keeps_the_typed_failure_and_releases_nothing() -> None:
+    """A 409 for a different reason is not a license to kill the engine.
+
+    ``model_engine_not_served`` means "wrong route", ``model_entry_not_launchable``
+    means "bad entry", ``strata_engine_running`` means "the other engine holds
+    the GPU": none is repaired by unloading a healthy engine, and that
+    unrelated-rejection release is precisely the failure mode to avoid.
+    """
+    bodies = (
+        {
+            "error": "model_engine_not_served",
+            "message": "use POST /strata/ensure for it",
+            "serve_route": "/strata/ensure",
+        },
+        {"error": "model_entry_not_launchable", "message": "no launch spec"},
+        {"error": "strata_engine_running", "message": "the other engine holds the GPU"},
+    )
+    for body in bodies:
+        fake = _FakeCaretaker(ensure_script=[(409, body)])
+        _wire(fake)
+
+        with pytest.raises(ModelLoadError) as excinfo:
+            await _activate()
+
+        assert "409" in str(excinfo.value), body["error"]
+        assert fake.calls == [("POST", "/strata/ensure", 409)], body["error"]
+
+
+async def test_a_server_error_keeps_the_typed_failure_and_releases_nothing() -> None:
+    """A 500 must never turn into a destructive release."""
+    fake = _FakeCaretaker(ensure_script=[(500, {"detail": "boom"})])
+    _wire(fake)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await _activate()
+
+    assert "500" in str(excinfo.value)
+    assert fake.calls == [("POST", "/strata/ensure", 500)]
+
+
+async def test_a_different_503_code_keeps_the_load_failed_mapping() -> None:
+    """``strata_wake_timeout`` on the FIRST ensure is today's 503 path.
+
+    Pinned as-is: the pre-existing engine-503 mapping is ``ModelLoadError`` with
+    the model named, and this change must not alter it (carrying the daemon's own
+    code through that mapping is a separate, repo-wide decision).
+    """
+    fake = _FakeCaretaker(ensure_script=[(503, _wake_timeout_body())])
+    _wire(fake)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await _activate()
+
+    assert type(excinfo.value) is ModelLoadError  # not an EngineSwapError
+    assert REQUESTED_MODEL in str(excinfo.value)
+    assert fake.release_calls == []
+
+
+async def test_the_happy_path_issues_no_release() -> None:
+    """A warm engine already serving the requested model is adopted as it is."""
+    fake = _FakeCaretaker(warm=REQUESTED_MODEL)
+    _wire(fake)
+
+    result = await _activate()
+
+    assert result == "remote"
+    assert fake.calls == [("POST", "/strata/ensure", 200)]
+    assert fake.release_calls == []
+
+
+# ── fail closed, naming the stage ────────────────────────────────────
+
+
+async def test_a_release_failure_fails_closed_naming_the_release_stage() -> None:
+    """Release failed → typed error, no retry, no success claim."""
+    fake = _FakeCaretaker(release_status=503, ensure_script=[(503, _conflict_body())])
+    manager = _wire(fake)
+
+    with pytest.raises(crt.EngineSwapError) as excinfo:
+        await _activate()
+
+    error = excinfo.value
+    assert error.stage == "release"
+    assert error.engine == ENGINE
+    assert error.model == REQUESTED_MODEL
+    assert error.released is None
+    # One ensure + one release attempt: the retry must NOT run on a half-swapped
+    # engine (the script would raise on a third call as well).
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/release", 503),
+    ]
+    assert "strata_stop_failed" in str(error)
+    # A half-swapped engine is never reported as healthy: the gateway must not
+    # stamp the requested model as loaded.
+    manager.mark_loaded_by_caretaker.assert_not_called()
+
+
+async def test_a_failed_retry_fails_closed_naming_the_ensure_stage() -> None:
+    """The release worked, the start did not → typed error naming the retry."""
+    fake = _FakeCaretaker(
+        ensure_script=[(503, _conflict_body()), (503, _wake_timeout_body())]
+    )
+    manager = _wire(fake)
+
+    with pytest.raises(crt.EngineSwapError) as excinfo:
+        await _activate()
+
+    error = excinfo.value
+    assert error.stage == "ensure"
+    assert error.released == WARM_MODEL
+    assert "the ensure stage" in str(error)
+    assert WARM_MODEL in str(error)  # what was freed stays visible
+    manager.mark_loaded_by_caretaker.assert_not_called()
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/release", 200),
+        ("POST", "/strata/ensure", 503),
+    ]
+
+
+async def test_a_second_conflict_on_the_retry_is_not_retried_again() -> None:
+    """One swap attempt, never a loop.
+
+    A retry that conflicts again means something else owns the engine now.  The
+    answer is a typed failure, not another release — repeating release/ensure
+    would let one request unload another request's freshly started engine.
+    """
+    fake = _FakeCaretaker(
+        ensure_script=[(503, _conflict_body()), (503, _conflict_body())]
+    )
+    manager = _wire(fake)
+
+    with pytest.raises(crt.EngineSwapError) as excinfo:
+        await _activate()
+
+    assert excinfo.value.stage == "ensure"
+    manager.mark_loaded_by_caretaker.assert_not_called()
+    assert len(fake.release_calls) == 1
+    assert len(fake.ensure_calls) == 2  # the conflict, then ONE retry
+
+
+async def test_a_failed_swap_never_runs_the_local_lifecycle() -> None:
+    """Even a failed swap keeps the daemon as the only controller.
+
+    The caretaker owns this engine (it is warm and its surface answered), so a
+    local ``load()``/``switch_model()`` would race a second controller on the same
+    GPU and launch-args file. The typed failure is the safe outcome — the exact
+    invariant every other caretaker rejection already preserves.
+    """
+    fake = _FakeCaretaker(release_status=503, ensure_script=[(503, _conflict_body())])
+    _wire(fake)
+    fallback = AsyncMock()
+
+    with pytest.raises(crt.EngineSwapError):
+        await crt.ensure_backend(
+            model=REQUESTED_MODEL, engine=ENGINE, local_fallback=fallback
+        )
+
+    fallback.assert_not_awaited()
+
+
+# ── concurrency ──────────────────────────────────────────────────────
+
+
+async def test_two_concurrent_requests_release_once_and_both_succeed() -> None:
+    """A second request during a swap must not release (or swap) again.
+
+    Both callers ask for the same model while the other one is warm.  The winner
+    performs the swap; the waiter must re-ensure into the engine the winner just
+    started instead of unloading it and starting it a second time — otherwise
+    two concurrent requests cost two 24 GiB load cycles and can leave the engine
+    down.
+    """
+    fake = _FakeCaretaker()
+    _wire(fake)
+
+    first, second = await asyncio.gather(_activate(), _activate())
+
+    assert (first, second) == ("remote", "remote")
+    assert fake.released_models == [WARM_MODEL], "exactly one release"
+    assert len(fake.release_calls) == 1
+    assert fake.warm == REQUESTED_MODEL
+    # Both callers were satisfied by an ensure that returned 200; the waiter's
+    # retry did not ask for a release.
+    assert [call[2] for call in fake.ensure_calls].count(200) == 2
+    assert len(fake.ensure_calls) == 4  # 2 conflicts + 2 served ensures
+
+
+# ── the log line is evidence ─────────────────────────────────────────
+
+
+async def test_the_swap_logs_one_greppable_line_naming_both_models(caplog) -> None:
+    """The log line is how a measurement sees that a swap happened.
+
+    Stable tag (``ENGINE_SWAP``) plus the two model names on one line: a grep
+    must find the event and both identities without parsing prose.
+    """
+    fake = _FakeCaretaker()
+    _wire(fake)
+
+    with caplog.at_level(logging.INFO, logger="Guardian"):
+        await _activate()
+
+    swaps = [
+        record.getMessage()
+        for record in caplog.records
+        if "ENGINE_SWAP" in record.getMessage()
+    ]
+    assert len(swaps) == 1, swaps
+    line = swaps[0]
+    assert f"engine={ENGINE}" in line
+    assert f"released={WARM_MODEL}" in line
+    assert f"started={REQUESTED_MODEL}" in line
+    assert CONFLICT_CODE in line
+
+
+async def test_a_failed_swap_logs_the_failure_with_the_stage(caplog) -> None:
+    """A failed swap is logged as a failure naming the stage — never as success."""
+    fake = _FakeCaretaker(release_status=503, ensure_script=[(503, _conflict_body())])
+    _wire(fake)
+
+    with caplog.at_level(logging.INFO, logger="Guardian"):
+        with pytest.raises(crt.EngineSwapError):
+            await _activate()
+
+    failures = [
+        record.getMessage()
+        for record in caplog.records
+        if "ENGINE_SWAP" in record.getMessage()
+    ]
+    assert len(failures) == 1, failures
+    line = failures[0]
+    assert "stage=release" in line
+    assert "released=none" in line
+    assert f"started={REQUESTED_MODEL}" in line
