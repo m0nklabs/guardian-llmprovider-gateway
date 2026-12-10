@@ -281,7 +281,7 @@ class TestAllowRecords:
             record = _only_record()
             assert record["decision"] == audit.ALLOW
             assert record["reason"] == audit.REASON_SCOPE_GRACE
-            assert record["scopes"] == ["admin", "capture-export", "client", "operator"]
+            assert record["scopes"] == ["admin", "capture-export", "client", "notices-read", "operator"]
             assert record["key_name"] == "legacy-agent"
         finally:
             scopes._TIMESTAMP_CACHE.clear()

@@ -29,6 +29,8 @@ from app.proxy import auth, metrics, scopes, server
 # ── Key fixtures ───────────────────────────────────────────────────────
 
 CLIENT_TOKEN = "client_0000000000000000000000000000c1"
+MONITOR_TOKEN = "monitor-token-notices-read"
+CLIENT_MONITOR_TOKEN = "monitor-token-client"
 OPERATOR_TOKEN = "operator_00000000000000000000000000c2"
 ADMIN_TOKEN = "admin_00000000000000000000000000000c3"
 CAPTURE_TOKEN = "capture_000000000000000000000000000c4"
@@ -57,6 +59,16 @@ KEYS: dict[str, dict] = {
         "name": "capture-exporter",
         "created_at": 4,
         "metadata": {"scopes": ["capture-export"]},
+    },
+    MONITOR_TOKEN: {
+        "name": "engine-monitor",
+        "created_at": 8,
+        "metadata": {"scopes": ["notices-read"]},
+    },
+    CLIENT_MONITOR_TOKEN: {
+        "name": "engine-monitor-with-inference",
+        "created_at": 9,
+        "metadata": {"scopes": ["client", "notices-read"]},
     },
     LEGACY_TOKEN: {"name": "legacy-unscoped", "created_at": 5, "metadata": {}},
     TYPO_TOKEN: {
@@ -294,6 +306,7 @@ class TestExplicitScopes:
             "admin",
             "capture-export",
             "client",
+            "notices-read",
             "operator",
         ]
         assert by_name["legacy-unscoped"]["scopes"] is None
@@ -643,3 +656,66 @@ class TestMalformedVersusAbsentDeadline:
         parsed = scopes.configured_enforced_after()
         assert parsed is not None
         assert parsed.isoformat().startswith("2026-11-11")
+
+
+class TestNoticesReadScope:
+    """A monitoring key reads the routing notices and nothing else.
+
+    Requested by the consumer that runs the nightly bare-id check (2026-12-10): it must be
+    able to tell "engine deliberately held" from "caretaker broken", without being handed a
+    key that can also run inference, drive lifecycle or mint credentials.
+    """
+
+    @staticmethod
+    def _stub_notices(monkeypatch):
+        async def _fake(client_id, *, limit=50):
+            return {"count": 0, "notices": [], "limit": limit}
+
+        monkeypatch.setattr(server._admin_api, "engine_notices", _fake)
+
+    def test_a_monitor_key_reads_the_notices(self, proxy_client, monkeypatch):
+        self._stub_notices(monkeypatch)
+
+        response = _call(proxy_client, "get", "/api/engine-notices", token=MONITOR_TOKEN)
+
+        assert response.status_code == 200
+
+    def test_a_monitor_key_does_not_gain_inference(self, proxy_client, monkeypatch):
+        """`notices-read` must not imply `client` — the point of an orthogonal class."""
+        self._stub_notices(monkeypatch)
+
+        response = _call(
+            proxy_client, "get", "/api/engine-notices", token=MONITOR_TOKEN
+        )
+        assert response.status_code == 200
+
+        inference = proxy_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {MONITOR_TOKEN}"},
+            json={"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert inference.status_code == 403
+        assert inference.json()["detail"]["type"] == "insufficient_scope"
+
+    def test_a_plain_client_is_told_exactly_what_it_lacks(self, proxy_client):
+        response = _call(proxy_client, "get", "/api/engine-notices", token=CLIENT_TOKEN)
+
+        assert response.status_code == 403
+        detail = response.json()["detail"]
+        assert detail["required_scope"] == "notices-read"
+        assert detail["granted_scopes"] == ["client"]
+
+    def test_admin_keeps_access_through_the_implication_chain(self, proxy_client, monkeypatch):
+        self._stub_notices(monkeypatch)
+
+        response = _call(proxy_client, "get", "/api/engine-notices", token=ADMIN_TOKEN)
+
+        assert response.status_code == 200
+
+    def test_the_class_grants_only_the_read_surface(self, proxy_client, monkeypatch):
+        """The notices route is the whole grant: the admin API stays closed."""
+        self._stub_notices(monkeypatch)
+
+        for path in ("/api/keys", "/api/status"):
+            response = _call(proxy_client, "get", path, token=MONITOR_TOKEN)
+            assert response.status_code == 403, path
