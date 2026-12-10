@@ -656,7 +656,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             owner=client_id,
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
-                                engine=_engine_for_activation(reload_model),
+                                engine=engine or _engine_for_activation(reload_model),
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
@@ -748,7 +748,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=_engine_for_activation(desired_model),
+                                                engine=engine or _engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 pre_switch_save=True,
@@ -764,7 +764,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=_engine_for_activation(desired_model),
+                                                engine=engine or _engine_for_activation(desired_model),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 local_fallback=lambda: _model_manager.load(
