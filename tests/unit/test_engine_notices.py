@@ -272,3 +272,46 @@ def test_the_reader_goes_through_the_tail_reader(tmp_path: Path, monkeypatch) ->
     notices.read_notices(limit=7, path=tmp_path / "engine-notices.jsonl")
 
     assert seen == [(tmp_path / "engine-notices.jsonl", 7)]
+
+
+# ── the hold declaration a consumer will parse ──
+
+
+def test_the_unencoded_offset_is_repaired_rather_than_stored_broken() -> None:
+    """`+` in a query string arrives as a space; the record must not keep it.
+
+    Measured on production 2026-12-10 23:30Z: the stored value was
+    "2026-12-10T23:35:04 00:00", which no consumer can parse.
+    """
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04 00:00")
+        == "2026-12-10T23:35:04+00:00"
+    )
+
+
+def test_a_hold_is_canonicalised_to_utc() -> None:
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04+02:00")
+        == "2026-12-10T21:35:04+00:00"
+    )
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04Z")
+        == "2026-12-10T23:35:04+00:00"
+    )
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04")
+        == "2026-12-10T23:35:04+00:00"
+    )
+
+
+def test_an_unparseable_hold_is_rejected() -> None:
+    """Better a 400 than a record a monitor cannot interpret."""
+    import pytest
+
+    with pytest.raises(ValueError):
+        notices.normalize_hold_until("tomorrow-ish")
+
+
+def test_no_hold_stays_none() -> None:
+    assert notices.normalize_hold_until(None) is None
+    assert notices.normalize_hold_until("   ") is None

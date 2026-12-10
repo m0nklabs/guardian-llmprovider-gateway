@@ -603,6 +603,11 @@ async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any
     # can move a bare model id to another engine, so it is also the one that has to leave
     # a record (app/gateway/engine_notices.py). Read first — afterwards there is nothing
     # left to compare against.
+    try:
+        hold_until = _engine_notices.normalize_hold_until(hold_until)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     engines_before = _engine_notices.snapshot_default_engines(
         getattr(_model_manager, "models", None)
     )
