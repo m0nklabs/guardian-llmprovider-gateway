@@ -136,8 +136,15 @@ def record_changes(
             for change in changes
         ]
         target.parent.mkdir(parents=True, exist_ok=True)
+        # A crash can leave a partial final line with no newline. Appending straight onto
+        # it would glue the next record to that fragment, and `read_notices` would then
+        # discard BOTH as one malformed line — while this function reported the new record
+        # as written. Repair the boundary first: the fragment stays unreadable (it already
+        # is), the new records start on a line of their own.
+        needs_leading_newline = _ends_mid_line(target)
+        payload = ("\n" if needs_leading_newline else "") + "\n".join(lines) + "\n"
         with target.open("a", encoding="utf-8") as handle:
-            handle.write("\n".join(lines) + "\n")
+            handle.write(payload)
     except Exception as exc:  # noqa: BLE001 — see below, the contract is unconditional
         # The reload already succeeded; a monitor losing its evidence must not turn that
         # into a failed reload. Loud, because the evidence *is* the point of this module.
@@ -154,6 +161,18 @@ def record_changes(
         )
         return 0
     return len(lines)
+
+
+def _ends_mid_line(target: Path) -> bool:
+    """True when the file exists, is non-empty and does not end with a newline."""
+    try:
+        if target.stat().st_size == 0:
+            return False
+        with target.open("rb") as probe:
+            probe.seek(-1, os.SEEK_END)
+            return probe.read(1) != b"\n"
+    except OSError:
+        return False
 
 
 def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str, Any]]:
@@ -173,7 +192,15 @@ def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str,
         logger.warning("ENGINE_NOTICE_READ_FAILED path=%s error=%s", target, exc)
         return []
     records: list[dict[str, Any]] = []
-    for line in raw[-max(1, int(limit)) :] if limit else raw:
+    try:
+        cap = int(limit)
+    except (TypeError, ValueError):
+        cap = 50
+    if cap <= 0:
+        # Never the whole history: an append-only file grows without bound, and a caller
+        # asking for zero records must not receive every record ever written.
+        return []
+    for line in raw[-cap:]:
         line = line.strip()
         if not line:
             continue

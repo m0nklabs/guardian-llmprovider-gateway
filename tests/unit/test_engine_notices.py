@@ -180,3 +180,33 @@ def test_a_serialisation_error_does_not_escape_the_writer(tmp_path: Path) -> Non
     )
 
     assert written == 0
+
+
+def test_appending_after_a_torn_line_keeps_the_new_record(tmp_path: Path) -> None:
+    """A crash fragment must not swallow the record that lands after it (review finding)."""
+    target = tmp_path / "engine-notices.jsonl"
+    target.write_text('{"model": "old", "engi', encoding="utf-8")  # no trailing newline
+
+    written = notices.record_changes(
+        [{"model": "new", "engine_from": "strata", "engine_to": "basalt"}],
+        by="admin",
+        path=target,
+    )
+
+    assert written == 1
+    records = notices.read_notices(path=target)
+    assert [record["model"] for record in records] == ["new"]
+
+
+def test_a_zero_limit_returns_no_records_never_the_history(tmp_path: Path) -> None:
+    """`limit=0` is falsy, and the first version of the reader answered it with everything."""
+    target = tmp_path / "engine-notices.jsonl"
+    notices.record_changes(
+        [{"model": f"m{i}", "engine_from": "strata", "engine_to": "basalt"} for i in range(5)],
+        by="admin",
+        path=target,
+    )
+
+    assert notices.read_notices(limit=0, path=target) == []
+    assert notices.read_notices(limit=-3, path=target) == []
+    assert len(notices.read_notices(limit=2, path=target)) == 2
