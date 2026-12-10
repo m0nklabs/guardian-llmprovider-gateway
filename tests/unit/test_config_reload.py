@@ -185,3 +185,126 @@ async def test_reload_config_skips_retry_defaulting_when_settings_failed(monkeyp
     assert "cloud_retry" in result["not_reloaded"]
     # cloud_retry untouched (config stayed at its pre-reload value)
     assert limiter.config.enabled is False
+
+# ── engine notices: the reload is what applies a routing change, so it records it ──
+
+
+class _CatalogueManager:
+    """A model manager whose catalogue only moves when it is asked to refresh.
+
+    Mirrors the real registry: `models` is refreshed lazily against the file's mtime, so
+    without an explicit refresh a caller comparing "before" against "after" reads the same
+    stale dict twice. That is exactly how the first version of this feature lost a
+    production flip on 2026-12-10 18:02Z.
+    """
+
+    def __init__(self, before: dict, after: dict) -> None:
+        self.models = before
+        self._after = after
+        self.refresh_calls = 0
+
+    def refresh_models(self) -> None:
+        self.refresh_calls += 1
+        self.models = self._after
+
+
+def _patch_reload_subsystems(monkeypatch, admin_api, manager) -> None:
+    monkeypatch.setattr(admin_api, "_model_manager", manager)
+    monkeypatch.setattr(admin_api, "_provider_registry", MagicMock())
+    monkeypatch.setattr(admin_api, "_failover_registry", MagicMock())
+    monkeypatch.setattr(admin_api, "_cloud_catalog", MagicMock())
+    monkeypatch.setattr(admin_api, "_get_capture_controller", lambda: _FakeController())
+    monkeypatch.setattr(admin_api, "_failover_health", MagicMock())
+    monkeypatch.setattr(admin_api, "_cloud_rate_limiter", _FakeRateLimiter())
+    monkeypatch.setattr(
+        admin_api, "_reload_settings_config", MagicMock(return_value={"cloud_retry": {}})
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_default_engine_flip_lands_in_the_notice_record(monkeypatch, tmp_path):
+    import json as _json
+
+    from app.gateway import admin_api
+
+    notices_file = tmp_path / "engine-notices.jsonl"
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(notices_file))
+    manager = _CatalogueManager(
+        {"qwen4": {"default_engine": "strata"}},
+        {"qwen4": {"default_engine": "basalt"}},
+    )
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config(
+        "tmp-flip-reload", hold_until="2026-12-10T18:06:00+00:00"
+    )
+
+    assert manager.refresh_calls == 1, "the after-snapshot must come from a refresh"
+    assert result["engine_notices"] == 1
+    record = _json.loads(notices_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert record["model"] == "qwen4"
+    assert record["engine_from"] == "strata"
+    assert record["engine_to"] == "basalt"
+    assert record["by"] == "tmp-flip-reload"
+    assert record["hold_until"] == "2026-12-10T18:06:00+00:00"
+    assert record["component"] == "guardian"
+
+
+@pytest.mark.asyncio
+async def test_a_reload_that_moves_nothing_writes_no_notice(monkeypatch, tmp_path):
+    from app.gateway import admin_api
+
+    notices_file = tmp_path / "engine-notices.jsonl"
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(notices_file))
+    manager = _CatalogueManager(
+        {"qwen4": {"default_engine": "strata"}},
+        {"qwen4": {"default_engine": "strata"}},
+    )
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config("tmp-verify")
+
+    assert result["engine_notices"] == 0
+    assert not notices_file.exists(), "no change must leave no record at all"
+
+
+@pytest.mark.asyncio
+async def test_a_manager_without_the_refresh_hook_says_so(monkeypatch, tmp_path):
+    """`engine_notices: 0` must mean "nothing moved", never "I could not tell".
+
+    Review point (2026-12-10): with a plain `callable()` guard, a manager lacking the hook
+    produced a confident zero — the same silent emptiness as the production bug #210 fixes,
+    one layer down.
+    """
+    from app.gateway import admin_api
+
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(tmp_path / "n.jsonl"))
+    manager = MagicMock()          # no refresh_models attribute at all
+    del manager.refresh_models
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config("tmp-verify")
+
+    assert result["engine_notices"] == 0
+    assert result["engine_notices_available"] is False, (
+        "a zero it could not verify must be attributable, not authoritative"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failing_refresh_also_reports_notices_unavailable(monkeypatch, tmp_path):
+    """A refresh that raises leaves stale state — the zero must not claim observability."""
+    from app.gateway import admin_api
+
+    notices_file = tmp_path / "engine-notices.jsonl"
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(notices_file))
+    manager = MagicMock()
+    manager.models = {"qwen4": {"default_engine": "strata"}}
+    manager.refresh_models.side_effect = RuntimeError("catalogue unreadable")
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config("tmp-verify")
+
+    assert result["engine_notices"] == 0
+    assert result["engine_notices_available"] is False
+    assert not notices_file.exists()
