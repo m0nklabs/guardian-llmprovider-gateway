@@ -128,6 +128,7 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     # minting a key or refreshing a catalog is a control-plane act.
     ("GET", "/api/keys"): Scope.OPERATOR,
     ("POST", "/api/keys"): Scope.ADMIN,
+    ("GET", "/api/engine-notices"): Scope.ADMIN,
     ("POST", "/api/config/reload"): Scope.ADMIN,
     ("GET", "/api/cloud/ratelimit-stats"): Scope.ADMIN,
     ("GET", "/api/cloud/providers"): Scope.ADMIN,

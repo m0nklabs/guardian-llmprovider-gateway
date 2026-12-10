@@ -1469,16 +1469,33 @@ async def refresh_cloud_catalog(client_id: str = Depends(verify_api_key)):
     return await _admin_api.refresh_cloud_catalog(client_id)
 
 
+@app.get("/api/engine-notices")
+async def list_engine_notices(client_id: str = Depends(verify_api_key), limit: int = 50):
+    """Engine-routing notices written by the reload path (Phase 5: delegated).
+
+    ``limit`` caps how many of the most recent records are returned (default 50).
+    """
+    return await _admin_api.engine_notices(client_id, limit=limit)
+
+
 @app.post("/api/config/reload")
-async def reload_config(client_id: str = Depends(verify_api_key)):
+async def reload_config(
+    client_id: str = Depends(verify_api_key), hold_until: str | None = None
+):
     """Live-reload settings.yaml without restarting.
 
     Admin-only (any valid Guardian key that can reach the admin API).
     Re-reads provider lists, failover groups, the cloud model catalog,
     capture (cloud_capture / cloud_model_prefixes / policies), failover
     health and cloud_retry. See app/gateway/admin_api.py:reload_config.
+
+    ``hold_until`` is an optional ISO timestamp declaring that any engine-routing
+    change this reload applies is a TEMPORARY hold (a verification flip) rather
+    than a lasting decision. It lands in the engine-notice record so a monitor can
+    say "engine held until <ts>, a tick may be skipped" instead of diagnosing a
+    broken caretaker. Omitted means the change is intended to last.
     """
-    return await _admin_api.reload_config(client_id)
+    return await _admin_api.reload_config(client_id, hold_until=hold_until)
 
 
 @app.get("/api/cloud/models")

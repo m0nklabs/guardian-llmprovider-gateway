@@ -9,7 +9,7 @@ the authentication dependency the code applies, the required privilege scope
 when this file and the code disagree — including the `Scope` column, which must
 equal the declaration in `app/proxy/scopes.py:ROUTE_SCOPES`.
 
-**Route count: 57 — 41 proxy, 16 dashboard.** One row per `(method, path)` of a
+**Route count: 58 — 42 proxy, 16 dashboard.** One row per `(method, path)` of a
 registered route object; `HEAD` is folded into `GET` (Starlette adds it to every
 `GET` route) and a method-less route is classified by kind: a `Mount` is one
 `MOUNT` row, a WebSocket route is `WEBSOCKET`, anything else is `OTHER`. Both apps
@@ -78,27 +78,28 @@ are reachable, not because they belong to the Guardian API.
 | 18 | proxy | GET | `/api/cloud/providers` | `app/proxy/server.py:1454` | `verify_api_key` | admin | admin | none |
 | 19 | proxy | GET | `/api/cloud/catalog` | `app/proxy/server.py:1460` | `verify_api_key` | operator | operator | `tests/unit/test_server.py::test_list_cloud_catalog_admin_reports_provider_state` |
 | 20 | proxy | POST | `/api/cloud/catalog/refresh` | `app/proxy/server.py:1466` | `verify_api_key` | admin | admin | `tests/unit/test_server.py::test_refresh_cloud_catalog_admin_force_refresh` |
-| 21 | proxy | POST | `/api/config/reload` | `app/proxy/server.py:1472` | `verify_api_key` | admin | admin | `tests/unit/test_config_reload.py::test_admin_reload_config_orchestrates_all_subsystems` †<br>`tests/unit/test_config_reload.py::test_reload_config_skips_retry_defaulting_when_settings_failed` † |
-| 22 | proxy | GET | `/api/cloud/models` | `app/proxy/server.py:1484` | `verify_api_key` | admin | admin | none |
-| 23 | proxy | GET | `/api/crashes` | `app/proxy/server.py:1491` | `verify_api_key` | admin | admin | none |
-| 24 | proxy | GET | `/api/status` | `app/proxy/server.py:1497` | `verify_api_key` | admin | admin | `tests/integration/test_live_inference.py::TestStatus::test_api_status`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_api_status_vram_fields` |
-| 25 | proxy | GET | `/api/capture/status` | `app/proxy/server.py:1503` | `verify_api_key` | capture-export | capture-export | none |
-| 26 | proxy | POST | `/api/capture/rotate` | `app/proxy/server.py:1509` | `verify_api_key` | capture-export | capture-export | none |
-| 27 | proxy | GET | `/metrics` | `app/proxy/server.py:1518` | `verify_api_key` | client | client | `tests/unit/test_privilege_scopes.py::TestMetricsGate::test_client_key_gets_the_same_prometheus_payload`<br>`tests/unit/test_privilege_scopes.py::TestMetricsGate::test_unauthenticated_metrics_is_the_existing_typed_401`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_metrics_endpoint` |
-| 28 | proxy | GET | `/api/scaler` | `app/proxy/server.py:1537` | `verify_api_key` | admin | admin | none |
-| 29 | proxy | PUT | `/api/scaler` | `app/proxy/server.py:1543` | `verify_api_key` | admin | admin | none |
-| 30 | proxy | POST | `/api/scaler/reset` | `app/proxy/server.py:1549` | `verify_api_key` | admin | admin | none |
-| 31 | proxy | POST | `/api/scaler/recommend` | `app/proxy/server.py:1555` | `verify_api_key` | admin | admin | none |
-| 32 | proxy | GET | `/v1/queue/status` | `app/proxy/server.py:1564` | `verify_api_key` | client | client | `tests/integration/test_live_inference.py::TestQueueBehavior::test_status_shows_active_during_inference`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_queue_status` |
-| 33 | proxy | GET | `/v1/queue/requests/{request_id}` | `app/proxy/server.py:1570` | `verify_api_key` | client | client | `tests/unit/test_server.py::test_queue_request_status_endpoint_returns_snapshot`<br>`tests/unit/test_server.py::test_queue_request_status_endpoint_is_isolated_per_api_key` |
-| 34 | proxy | DELETE | `/v1/queue/requests/{request_id}` | `app/proxy/server.py:1576` | `verify_api_key` | client | client | `tests/unit/test_server.py::test_cancel_queue_request_endpoint_marks_running_request` |
-| 35 | proxy | GET | `/v1/{path:path}` | `app/proxy/server.py:1584` | `verify_api_key` | client | client | `tests/unit/test_v1_path_bound.py::test_get_passthrough_forwards_a_legitimate_path_and_its_query`<br>`tests/unit/test_v1_path_bound.py::test_get_passthrough_refuses_a_dot_segment`<br>`tests/unit/test_v1_path_bound.py::test_get_route_refuses_an_unapproved_backend_destination` |
-| 36 | proxy | POST | `/v1/audio/speech` | `app/proxy/server.py:1700` | `verify_api_key` | client | client | `tests/unit/test_tts_route.py::test_success_primary_provider_and_expanded_keys` †<br>`tests/unit/test_tts_routes.py::test_cloud_route_forwards_canonical_payload` †<br>`tests/unit/test_tts_routes.py::test_cloud_route_failure_is_exact_no_local_fallback` † |
-| 37 | proxy | POST | `/v1/audio/transcriptions` | `app/proxy/server.py:1706` | `verify_api_key` | client | client | `tests/unit/test_stt_routes.py::test_cloud_route_forwards_brand_model_id_and_language` †<br>`tests/unit/test_stt_routes.py::test_unknown_provider_returns_404_model_not_served` †<br>`tests/unit/test_stt_routes.py::test_cloud_error_body_never_reaches_client_detail` † |
-| 38 | proxy | POST | `/v1/{path:path}` | `app/proxy/server.py:1712` | `verify_api_key` | client | client | `tests/unit/test_model_switch_verification.py::test_v1_switch_verify_fails_closed_when_backend_serves_other_model`<br>`tests/unit/test_grammar_passthrough.py::test_local_passthrough_preserves_all_gcd_fields_byte_identical`<br>`tests/unit/test_server.py::test_v1_post_forwards_cloud_model_to_provider_not_local`<br>`tests/unit/test_v1_path_bound.py::test_post_passthrough_refuses_a_dot_segment_before_reading_the_body`<br>`tests/unit/test_v1_path_bound.py::test_nonstreaming_inference_hop_sends_the_validated_v1_url` |
-| 39 | proxy | POST | `/api/session/save` | `app/proxy/server.py:1910` | `verify_api_key` | admin | admin | none |
-| 40 | proxy | POST | `/api/session/load` | `app/proxy/server.py:1916` | `verify_api_key` | admin | admin | none |
-| 41 | proxy | GET | `/api/session/list` | `app/proxy/server.py:1922` | `verify_api_key` | admin | admin | none |
+| 21 | proxy | POST | `/api/config/reload` | `app/proxy/server.py:1481` | `verify_api_key` | admin | admin | `tests/unit/test_config_reload.py::test_admin_reload_config_orchestrates_all_subsystems` †<br>`tests/unit/test_config_reload.py::test_reload_config_skips_retry_defaulting_when_settings_failed` † |
+| 22 | proxy | GET | `/api/cloud/models` | `app/proxy/server.py:1501` | `verify_api_key` | admin | admin | none |
+| 23 | proxy | GET | `/api/crashes` | `app/proxy/server.py:1508` | `verify_api_key` | admin | admin | none |
+| 24 | proxy | GET | `/api/status` | `app/proxy/server.py:1514` | `verify_api_key` | admin | admin | `tests/integration/test_live_inference.py::TestStatus::test_api_status`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_api_status_vram_fields` |
+| 25 | proxy | GET | `/api/capture/status` | `app/proxy/server.py:1520` | `verify_api_key` | capture-export | capture-export | none |
+| 26 | proxy | POST | `/api/capture/rotate` | `app/proxy/server.py:1526` | `verify_api_key` | capture-export | capture-export | none |
+| 27 | proxy | GET | `/metrics` | `app/proxy/server.py:1535` | `verify_api_key` | client | client | `tests/unit/test_privilege_scopes.py::TestMetricsGate::test_client_key_gets_the_same_prometheus_payload`<br>`tests/unit/test_privilege_scopes.py::TestMetricsGate::test_unauthenticated_metrics_is_the_existing_typed_401`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_metrics_endpoint` |
+| 28 | proxy | GET | `/api/scaler` | `app/proxy/server.py:1554` | `verify_api_key` | admin | admin | none |
+| 29 | proxy | PUT | `/api/scaler` | `app/proxy/server.py:1560` | `verify_api_key` | admin | admin | none |
+| 30 | proxy | POST | `/api/scaler/reset` | `app/proxy/server.py:1566` | `verify_api_key` | admin | admin | none |
+| 31 | proxy | POST | `/api/scaler/recommend` | `app/proxy/server.py:1572` | `verify_api_key` | admin | admin | none |
+| 32 | proxy | GET | `/v1/queue/status` | `app/proxy/server.py:1581` | `verify_api_key` | client | client | `tests/integration/test_live_inference.py::TestQueueBehavior::test_status_shows_active_during_inference`<br>`tests/integration/test_live_inference.py::TestRestartRace::test_queue_status` |
+| 33 | proxy | GET | `/v1/queue/requests/{request_id}` | `app/proxy/server.py:1587` | `verify_api_key` | client | client | `tests/unit/test_server.py::test_queue_request_status_endpoint_returns_snapshot`<br>`tests/unit/test_server.py::test_queue_request_status_endpoint_is_isolated_per_api_key` |
+| 34 | proxy | DELETE | `/v1/queue/requests/{request_id}` | `app/proxy/server.py:1593` | `verify_api_key` | client | client | `tests/unit/test_server.py::test_cancel_queue_request_endpoint_marks_running_request` |
+| 35 | proxy | GET | `/v1/{path:path}` | `app/proxy/server.py:1601` | `verify_api_key` | client | client | `tests/unit/test_v1_path_bound.py::test_get_passthrough_forwards_a_legitimate_path_and_its_query`<br>`tests/unit/test_v1_path_bound.py::test_get_passthrough_refuses_a_dot_segment`<br>`tests/unit/test_v1_path_bound.py::test_get_route_refuses_an_unapproved_backend_destination` |
+| 36 | proxy | POST | `/v1/audio/speech` | `app/proxy/server.py:1717` | `verify_api_key` | client | client | `tests/unit/test_tts_route.py::test_success_primary_provider_and_expanded_keys` †<br>`tests/unit/test_tts_routes.py::test_cloud_route_forwards_canonical_payload` †<br>`tests/unit/test_tts_routes.py::test_cloud_route_failure_is_exact_no_local_fallback` † |
+| 37 | proxy | POST | `/v1/audio/transcriptions` | `app/proxy/server.py:1723` | `verify_api_key` | client | client | `tests/unit/test_stt_routes.py::test_cloud_route_forwards_brand_model_id_and_language` †<br>`tests/unit/test_stt_routes.py::test_unknown_provider_returns_404_model_not_served` †<br>`tests/unit/test_stt_routes.py::test_cloud_error_body_never_reaches_client_detail` † |
+| 38 | proxy | POST | `/v1/{path:path}` | `app/proxy/server.py:1729` | `verify_api_key` | client | client | `tests/unit/test_model_switch_verification.py::test_v1_switch_verify_fails_closed_when_backend_serves_other_model`<br>`tests/unit/test_grammar_passthrough.py::test_local_passthrough_preserves_all_gcd_fields_byte_identical`<br>`tests/unit/test_server.py::test_v1_post_forwards_cloud_model_to_provider_not_local`<br>`tests/unit/test_v1_path_bound.py::test_post_passthrough_refuses_a_dot_segment_before_reading_the_body`<br>`tests/unit/test_v1_path_bound.py::test_nonstreaming_inference_hop_sends_the_validated_v1_url` |
+| 39 | proxy | POST | `/api/session/save` | `app/proxy/server.py:1927` | `verify_api_key` | admin | admin | none |
+| 40 | proxy | POST | `/api/session/load` | `app/proxy/server.py:1933` | `verify_api_key` | admin | admin | none |
+| 41 | proxy | GET | `/api/session/list` | `app/proxy/server.py:1939` | `verify_api_key` | admin | admin | none |
+| 42 | proxy | GET | `/api/engine-notices` | `app/proxy/server.py:1472` | `verify_api_key` | admin | admin | `tests/unit/test_engine_notices.py::test_recording_appends_one_json_line_per_change` |
 
 ## Dashboard surface — `app.main:app` (`127.0.0.1:11437`)
 
@@ -183,7 +184,7 @@ curl -H "Authorization: Bearer $GUARDIAN_API_KEY" http://127.0.0.1:11434/metrics
 
 ## Uncovered routes
 
-30 of the 57 routes list no test at all. Eleven of those are framework
+30 of the 58 routes list no test at all. Eleven of those are framework
 surfaces (the four FastAPI docs routes per app, the `/static` mount, `/` and
 `/favicon.ico`), leaving **20 app-owned routes with no listed test**. On top of
 those, **4 app-owned routes are covered only at delegate level** (`†`): their
