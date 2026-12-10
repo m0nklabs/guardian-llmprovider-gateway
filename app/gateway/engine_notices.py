@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from app import paths
+from app.gateway.engine_routing import DEFAULT_ENGINE
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +55,17 @@ def notices_path() -> Path:
 
 
 def snapshot_default_engines(models: Any) -> dict[str, str]:
-    """Map each catalogue model to the engine a BARE name resolves to.
+    """Map each catalogue model to the engine a BARE name resolves to, **effective value**.
 
-    Only entries whose default is a non-empty string are recorded: a model that declares
-    none resolves implicitly to llama, which is not a routing decision anybody made and
-    would produce noise on the first reload of every older catalogue.
+    An entry without ``default_engine`` resolves to :data:`engine_routing.DEFAULT_ENGINE`,
+    so that is what gets recorded rather than nothing. Omitting it looked tidier but lost
+    exactly the transition this module exists to catch: a model gaining (or losing) an
+    explicit default moves its traffic while staying present in the catalogue, and with the
+    implicit side missing it never appears in the before/after intersection.
+
+    Recording the effective value keeps that case visible, and ``default_engine_changes``
+    still ignores a model that genuinely appears or disappears — it reports only names
+    present in both snapshots, so the intersection does the excluding, not this function.
     """
     if not isinstance(models, Mapping):
         return {}
@@ -69,6 +76,8 @@ def snapshot_default_engines(models: Any) -> dict[str, str]:
         engine = entry.get("default_engine")
         if isinstance(engine, str) and engine.strip():
             snapshot[name] = engine.strip()
+        else:
+            snapshot[name] = DEFAULT_ENGINE
     return snapshot
 
 

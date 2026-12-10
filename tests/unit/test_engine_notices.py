@@ -27,13 +27,37 @@ def _entries(**defaults: str | None) -> dict[str, dict[str, object]]:
     }
 
 
-def test_a_snapshot_records_only_explicit_default_engines() -> None:
-    """A model that declares no default resolves implicitly; that is not a decision."""
+def test_a_snapshot_records_the_effective_default() -> None:
+    """An entry without `default_engine` resolves to llama, so that is its effective value.
+
+    Recording only the explicit ones looked tidier and lost the transition this module
+    exists to catch (review, 2026-12-10).
+    """
     snapshot = notices.snapshot_default_engines(
         _entries(a="strata", b=None, c="basalt")
     )
 
-    assert snapshot == {"a": "strata", "c": "basalt"}
+    assert snapshot == {"a": "strata", "b": "llama", "c": "basalt"}
+
+
+def test_gaining_an_explicit_default_is_a_routing_change() -> None:
+    """implicit llama -> explicit strata moves traffic for a bare id that always existed."""
+    changes = notices.default_engine_changes(
+        notices.snapshot_default_engines({"m": {}}),
+        notices.snapshot_default_engines({"m": {"default_engine": "strata"}}),
+    )
+
+    assert changes == [{"model": "m", "engine_from": "llama", "engine_to": "strata"}]
+
+
+def test_losing_an_explicit_default_is_a_routing_change() -> None:
+    """The other direction: dropping the key silently returns the id to llama."""
+    changes = notices.default_engine_changes(
+        notices.snapshot_default_engines({"m": {"default_engine": "strata"}}),
+        notices.snapshot_default_engines({"m": {}}),
+    )
+
+    assert changes == [{"model": "m", "engine_from": "strata", "engine_to": "llama"}]
 
 
 def test_a_snapshot_survives_an_opaque_or_missing_catalogue() -> None:
