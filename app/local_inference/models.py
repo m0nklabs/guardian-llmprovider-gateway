@@ -366,6 +366,7 @@ async def reload_backend_after_connect_error(
                 operation=lambda: _caretaker_runtime.ensure_backend(
                     model=reload_model,
                     engine=engine,
+                    engine_is_explicit=bool(engine),
                     local_fallback=lambda: _model_manager.load(reload_model),
                 ),
                 generation=generation,

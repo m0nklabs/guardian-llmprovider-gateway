@@ -382,6 +382,7 @@ class CaretakerClient:
         model: str,
         *,
         engine: str | None = None,
+        engine_is_explicit: bool = False,
         enable_vision: bool | None = None,
         context_hint: int | None = None,
     ) -> dict:
@@ -408,7 +409,15 @@ class CaretakerClient:
         (measured 50-64 s) must not be measured against the 5 s control window.
         """
         route = caretaker_ensure_path(engine)
-        payload: dict[str, Any] = {"model": model}
+        # The ROUTE names the engine surface; the BODY names which model it should serve.
+        # Caretaker resolves that model's engine from the id, so a bare name falls back to
+        # the entry's ``default_engine`` — and an ``engines`` entry whose default is strata
+        # then refuses `/ensure` even though the request asked for its llama variant
+        # (measured 2026-12-10 13:55Z, caretaker#69). Sending the suffix Guardian already
+        # resolved keeps the routing decision and caretaker's resolution the same fact.
+        payload: dict[str, Any] = {
+            "model": f"{model}@{engine}" if engine_is_explicit and engine else model
+        }
         if enable_vision is not None:
             payload["enable_vision"] = bool(enable_vision)
         if context_hint is not None:

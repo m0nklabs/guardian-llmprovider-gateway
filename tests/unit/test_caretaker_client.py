@@ -800,3 +800,52 @@ async def test_ensure_a_structured_error_value_on_a_409_stays_typed_too() -> Non
 
     assert excinfo.value.status_code == 409
     assert not isinstance(excinfo.value, CaretakerEngineStartConflict)
+
+
+# ── the id caretaker receives names the MODEL, and (only when explicit) the engine ──
+
+
+async def test_an_explicit_engine_travels_as_a_suffix_on_the_model() -> None:
+    """`@llama` must reach caretaker as `<model>@llama`, not as a bare name.
+
+    Caretaker resolves the engine from the ID, so a bare name falls back to the entry's
+    ``default_engine`` — and an ``engines`` entry whose default is strata then refuses
+    `/ensure` even though the client asked for its llama variant (measured 2026-12-10
+    13:55Z). The route names the surface; the body has to name the variant.
+    """
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        assert request.url.path == "/ensure"
+        return _ok({"model": "qwen4-35b-a3b"})
+
+    client = _make_client(handler)
+    try:
+        await client.ensure("qwen4-35b-a3b", engine="llama", engine_is_explicit=True)
+    finally:
+        await client.close()
+
+    assert seen[0]["model"] == "qwen4-35b-a3b@llama"
+
+
+async def test_a_resolved_default_engine_does_not_change_the_model_id() -> None:
+    """A request that named no engine keeps sending the bare name.
+
+    The engine here was *resolved* from the catalogue, not asked for by the client. Sending
+    it as a suffix would change what every existing bare-name caller puts on the wire for
+    no gain — caretaker resolves the same default on its own side.
+    """
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return _ok({"model": "qwen4-35b-a3b"})
+
+    client = _make_client(handler)
+    try:
+        await client.ensure("qwen4-35b-a3b", engine="strata")
+    finally:
+        await client.close()
+
+    assert seen[0]["model"] == "qwen4-35b-a3b"
