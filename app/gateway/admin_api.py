@@ -22,6 +22,7 @@ from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
 from app.gateway import engine_notices as _engine_notices
 from app.gateway import engine_routing as _engine_routing
+from app.gateway import model_discovery as _model_discovery
 from app.gateway.context_metadata import enrich_model_context_metadata
 from app.gateway.metadata_enrichment import attach_parity_metadata
 from app.log_safety import clean_log_value
@@ -732,6 +733,13 @@ async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any
         getattr(_model_manager, "models", None)
     )
     engine_changes = _engine_notices.default_engine_changes(engines_before, engines_after)
+    if engine_changes:
+        # Name the model the way the CLIENT names it: the advertised id is what a consumer
+        # matches on, and deriving that from the catalogue key is our job, not theirs.
+        # Falls back to the catalogue key, which IS the advertised id for unbranded models.
+        addresses = _model_discovery.local_model_addresses()
+        for change in engine_changes:
+            change["address"] = addresses.get(change["model"], change["model"])
     notices_written = _engine_notices.record_changes(
         engine_changes, by=client_id, hold_until=hold_until
     )

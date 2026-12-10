@@ -75,6 +75,16 @@ def _local_namespaced_addresses() -> dict[str, str]:
         return {}
 
 
+def local_model_addresses() -> dict[str, str]:
+    """Canonical model name -> the address ``/v1/models`` advertises for it.
+
+    Public name for :func:`_local_namespaced_addresses`, which is the single place that
+    derives the ``{provider}/{brand}/{model}`` prefix. A consumer that only ever sees the
+    advertised id should not have to reconstruct it from the catalogue key.
+    """
+    return _local_namespaced_addresses()
+
+
 def init(
     *,
     _model_manager,

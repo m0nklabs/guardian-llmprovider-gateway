@@ -272,3 +272,25 @@ def test_the_reader_goes_through_the_tail_reader(tmp_path: Path, monkeypatch) ->
     notices.read_notices(limit=7, path=tmp_path / "engine-notices.jsonl")
 
     assert seen == [(tmp_path / "engine-notices.jsonl", 7)]
+
+
+def test_an_address_travels_with_the_record_verbatim(tmp_path: Path) -> None:
+    """The advertised id is what a consumer compares against — no normalising on the way in."""
+    target = tmp_path / "engine-notices.jsonl"
+
+    notices.record_changes(
+        [
+            {
+                "model": "qwen4-35b-a3b",
+                "engine_from": "strata",
+                "engine_to": "basalt",
+                "address": "ai-kvm2-local/qwen/qwen4-35b-a3b",
+            }
+        ],
+        by="admin",
+        path=target,
+    )
+
+    record = notices.read_notices(path=target)[0]
+    assert record["address"] == "ai-kvm2-local/qwen/qwen4-35b-a3b"
+    assert record["model"] == "qwen4-35b-a3b"
