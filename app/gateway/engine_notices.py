@@ -244,3 +244,40 @@ def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str,
         if isinstance(record, dict):
             records.append(record)
     return records
+
+
+def normalize_hold_until(value: str | None) -> str | None:
+    """Canonical UTC form of a caller's hold declaration, or ``ValueError``.
+
+    Measured on production 2026-12-10 23:30Z: an unencoded ``+00:00`` in the query string
+    arrives as a SPACE (that is what ``+`` means there), and the record stored
+    ``"2026-12-10T23:35:04 00:00"`` — a timestamp no consumer can parse. A reader that
+    treats an unparseable hold as "no hold" would silently mis-report exactly the state
+    this record exists to make visible.
+
+    So the value is validated and re-emitted in one canonical shape, and a caller that sends
+    something unparseable is told rather than recorded.
+    """
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    # A bare trailing " 00:00" is the unencoded-offset case described above; treating it as
+    # the offset it clearly is beats rejecting a caller for a URL-encoding slip.
+    tail = text[-5:]
+    if len(text) > 6 and text[-6] == " " and tail[2] == ":" and tail.replace(":", "").isdigit():
+        text = f"{text[:-6]}+{tail}"
+    try:
+        parsed = _datetime.datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_datetime.UTC)
+        # Conversion lives inside the guard: `0001-01-01T00:00:00+01:00` parses cleanly and
+        # then overflows on the way to UTC, which would escape as a 500 from a caller-supplied
+        # value. A timestamp this file cannot represent is an invalid parameter, not a bug.
+        return parsed.astimezone(_datetime.UTC).isoformat()
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError(
+            "hold_until must be a representable ISO-8601 timestamp "
+            "(URL-encode a '+' offset, or send 'Z')"
+        ) from exc
