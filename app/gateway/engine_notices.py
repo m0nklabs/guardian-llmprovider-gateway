@@ -117,9 +117,13 @@ def record_changes(
     """
     if not changes:
         return 0
-    target = path or notices_path()
     timestamp = at or _datetime.datetime.now(_datetime.UTC).isoformat()
+    target: Path | None = None
     try:
+        # Resolution belongs INSIDE the guard: `Path.expanduser()` raises on an
+        # unresolvable `~user`, and that would escape after routing already changed —
+        # turning a bookkeeping failure into a failed reload, the one thing forbidden here.
+        target = path or notices_path()
         # Serialisation lives INSIDE the guard: a change dict carrying something
         # non-serialisable must fail this write, not the reload that already applied.
         lines = [
@@ -155,7 +159,7 @@ def record_changes(
         # change dicts are strings today; "today" is not a guarantee worth a 500.
         logger.error(
             "ENGINE_NOTICE_WRITE_FAILED path=%s changes=%d error=%s",
-            target,
+            target if target is not None else (path or NOTICES_FILENAME),
             len(changes),
             exc,
         )
@@ -175,6 +179,34 @@ def _ends_mid_line(target: Path) -> bool:
         return False
 
 
+def _tail_lines(target: Path, cap: int, block: int = 8192) -> list[str]:
+    """The last ``cap`` lines, read BACKWARDS, allocating only the tail.
+
+    The response limit used to bound the number of records but not the memory: every call
+    read and split the whole append-only file. Reading the tail keeps a monitor's polling
+    cheap however long the history grows.
+
+    The first element is dropped when the scan did not reach the start of the file — that
+    line is a fragment cut by the block boundary, and a fragment parses as garbage anyway.
+    """
+    with target.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        if position == 0:
+            return []
+        data = b""
+        # One extra newline beyond `cap` means the block holds `cap` complete lines.
+        while position > 0 and data.count(b"\n") <= cap:
+            step = min(block, position)
+            position -= step
+            handle.seek(position)
+            data = handle.read(step) + data
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if position > 0 and lines:
+        lines = lines[1:]
+    return lines[-cap:]
+
+
 def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str, Any]]:
     """The most recent notices, oldest first, capped at ``limit``.
 
@@ -183,24 +215,25 @@ def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str,
     malformed line (a torn write from a crash) is skipped rather than failing the read —
     losing one record is the reason the format is line-based in the first place.
     """
-    target = path or notices_path()
     try:
-        raw = target.read_text(encoding="utf-8").splitlines()
+        target = path or notices_path()
+        cap = int(limit)
+    except Exception as exc:  # noqa: BLE001 — a monitoring read reports, never 500s
+        logger.warning("ENGINE_NOTICE_READ_FAILED error=%s", exc)
+        return []
+    if cap <= 0:
+        # Never the whole history: an append-only file grows without bound, and a caller
+        # asking for zero records must not receive every record ever written.
+        return []
+    try:
+        raw = _tail_lines(target, cap)
     except FileNotFoundError:
         return []
     except OSError as exc:
         logger.warning("ENGINE_NOTICE_READ_FAILED path=%s error=%s", target, exc)
         return []
     records: list[dict[str, Any]] = []
-    try:
-        cap = int(limit)
-    except (TypeError, ValueError):
-        cap = 50
-    if cap <= 0:
-        # Never the whole history: an append-only file grows without bound, and a caller
-        # asking for zero records must not receive every record ever written.
-        return []
-    for line in raw[-cap:]:
+    for line in raw:
         line = line.strip()
         if not line:
             continue

@@ -210,3 +210,65 @@ def test_a_zero_limit_returns_no_records_never_the_history(tmp_path: Path) -> No
     assert notices.read_notices(limit=0, path=target) == []
     assert notices.read_notices(limit=-3, path=target) == []
     assert len(notices.read_notices(limit=2, path=target)) == 2
+
+
+def test_an_unresolvable_path_does_not_escape_the_writer(tmp_path: Path, monkeypatch) -> None:
+    """A bad `~user` must not turn a finished reload into a failure (review finding)."""
+    monkeypatch.setenv(
+        "GUARDIAN_ENGINE_NOTICES_FILE", "~definitely-no-such-user-here/notices.jsonl"
+    )
+
+    written = notices.record_changes(
+        [{"model": "a", "engine_from": "strata", "engine_to": "basalt"}],
+        by="admin",
+    )
+
+    assert written == 0
+
+
+def test_the_reader_returns_the_last_records_of_a_long_history(tmp_path: Path) -> None:
+    """The cap bounds the tail that is read, not just the records that are returned."""
+    target = tmp_path / "engine-notices.jsonl"
+    with target.open("w", encoding="utf-8") as handle:
+        for i in range(5000):
+            handle.write(
+                json.dumps(
+                    {"model": f"m{i}", "engine_from": "strata", "engine_to": "basalt"}
+                )
+                + "\n"
+            )
+
+    records = notices.read_notices(limit=3, path=target)
+
+    assert [record["model"] for record in records] == ["m4997", "m4998", "m4999"]
+
+
+def test_the_reader_crosses_several_blocks_backwards(tmp_path: Path) -> None:
+    """A tiny block size forces the multi-block path, which is where a fragment appears."""
+    target = tmp_path / "engine-notices.jsonl"
+    with target.open("w", encoding="utf-8") as handle:
+        for i in range(40):
+            handle.write(json.dumps({"model": f"m{i}"}) + "\n")
+
+    lines = notices._tail_lines(target, 5, block=32)
+
+    assert [json.loads(line)["model"] for line in lines] == ["m35", "m36", "m37", "m38", "m39"]
+
+
+def test_the_reader_goes_through_the_tail_reader(tmp_path: Path, monkeypatch) -> None:
+    """Wiring, not output: reverting to a whole-file read must fail a test.
+
+    Correctness cannot distinguish the two implementations — the last N lines are the last
+    N lines either way — so the property is pinned where it is observable: the reader must
+    ask `_tail_lines` for the tail rather than materialise the file itself.
+    """
+    seen: list[tuple[Path, int]] = []
+
+    def fake(path, cap, block=8192):
+        seen.append((path, cap))
+        return []
+
+    monkeypatch.setattr(notices, "_tail_lines", fake)
+    notices.read_notices(limit=7, path=tmp_path / "engine-notices.jsonl")
+
+    assert seen == [(tmp_path / "engine-notices.jsonl", 7)]
