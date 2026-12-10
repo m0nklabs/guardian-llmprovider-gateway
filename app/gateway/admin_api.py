@@ -561,6 +561,18 @@ async def get_server_status(client_id: str) -> Any:
     }
 
 
+async def engine_notices(client_id: str, *, limit: int = 50) -> Any:
+    """The recent engine-routing notices, newest last.
+
+    The file is an implementation detail of this deployment; a consumer on another host
+    should read this route instead of assuming ``data/engine-notices.jsonl`` exists at a
+    path it can see. Admin-authenticated like the reload that writes them: they name the
+    admin label and the models, which is operational detail, not public status.
+    """
+    records = _engine_notices.read_notices(limit=limit)
+    return {"count": len(records), "notices": records}
+
+
 async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any:
     """Re-read settings.yaml live WITHOUT restarting.
 

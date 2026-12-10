@@ -1469,6 +1469,15 @@ async def refresh_cloud_catalog(client_id: str = Depends(verify_api_key)):
     return await _admin_api.refresh_cloud_catalog(client_id)
 
 
+@app.get("/api/engine-notices")
+async def list_engine_notices(client_id: str = Depends(verify_api_key), limit: int = 50):
+    """Engine-routing notices written by the reload path (Phase 5: delegated).
+
+    ``limit`` caps how many of the most recent records are returned (default 50).
+    """
+    return await _admin_api.engine_notices(client_id, limit=limit)
+
+
 @app.post("/api/config/reload")
 async def reload_config(
     client_id: str = Depends(verify_api_key), hold_until: str | None = None

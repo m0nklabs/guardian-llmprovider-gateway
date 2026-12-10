@@ -110,26 +110,33 @@ def record_changes(
         return 0
     target = path or notices_path()
     timestamp = at or _datetime.datetime.now(_datetime.UTC).isoformat()
-    lines = [
-        json.dumps(
-            {
-                "at": timestamp,
-                "component": component,
-                "by": by,
-                "hold_until": hold_until,
-                **change,
-            },
-            sort_keys=True,
-        )
-        for change in changes
-    ]
     try:
+        # Serialisation lives INSIDE the guard: a change dict carrying something
+        # non-serialisable must fail this write, not the reload that already applied.
+        lines = [
+            json.dumps(
+                {
+                    "at": timestamp,
+                    "component": component,
+                    "by": by,
+                    "hold_until": hold_until,
+                    **change,
+                },
+                sort_keys=True,
+            )
+            for change in changes
+        ]
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as handle:
             handle.write("\n".join(lines) + "\n")
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 — see below, the contract is unconditional
         # The reload already succeeded; a monitor losing its evidence must not turn that
         # into a failed reload. Loud, because the evidence *is* the point of this module.
+        #
+        # Deliberately not `OSError`: a serialisation error raised by `json.dumps` above
+        # would otherwise escape this module and 500 a reload that had already applied —
+        # the exact failure this file exists to make impossible to be silent about. The
+        # change dicts are strings today; "today" is not a guarantee worth a 500.
         logger.error(
             "ENGINE_NOTICE_WRITE_FAILED path=%s changes=%d error=%s",
             target,
@@ -138,3 +145,33 @@ def record_changes(
         )
         return 0
     return len(lines)
+
+
+def read_notices(*, limit: int = 50, path: Path | None = None) -> list[dict[str, Any]]:
+    """The most recent notices, oldest first, capped at ``limit``.
+
+    Exists so a consumer never has to assume this host's layout: the file is an
+    implementation detail, and the endpoint that exposes this is the interface. A
+    malformed line (a torn write from a crash) is skipped rather than failing the read —
+    losing one record is the reason the format is line-based in the first place.
+    """
+    target = path or notices_path()
+    try:
+        raw = target.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("ENGINE_NOTICE_READ_FAILED path=%s error=%s", target, exc)
+        return []
+    records: list[dict[str, Any]] = []
+    for line in raw[-max(1, int(limit)) :] if limit else raw:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records

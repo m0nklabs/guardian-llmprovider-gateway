@@ -111,3 +111,48 @@ def test_the_path_is_overridable_for_a_second_host(monkeypatch, tmp_path: Path) 
     monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(target))
 
     assert notices.notices_path() == target
+
+
+# ── the read side: a consumer must not have to know this host's layout ──
+
+
+def test_reading_returns_the_most_recent_records_oldest_first(tmp_path: Path) -> None:
+    target = tmp_path / "engine-notices.jsonl"
+    notices.record_changes(
+        [{"model": f"m{i}", "engine_from": "strata", "engine_to": "basalt"} for i in range(3)],
+        by="admin",
+        path=target,
+        at="2026-12-10T04:34:13+00:00",
+    )
+
+    records = notices.read_notices(limit=2, path=target)
+
+    assert [record["model"] for record in records] == ["m1", "m2"]
+
+
+def test_reading_a_missing_file_is_an_empty_list(tmp_path: Path) -> None:
+    assert notices.read_notices(path=tmp_path / "absent.jsonl") == []
+
+
+def test_a_torn_line_costs_one_record_not_the_read(tmp_path: Path) -> None:
+    """The line-based format exists so a crash mid-write loses a record, not the file."""
+    target = tmp_path / "engine-notices.jsonl"
+    target.write_text(
+        '{"model": "a", "engine_from": "strata", "engine_to": "basalt"}\n{"model": "b", "engi',
+        encoding="utf-8",
+    )
+
+    records = notices.read_notices(path=target)
+
+    assert [record["model"] for record in records] == ["a"]
+
+
+def test_a_serialisation_error_does_not_escape_the_writer(tmp_path: Path) -> None:
+    """Nit from review: a non-serialisable change must not 500 a reload that applied."""
+    written = notices.record_changes(
+        [{"model": "a", "engine_from": "strata", "engine_to": object()}],  # type: ignore[dict-item]
+        by="admin",
+        path=tmp_path / "engine-notices.jsonl",
+    )
+
+    assert written == 0
