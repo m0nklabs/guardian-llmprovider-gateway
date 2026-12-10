@@ -1993,3 +1993,40 @@ class TestCaretakerLoadedMirrorVisionFlag:
         mgr.current_vision_enabled = True
         mgr.mark_loaded_by_caretaker("GLM-4.7-Flash", enable_vision=False)
         assert mgr.current_vision_enabled is False
+
+
+# ── the refresh hook the reload path depends on ────────────────────────
+
+
+def test_the_real_manager_offers_the_refresh_hook(tmp_path: Path):
+    """Contract test on the REAL class, not a double.
+
+    Written after 2026-12-10 23:06Z: `refresh_models` was added to `ModelRegistry` while the
+    gateway binds a `ModelManager`, so the reload found no hook, reported
+    `engine_notices_available: false` and recorded nothing — and every unit test passed,
+    because the double had the method the production object lacked. Asserting on the class
+    itself is the cheapest way to stop that class of mistake.
+    """
+    mgr = _make_manager(tmp_path)
+
+    assert callable(getattr(mgr, "refresh_models", None))
+
+
+def test_refreshing_picks_up_a_changed_default_engine(tmp_path: Path):
+    """The mirror, not the registry dict, is what the gateway reads."""
+    mgr = _make_manager(tmp_path)
+    target = next(iter(mgr.models))
+    mgr.models[target] = {**mgr.models[target], "default_engine": "strata"}
+    mgr.registry.models = mgr.models
+
+    # change the file behind both, then refresh through the manager only
+    models_file = Path(mgr.registry.config_path)
+    doc = yaml.safe_load(models_file.read_text())
+    doc["models"][target]["default_engine"] = "basalt"
+    models_file.write_text(yaml.safe_dump(doc))
+
+    mgr.refresh_models()
+
+    assert mgr.models[target]["default_engine"] == "basalt", (
+        "the manager's mirror must follow the file after a refresh"
+    )

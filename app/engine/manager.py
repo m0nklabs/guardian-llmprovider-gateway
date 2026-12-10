@@ -206,6 +206,18 @@ class ModelManager:
         self.models = self.registry.models
         self._vision_capabilities = self.registry._vision_capabilities
 
+    def refresh_models(self) -> None:
+        """Re-read the catalogue NOW and re-point this manager's mirror.
+
+        The gateway's model manager is this wrapper, not the registry: `self.models` is a
+        mirror of `registry.models`, and gateway modules read the MIRROR directly. A caller
+        that refreshes only the registry leaves the mirror stale, so both halves happen
+        here — the registry owns the file read, the manager owns the attribute everybody
+        else looks at.
+        """
+        self.registry.refresh_models()
+        self._sync_registry_mirror()
+
     def resolve_model(self, name: str) -> str:
         try:
             return self.registry.resolve_model(name)
