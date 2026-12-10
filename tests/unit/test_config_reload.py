@@ -289,3 +289,22 @@ async def test_a_manager_without_the_refresh_hook_says_so(monkeypatch, tmp_path)
     assert result["engine_notices_available"] is False, (
         "a zero it could not verify must be attributable, not authoritative"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_failing_refresh_also_reports_notices_unavailable(monkeypatch, tmp_path):
+    """A refresh that raises leaves stale state — the zero must not claim observability."""
+    from app.gateway import admin_api
+
+    notices_file = tmp_path / "engine-notices.jsonl"
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(notices_file))
+    manager = MagicMock()
+    manager.models = {"qwen4": {"default_engine": "strata"}}
+    manager.refresh_models.side_effect = RuntimeError("catalogue unreadable")
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config("tmp-verify")
+
+    assert result["engine_notices"] == 0
+    assert result["engine_notices_available"] is False
+    assert not notices_file.exists()

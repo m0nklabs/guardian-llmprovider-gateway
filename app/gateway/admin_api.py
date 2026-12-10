@@ -711,6 +711,9 @@ async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any
         except Exception as exc:  # pragma: no cover - defensive
             errors.append(f"model_catalogue: {exc}")
             not_reloaded.append("model_catalogue")
+            # A refresh that RAISED leaves the same stale dict a missing hook would: the
+            # comparison below would report zero while claiming it could observe.
+            engine_notices_available = False
     else:
         # A manager without the refresh hook cannot report a routing change: the two
         # snapshots below would be the same stale dict and the answer would be a confident
