@@ -936,7 +936,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 )
             except httpx.ConnectError as e:
                 await client.aclose()
-                await _reload_backend_after_connect_error(path, e)
+                await _reload_backend_after_connect_error(path, e, engine=engine)
 
                 client = guarded_async_client(timeout=stream_timeout, purpose="local-inference")
                 req = client.build_request(
@@ -1234,7 +1234,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         cleanup=client.aclose,
                     )
                 except httpx.ConnectError as e:
-                    await _reload_backend_after_connect_error(path, e)
+                    await _reload_backend_after_connect_error(path, e, engine=engine)
                     try:
                         post_task = asyncio.create_task(
                             client.post(

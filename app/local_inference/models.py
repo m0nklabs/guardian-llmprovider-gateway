@@ -324,8 +324,17 @@ class VramScheduler:
             self.condition.notify_all()
             logger.info(f"VRAM Released for {model_name}.")
 
-async def reload_backend_after_connect_error(path: str, error: Exception) -> None:
-    """Reload llama-server once after Guardian detects stale backend state."""
+async def reload_backend_after_connect_error(
+    path: str, error: Exception, *, engine: str | None = None
+) -> None:
+    """Reload llama-server once after Guardian detects stale backend state.
+
+    ``engine`` is the engine the FAILED request was addressed to (its ``@engine``
+    suffix, or ``None`` when it named none). The recovery must re-activate on that
+    same engine: resolving only the catalogue default here meant a failed ``@llama``
+    request started Strata instead, and the retry then hit a port where nothing was
+    listening (measured 2026-12-10 12:05Z).
+    """
     current_model = await _model_manager.get_current_model()
     reload_model = resolve_auto_reload_model(current_model)
     logger.warning(
@@ -356,6 +365,7 @@ async def reload_backend_after_connect_error(path: str, error: Exception) -> Non
                 owner="backend_recovery",
                 operation=lambda: _caretaker_runtime.ensure_backend(
                     model=reload_model,
+                    engine=engine,
                     local_fallback=lambda: _model_manager.load(reload_model),
                 ),
                 generation=generation,

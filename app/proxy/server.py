@@ -1211,9 +1211,11 @@ _cloud_forwarding.init(
 
 
 
-async def _reload_backend_after_connect_error(path: str, error: Exception) -> None:
+async def _reload_backend_after_connect_error(
+    path: str, error: Exception, *, engine: str | None = None
+) -> None:
     """Reload llama-server once after Guardian detects stale backend state (Phase 5: delegated)."""
-    await _local_models.reload_backend_after_connect_error(path, error)
+    await _local_models.reload_backend_after_connect_error(path, error, engine=engine)
 
 
 @app.post("/api/chat")
