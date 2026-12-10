@@ -698,6 +698,19 @@ async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any
             errors.append(f"cloud_retry: {exc}")
             not_reloaded.append("cloud_retry")
 
+    # The catalogue file has ALREADY changed when a reload is requested, so `models` before
+    # this refresh is the state that was in effect until now — the correct "from" side. The
+    # "after" side must be read through a refresh, or it is the same stale dict and no
+    # change is ever visible (production, 2026-12-10 18:02Z).
+    refresh_catalogue = getattr(_model_manager, "refresh_models", None)
+    if callable(refresh_catalogue):
+        try:
+            refresh_catalogue()
+            reloaded.append("model_catalogue")
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(f"model_catalogue: {exc}")
+            not_reloaded.append("model_catalogue")
+
     engines_after = _engine_notices.snapshot_default_engines(
         getattr(_model_manager, "models", None)
     )
