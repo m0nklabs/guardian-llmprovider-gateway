@@ -614,14 +614,37 @@ async def _complete_remote(
         # alias-load into a false ModelLoadError/503 on every such request.
         # Unknown names on either side fall back to the raw string (the equality
         # then fails closed, which is correct).
+        # The id we SEND carries the engine suffix (so caretaker resolves the right
+        # variant), and an identity-reporting surface may echo it back verbatim. Strip
+        # it before comparing: the engine is already proven by the route that served the
+        # call, and comparing "model@engine" against "model" would fail a load that
+        # succeeded exactly as asked.
+        loaded_name = loaded
         try:
-            resolved_loaded = _model_manager.resolve_model(loaded) if _model_manager else loaded
-        except ValueError:
-            resolved_loaded = loaded
+            loaded_name, _suffix_engine = engine_routing.split_engine_suffix(
+                loaded, engine_routing.configured_engine_urls()
+            )
+        except Exception:  # noqa: BLE001 — a strip failure must never fail the load
+            loaded_name = loaded
         try:
-            resolved_requested = _model_manager.resolve_model(model) if _model_manager else model
+            resolved_loaded = (
+                _model_manager.resolve_model(loaded_name) if _model_manager else loaded_name
+            )
         except ValueError:
-            resolved_requested = model
+            resolved_loaded = loaded_name
+        requested_name = model
+        try:
+            requested_name, _requested_engine = engine_routing.split_engine_suffix(
+                model, engine_routing.configured_engine_urls()
+            )
+        except Exception:  # noqa: BLE001 — same reason as the loaded side
+            requested_name = model
+        try:
+            resolved_requested = (
+                _model_manager.resolve_model(requested_name) if _model_manager else requested_name
+            )
+        except ValueError:
+            resolved_requested = requested_name
         if resolved_loaded != resolved_requested:
             logger.warning(
                 "F5: caretaker loaded '%s' instead of requested '%s' — "
@@ -744,6 +767,7 @@ async def _remote_ensure(
     engine: str | None = None,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
+    engine_is_explicit: bool = False,
 ) -> dict:
     """POST the engine's ensure route via the injected client, recording that the
     daemon answered.
@@ -764,6 +788,7 @@ async def _remote_ensure(
             engine=engine,
             enable_vision=enable_vision,
             context_hint=context_hint,
+            engine_is_explicit=engine_is_explicit,
         )
     except CaretakerUnavailable as exc:
         if exc.status_code is not None:
@@ -782,6 +807,7 @@ async def _ensure_with_retry(
     model: str,
     *,
     engine: str | None = None,
+    engine_is_explicit: bool = False,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
 ) -> dict:
@@ -822,6 +848,7 @@ async def _ensure_with_retry(
         return await _remote_ensure(
             model,
             engine=engine,
+            engine_is_explicit=engine_is_explicit,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
@@ -842,6 +869,7 @@ async def _ensure_with_retry(
                 return await _remote_ensure(
                     model,
                     engine=engine,
+                    engine_is_explicit=engine_is_explicit,
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
@@ -895,6 +923,7 @@ async def _ensure_with_retry(
             return await _remote_ensure(
                 model,
                 engine=engine,
+                engine_is_explicit=engine_is_explicit,
                 enable_vision=enable_vision,
                 context_hint=context_hint,
             )
@@ -937,6 +966,7 @@ async def _swap_engine(
     observed_generation: int,
     enable_vision: bool | None,
     context_hint: int | None,
+    engine_is_explicit: bool = False,
 ) -> dict:
     """Swap the engine to ``model``: release the warm profile, retry the ensure once.
 
@@ -1003,6 +1033,7 @@ async def _swap_engine(
                 return await _ensure_with_retry(
                     model,
                     engine=engine,
+                    engine_is_explicit=engine_is_explicit,
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
@@ -1078,6 +1109,7 @@ async def _swap_engine(
                 result = await _ensure_with_retry(
                     model,
                     engine=engine,
+                    engine_is_explicit=engine_is_explicit,
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
@@ -1164,6 +1196,7 @@ async def ensure_backend(
     *,
     model: str,
     engine: str | None = None,
+    engine_is_explicit: bool = False,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
     local_fallback: Callable[[], Awaitable[None]],
@@ -1303,6 +1336,7 @@ async def ensure_backend(
             return await _ensure_with_retry(
                 model,
                 engine=engine,
+                engine_is_explicit=engine_is_explicit,
                 enable_vision=enable_vision,
                 context_hint=context_hint,
             )
@@ -1318,6 +1352,7 @@ async def ensure_backend(
                 observed_generation=swap_observed_generation,
                 enable_vision=enable_vision,
                 context_hint=context_hint,
+                engine_is_explicit=engine_is_explicit,
             )
 
     # The activation deadline (#192).  A cold start is a known, bounded operation

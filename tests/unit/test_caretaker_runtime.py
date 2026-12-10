@@ -98,7 +98,7 @@ async def test_remote_success_calls_ensure_and_marks_loaded():
     # restarting), never skip it.
     assert crt._ever_reached_caretaker is True
     client.ensure.assert_awaited_once_with(
-        "m", engine=None, enable_vision=True, context_hint=4096
+        "m", engine=None, enable_vision=True, context_hint=4096, engine_is_explicit=False
     )
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
         "m", enable_vision=True, context_hint=4096
