@@ -266,3 +266,26 @@ async def test_a_reload_that_moves_nothing_writes_no_notice(monkeypatch, tmp_pat
 
     assert result["engine_notices"] == 0
     assert not notices_file.exists(), "no change must leave no record at all"
+
+
+@pytest.mark.asyncio
+async def test_a_manager_without_the_refresh_hook_says_so(monkeypatch, tmp_path):
+    """`engine_notices: 0` must mean "nothing moved", never "I could not tell".
+
+    Review point (2026-12-10): with a plain `callable()` guard, a manager lacking the hook
+    produced a confident zero — the same silent emptiness as the production bug #210 fixes,
+    one layer down.
+    """
+    from app.gateway import admin_api
+
+    monkeypatch.setenv("GUARDIAN_ENGINE_NOTICES_FILE", str(tmp_path / "n.jsonl"))
+    manager = MagicMock()          # no refresh_models attribute at all
+    del manager.refresh_models
+    _patch_reload_subsystems(monkeypatch, admin_api, manager)
+
+    result = await admin_api.reload_config("tmp-verify")
+
+    assert result["engine_notices"] == 0
+    assert result["engine_notices_available"] is False, (
+        "a zero it could not verify must be attributable, not authoritative"
+    )
