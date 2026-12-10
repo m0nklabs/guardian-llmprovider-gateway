@@ -27,7 +27,9 @@ are reachable, not because they belong to the Guardian API.
   surfaces a monitoring credential renders; `admin` = the key store, runtime
   configuration and shared control state (keys, catalogs, scaler, sessions,
   diagnostics); `capture-export` = capture payload data (WAL status/rotation and
-  export), i.e. prompt content.
+  export), i.e. prompt content; `notices-read` = the engine-routing notice record
+  only, granted to a monitoring credential that must not gain inference or
+  lifecycle control.
   Since G1-01 the class **is** the required scope and the code enforces it: the
   single `verify_api_key` dependency resolves the matched route's declaration
   from `app/proxy/scopes.py:ROUTE_SCOPES` and authorizes the caller's key against
@@ -99,7 +101,7 @@ are reachable, not because they belong to the Guardian API.
 | 39 | proxy | POST | `/api/session/save` | `app/proxy/server.py:1927` | `verify_api_key` | admin | admin | none |
 | 40 | proxy | POST | `/api/session/load` | `app/proxy/server.py:1933` | `verify_api_key` | admin | admin | none |
 | 41 | proxy | GET | `/api/session/list` | `app/proxy/server.py:1939` | `verify_api_key` | admin | admin | none |
-| 42 | proxy | GET | `/api/engine-notices` | `app/proxy/server.py:1472` | `verify_api_key` | admin | admin | `tests/unit/test_engine_notices.py::test_recording_appends_one_json_line_per_change` |
+| 42 | proxy | GET | `/api/engine-notices` | `app/proxy/server.py:1472` | `verify_api_key` | notices-read | notices-read | `tests/unit/test_engine_notices.py::test_recording_appends_one_json_line_per_change` |
 
 ## Dashboard surface — `app.main:app` (`127.0.0.1:11437`)
 

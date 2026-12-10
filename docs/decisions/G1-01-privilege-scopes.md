@@ -42,7 +42,7 @@ break.
    cannot borrow another route's scope. The single auth dependency
    (`app/proxy/auth.py:verify_api_key`) resolves the matched route's declaration
    and authorizes the caller's key against it.
-3. **Five classes, one implication chain.**
+3. **Five classes, one implication chain** — six since the 2026-12-10 amendment (§9).
 
    | Scope | Authorizes | Implies |
    | --- | --- | --- |
@@ -319,3 +319,31 @@ shipped `2026-11-11T00:00:00Z` with a WARNING, so a config file that predates
 this record does not strip every legacy key of its privileged access at the next
 restart. Recorded together with the same rule for `destination_policy` in
 `G1-02-destination-and-credentials.md` §9; a typo still fails closed.
+
+## 9. Amendment — 2026-12-10: `notices-read`
+
+`POST /api/config/reload` can move a bare model id to another engine, and until this date
+nothing recorded that it happened. The writer is `app/gateway/engine_notices.py`; the read
+side is `GET /api/engine-notices`.
+
+The consumer that needed it (an unattended nightly check of the bare id, holding a
+`client`-class key with no cloud access) asked for the narrowest possible grant and
+explicitly refused `admin` or `operator`: a monitoring credential must not gain inference,
+lifecycle control, capture export or the key store.
+
+That is the same shape as `capture-export`, which §2.3 already defines as orthogonal
+("does NOT imply `client`"), so this adds **no new mechanism**:
+
+```
+Scope.NOTICES_READ          := "notices-read"
+IMPLIED_SCOPES[NOTICES_READ] = {NOTICES_READ}          # implies nothing else
+IMPLIED_SCOPES[ADMIN]       += NOTICES_READ            # admin stays the superuser class
+ROUTE_SCOPES[("GET", "/api/engine-notices")] = NOTICES_READ
+```
+
+The list in §3 is therefore six, not five. The rule that a route's enforced scope IS its
+privilege class is unchanged; `notices-read` is a member of that set, not an exception to it.
+
+Deliberately **not** granted to `operator`: an operator key drives model lifecycle, which is
+far more than reading a routing record, and implying it would recreate the over-grant this
+amendment exists to avoid.
