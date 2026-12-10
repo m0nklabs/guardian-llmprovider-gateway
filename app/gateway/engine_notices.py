@@ -270,11 +270,14 @@ def normalize_hold_until(value: str | None) -> str | None:
         text = f"{text[:-6]}+{tail}"
     try:
         parsed = _datetime.datetime.fromisoformat(text)
-    except ValueError as exc:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_datetime.UTC)
+        # Conversion lives inside the guard: `0001-01-01T00:00:00+01:00` parses cleanly and
+        # then overflows on the way to UTC, which would escape as a 500 from a caller-supplied
+        # value. A timestamp this file cannot represent is an invalid parameter, not a bug.
+        return parsed.astimezone(_datetime.UTC).isoformat()
+    except (ValueError, OverflowError, OSError) as exc:
         raise ValueError(
-            "hold_until must be an ISO-8601 timestamp "
+            "hold_until must be a representable ISO-8601 timestamp "
             "(URL-encode a '+' offset, or send 'Z')"
         ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_datetime.UTC)
-    return parsed.astimezone(_datetime.UTC).isoformat()

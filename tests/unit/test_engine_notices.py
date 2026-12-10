@@ -315,3 +315,15 @@ def test_an_unparseable_hold_is_rejected() -> None:
 def test_no_hold_stays_none() -> None:
     assert notices.normalize_hold_until(None) is None
     assert notices.normalize_hold_until("   ") is None
+
+
+def test_a_timestamp_that_overflows_on_the_way_to_utc_is_a_400_not_a_500() -> None:
+    """`0001-01-01T00:00:00+01:00` parses fine and then overflows (review finding).
+
+    A caller-supplied value must never reach the server as an uncaught exception.
+    """
+    import pytest
+
+    for value in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-05:00"):
+        with pytest.raises(ValueError):
+            notices.normalize_hold_until(value)
