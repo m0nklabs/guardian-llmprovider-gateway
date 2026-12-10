@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from app.capture.wal_writer import RotationStatus
 from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
+from app.gateway import engine_notices as _engine_notices
 from app.gateway import engine_routing as _engine_routing
 from app.gateway.context_metadata import enrich_model_context_metadata
 from app.gateway.metadata_enrichment import attach_parity_metadata
@@ -560,7 +561,7 @@ async def get_server_status(client_id: str) -> Any:
     }
 
 
-async def reload_config(client_id: str) -> Any:
+async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any:
     """Re-read settings.yaml live WITHOUT restarting.
 
     Reloads every subsystem that can safely swap config at runtime, in
@@ -585,6 +586,14 @@ async def reload_config(client_id: str) -> Any:
     reloaded: list[str] = []
     not_reloaded: list[str] = []
     errors: list[str] = []
+
+    # Engine routing baseline, read BEFORE the reload: this reload is the component that
+    # can move a bare model id to another engine, so it is also the one that has to leave
+    # a record (app/gateway/engine_notices.py). Read first — afterwards there is nothing
+    # left to compare against.
+    engines_before = _engine_notices.snapshot_default_engines(
+        getattr(_model_manager, "models", None)
+    )
 
     # 1. config files (global.settings.yaml + providers.*) → shared CONFIG
     #    (atomic in-place swap).  The telemetry label keeps the legacy name so
@@ -677,13 +686,22 @@ async def reload_config(client_id: str) -> Any:
             errors.append(f"cloud_retry: {exc}")
             not_reloaded.append("cloud_retry")
 
+    engines_after = _engine_notices.snapshot_default_engines(
+        getattr(_model_manager, "models", None)
+    )
+    engine_changes = _engine_notices.default_engine_changes(engines_before, engines_after)
+    notices_written = _engine_notices.record_changes(
+        engine_changes, by=client_id, hold_until=hold_until
+    )
+
     logger.info(
-        "🔄 Config reload by admin '%s': reloaded=%s errors=%s",
-        clean_log_value(client_id), reloaded, errors or "none",
+        "🔄 Config reload by admin '%s': reloaded=%s errors=%s engine_notices=%d",
+        clean_log_value(client_id), reloaded, errors or "none", notices_written,
     )
     finalized_not_reloaded = sorted(set(not_reloaded))
     return {
         "status": "ok" if not errors and not finalized_not_reloaded else "partial",
+        "engine_notices": notices_written,
         "reloaded": reloaded,
         "not_reloaded": finalized_not_reloaded,
         "errors": errors,

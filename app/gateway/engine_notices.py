@@ -1,0 +1,140 @@
+"""Durable notices for engine-routing changes that a reload actually applied.
+
+Why this exists (2026-12-10): a `default_engine` flip and its revert were applied by
+Guardian's admin reload while caretaker refused the same catalogue file outright, so
+routing moved twice and no component wrote down that it had. The consumer of the bare
+model id — a nightly automation on a different host — saw a failed run with a transport
+error and could not distinguish "the engine was deliberately moved" from "caretaker is
+broken". That ambiguity cost a day of misattribution.
+
+The rule this module encodes: **the component that applies a change is the component that
+records it.** A required notice (refuse the write when none is on file) was considered and
+rejected — absence would then mean "the write was blocked", which proves nothing about
+what is running. Write-on-accept keeps the meaning clean:
+
+* a line exists  → the change landed, with who/when/from/to and an optional ``hold_until``;
+* no line        → no change landed.
+
+The record is append-only JSON Lines so a reader can tail it without parsing the whole
+history, and a torn final line from a crash costs one record, not the file.
+
+Nothing here may break a reload: every failure is logged and swallowed. A reload that
+succeeded must not be reported as failed because its bookkeeping could not be written.
+"""
+
+from __future__ import annotations
+
+import datetime as _datetime
+import json
+import logging
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from app import paths
+
+logger = logging.getLogger(__name__)
+
+#: One JSON object per line. Read by an external monitor; written only from here.
+NOTICES_FILENAME = "engine-notices.jsonl"
+
+
+def notices_path() -> Path:
+    """Where the notices are appended.
+
+    ``GUARDIAN_ENGINE_NOTICES_FILE`` overrides the location (a second host, a test, a
+    monitor that expects a different mount); the default sits beside the other runtime
+    data so a deployment gets it without configuration.
+    """
+    override = os.getenv("GUARDIAN_ENGINE_NOTICES_FILE")
+    if override:
+        return Path(override).expanduser()
+    return Path(paths.DATA_DIR) / NOTICES_FILENAME
+
+
+def snapshot_default_engines(models: Any) -> dict[str, str]:
+    """Map each catalogue model to the engine a BARE name resolves to.
+
+    Only entries whose default is a non-empty string are recorded: a model that declares
+    none resolves implicitly to llama, which is not a routing decision anybody made and
+    would produce noise on the first reload of every older catalogue.
+    """
+    if not isinstance(models, Mapping):
+        return {}
+    snapshot: dict[str, str] = {}
+    for name, entry in models.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            continue
+        engine = entry.get("default_engine")
+        if isinstance(engine, str) and engine.strip():
+            snapshot[name] = engine.strip()
+    return snapshot
+
+
+def default_engine_changes(
+    before: Mapping[str, str], after: Mapping[str, str]
+) -> list[dict[str, str]]:
+    """The models whose bare id would resolve to a different engine than before.
+
+    A model that appears or disappears is NOT a routing change for an existing id, so it
+    is deliberately not reported here: the question this answers is "did traffic for a
+    name I already use move", and a new name has no traffic yet.
+    """
+    changes: list[dict[str, str]] = []
+    for name in sorted(set(before) & set(after)):
+        if before[name] != after[name]:
+            changes.append(
+                {"model": name, "engine_from": before[name], "engine_to": after[name]}
+            )
+    return changes
+
+
+def record_changes(
+    changes: list[dict[str, str]],
+    *,
+    by: str | None,
+    hold_until: str | None = None,
+    component: str = "guardian",
+    path: Path | None = None,
+    at: str | None = None,
+) -> int:
+    """Append one line per change; return how many were written.
+
+    ``by`` is the admin label that applied the reload (Guardian already logs it, so it is
+    the same name the operator sees). ``hold_until`` is the caller's declaration that this
+    is a temporary hold rather than a lasting decision — the loader cannot derive it, and
+    a monitor needs it to say "a tick may be skipped" instead of "this is now permanent".
+    """
+    if not changes:
+        return 0
+    target = path or notices_path()
+    timestamp = at or _datetime.datetime.now(_datetime.UTC).isoformat()
+    lines = [
+        json.dumps(
+            {
+                "at": timestamp,
+                "component": component,
+                "by": by,
+                "hold_until": hold_until,
+                **change,
+            },
+            sort_keys=True,
+        )
+        for change in changes
+    ]
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except OSError as exc:
+        # The reload already succeeded; a monitor losing its evidence must not turn that
+        # into a failed reload. Loud, because the evidence *is* the point of this module.
+        logger.error(
+            "ENGINE_NOTICE_WRITE_FAILED path=%s changes=%d error=%s",
+            target,
+            len(changes),
+            exc,
+        )
+        return 0
+    return len(lines)
