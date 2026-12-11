@@ -289,7 +289,11 @@ class ModelManager:
         as "did not say" sends the caller back to a file that does not exist on this
         host -- which is the defect (#216) this adoption exists to end.
         """
-        target = model or self.current_model
+        # No fallback to `current_model`: an answer caretaker could not attribute must
+        # adopt nothing per-model, or a `loaded_model: null` payload would paint its
+        # fields onto whatever happens to be current -- contradicting the runtime
+        # contract that an unattributed response adopts nothing.
+        target = model
         # An explicit "nothing is loaded" answer outranks a per-field read: a daemon
         # that says so is telling us the process the probe would describe is gone.
         nothing_loaded = "loaded_model" in payload and payload.get("loaded_model") is None

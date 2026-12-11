@@ -2128,6 +2128,23 @@ class TestDaemonStateAttribution:
         assert mgr.current_runtime_uses_mmproj("other") is True
         assert mgr.current_runtime_uses_mmproj("minimal") is not True, "A must not inherit B"
 
+    def test_an_unattributed_payload_does_not_touch_the_current_model(
+        self, tmp_path: Path
+    ):
+        """The regression the review asked for: current model set to the queried target.
+
+        With `current_model` set, a `loaded_model: null` payload used to fall back to it
+        and cache the daemon's fields there -- attributing an unprovable answer to
+        whatever happened to be loaded.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.current_model = "minimal"
+        before = mgr.current_runtime_uses_mmproj("minimal")
+
+        mgr.adopt_daemon_state({"loaded_model": None, "vision_enabled": not before})
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is before, "nothing adopted"
+
     def test_an_unattributed_payload_keys_nothing(self, tmp_path: Path):
         """`loaded_model: null` means caretaker cannot prove the identity — adopt nothing."""
         mgr = _make_manager(tmp_path)
