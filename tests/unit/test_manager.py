@@ -1719,6 +1719,54 @@ class TestClientContextHint:
 
         assert "--parallel" not in args_str
 
+    def test_the_daemon_typed_answer_wins_over_the_args_file(self, tmp_path: Path):
+        """#216: what the daemon says the process runs with beats what we can parse.
+
+        On this host the args file does not exist at all, so the probe is not a second
+        opinion — it is the only thing that ever answered, which is why the defect
+        survived. Presence of the key is the signal, not its truthiness.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": 32768}, model="minimal")
+
+        assert mgr.current_launch_context() == 32768, "typed answer, not the file"
+
+    def test_a_null_context_is_authoritative_and_not_a_missing_key(self, tmp_path: Path):
+        """`null` means "nothing is loaded"; an ABSENT key means "this daemon is old".
+
+        Reading the first as the second sends the caller back to the file, and this
+        issue is reborn with a new timestamp.
+        """
+        mgr = _make_manager(tmp_path)
+        assert mgr.current_launch_context() == 8192, "the file answers before adoption"
+
+        mgr.adopt_daemon_state({"launched_context": None}, model="minimal")
+
+        assert mgr.current_launch_context() is None, "null is an answer, not an absence"
+
+    def test_an_absent_context_key_leaves_the_file_in_charge(self, tmp_path: Path):
+        """An older daemon must not silently disable the local probe."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True}, model="minimal")
+
+        assert mgr.current_launch_context() == 8192, "the file is still the fallback"
+
+    def test_the_daemon_typed_vision_wins_over_the_local_belief(self, tmp_path: Path):
+        """The hot path must honour the rule caretaker_runtime states in prose."""
+        mgr = _make_manager(tmp_path)
+        before = mgr.current_runtime_uses_mmproj("minimal")
+
+        mgr.adopt_daemon_state({"vision_enabled": not before}, model="minimal")
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is (not before)
+
+    def test_a_bool_is_never_adopted_as_a_context(self, tmp_path: Path):
+        """bool is an int subclass: `true` must never become context 1."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": True}, model="minimal")
+
+        assert mgr.current_launch_context() is None
+
     def test_current_launch_context_accessor(self, tmp_path: Path):
         """current_launch_context() reads -c from the persisted args file."""
         mgr = _make_manager(tmp_path)

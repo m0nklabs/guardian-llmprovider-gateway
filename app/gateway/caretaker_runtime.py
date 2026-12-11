@@ -571,6 +571,13 @@ async def _complete_remote(
     # ModelLoadError to its existing crash/503 handling.
     route = engine_routing.caretaker_ensure_path(engine)
     result = result if isinstance(result, dict) else {}
+    # Adopt the typed answer the moment it arrives: presence is the signal, so a daemon
+    # that reports `launched_context: null` (nothing loaded) is believed, while one that
+    # omits the key leaves the local args probe in charge (#216).
+    try:
+        _model_manager.adopt_daemon_state(result, model=model)
+    except Exception:  # noqa: BLE001 - adoption must never break an ensure
+        logger.debug("could not adopt daemon state from %s", route, exc_info=True)
     identity_known = True
     if "loaded_model" in result:
         loaded = result["loaded_model"]

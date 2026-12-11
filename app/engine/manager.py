@@ -174,6 +174,12 @@ class ModelManager:
         self._last_successful_verification_at: str | None = None
         self._last_verified_model: str | None = None
         self._last_backend_model: str | None = None
+        # Adopted daemon state (#216): what caretaker says the process runs with.
+        # Separate from the file probe, which stays the fallback for a daemon that
+        # predates these fields or runs on another host.
+        self._daemon_vision: dict[str, bool] = {}
+        self._daemon_context: int | None = None
+        self._daemon_context_known = False
         self.current_vision_enabled = False
 
         # Initial model: use pinned model if set, otherwise fallback
@@ -274,10 +280,42 @@ class ModelManager:
     def mark_vision_validation(self, model_name: str, status: str, error: str | None = None) -> None:
         self.registry.mark_vision_validation(model_name, status, error)
 
+    def adopt_daemon_state(self, payload: dict[str, Any], *, model: str | None = None) -> None:
+        """Adopt what the caretaker says the loaded process actually runs with.
+
+        Presence is the signal, not truthiness. A key that is **present** with ``null``
+        is an authoritative "nothing is loaded"; an **absent** key means the daemon
+        predates the field, and the local args probe stays the fallback. Reading null
+        as "did not say" sends the caller back to a file that does not exist on this
+        host -- which is the defect (#216) this adoption exists to end.
+        """
+        target = model or self.current_model
+        vision = payload.get("vision_enabled")
+        if target and isinstance(vision, bool):
+            self._daemon_vision[target] = vision
+        if "launched_context" in payload:
+            value = payload.get("launched_context")
+            # bool is an int subclass: a `true` here would render as context 1.
+            self._daemon_context = (
+                value if isinstance(value, int) and not isinstance(value, bool) else None
+            )
+            self._daemon_context_known = True
+        elif target and "loaded_model" in payload and payload.get("loaded_model") is None:
+            # An explicit "nothing loaded" answer: no context to report, and the file
+            # probe cannot know better.
+            self._daemon_context = None
+            self._daemon_context_known = True
+
     def current_runtime_uses_mmproj(self, model_name: str | None = None) -> bool:
+        target = model_name or self.current_model
+        adopted = self._daemon_vision.get(target) if target else None
+        if adopted is not None:
+            return adopted
         return self.registry.current_runtime_uses_mmproj(model_name)
 
     def current_launch_context(self) -> int | None:
+        if self._daemon_context_known:
+            return self._daemon_context
         return self.registry.current_launch_context()
 
     def build_runtime_config(
