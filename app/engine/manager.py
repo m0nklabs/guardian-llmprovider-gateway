@@ -290,9 +290,24 @@ class ModelManager:
         host -- which is the defect (#216) this adoption exists to end.
         """
         target = model or self.current_model
+        # An explicit "nothing is loaded" answer outranks a per-field read: a daemon
+        # that says so is telling us the process the probe would describe is gone.
+        nothing_loaded = "loaded_model" in payload and payload.get("loaded_model") is None
+
         vision = payload.get("vision_enabled")
-        if target and isinstance(vision, bool):
-            self._daemon_vision[target] = vision
+        if target is not None:
+            if isinstance(vision, bool):
+                self._daemon_vision[target] = vision
+            elif "vision_enabled" in payload or nothing_loaded:
+                # Present but null (or an explicit unloaded answer) is authoritative:
+                # no mmproj is loaded, whatever a previous generation reported.
+                self._daemon_vision[target] = False
+            else:
+                # Absent key: an older daemon. The local probe is in charge again, and
+                # keeping the old answer would let a stale generation outlive its
+                # process — the failure this whole issue is about.
+                self._daemon_vision.pop(target, None)
+
         if "launched_context" in payload:
             value = payload.get("launched_context")
             # bool is an int subclass: a `true` here would render as context 1.
@@ -300,11 +315,14 @@ class ModelManager:
                 value if isinstance(value, int) and not isinstance(value, bool) else None
             )
             self._daemon_context_known = True
-        elif target and "loaded_model" in payload and payload.get("loaded_model") is None:
-            # An explicit "nothing loaded" answer: no context to report, and the file
-            # probe cannot know better.
+        elif nothing_loaded:
             self._daemon_context = None
             self._daemon_context_known = True
+        else:
+            # Same reasoning as vision: an absent key means this daemon cannot answer,
+            # so the probe resumes instead of a stale number staying authoritative.
+            self._daemon_context = None
+            self._daemon_context_known = False
 
     def current_runtime_uses_mmproj(self, model_name: str | None = None) -> bool:
         target = model_name or self.current_model

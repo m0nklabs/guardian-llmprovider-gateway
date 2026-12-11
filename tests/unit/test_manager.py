@@ -1767,6 +1767,39 @@ class TestClientContextHint:
 
         assert mgr.current_launch_context() is None
 
+    def test_a_later_payload_without_the_key_clears_the_adopted_answer(
+        self, tmp_path: Path
+    ):
+        """A stale generation must not outlive its process.
+
+        Adopt a context, then a payload from a daemon that does not report the field at
+        all: the probe must answer again, instead of the old number staying authoritative
+        for a process that is no longer the one described.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": 32768}, model="minimal")
+        assert mgr.current_launch_context() == 32768
+
+        mgr.adopt_daemon_state({"loaded_model": "minimal"}, model="minimal")
+
+        assert mgr.current_launch_context() == 8192, "the file is in charge again"
+
+    def test_a_null_vision_answer_clears_a_previous_yes(self, tmp_path: Path):
+        """`vision_enabled: null` plus an unloaded model means no mmproj, authoritatively."""
+        mgr = _make_manager(tmp_path)
+        # The fallback must disagree, or a test of "adopted False" would pass on a
+        # mutation that never adopts anything: the probe below says yes by construction.
+        mgr.registry.current_runtime_uses_mmproj = lambda *_a, **_k: True
+
+        mgr.adopt_daemon_state({"vision_enabled": True}, model="minimal")
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state(
+            {"vision_enabled": None, "loaded_model": None}, model="minimal"
+        )
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False
+
     def test_current_launch_context_accessor(self, tmp_path: Path):
         """current_launch_context() reads -c from the persisted args file."""
         mgr = _make_manager(tmp_path)
