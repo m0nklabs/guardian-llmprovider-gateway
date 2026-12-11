@@ -7,7 +7,7 @@ their existing crash/503 handling.
 """
 
 import logging
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
@@ -1528,3 +1528,28 @@ def test_rebind_combined_budget_capped(monkeypatch):
         "rebind_poll_attempts"
     ] * (extreme["rebind_poll_interval_seconds"] + extreme["client_timeout_seconds"])
     assert total_worst <= 2 * 30.0 + 120.0
+
+
+async def test_both_sides_of_the_identity_check_share_one_canonicaliser():
+    """Wiring, not behaviour: the two sides must go through ONE helper.
+
+    Raised by the engine tuner against #208: the check had the normalisation twice, once per
+    side, differing only in the variable name. Identical copies cannot diverge today, which is
+    exactly why the defect is invisible — the next edit to one of them makes the comparison
+    compare two different things, in the code whose job is to stop that class of bug.
+    """
+    client = _StubClient()
+    client.ensure = AsyncMock(return_value={"ok": True, "loaded_model": "m"})
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    seen: list[str] = []
+    real = crt._canonical_model_id
+    with patch.object(
+        crt, "_canonical_model_id", side_effect=lambda name: seen.append(name) or real(name)
+    ):
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    assert seen == ["m", "m"], (
+        "one call per side through the shared helper — two names, one implementation"
+    )

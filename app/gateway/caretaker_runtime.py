@@ -619,32 +619,8 @@ async def _complete_remote(
         # it before comparing: the engine is already proven by the route that served the
         # call, and comparing "model@engine" against "model" would fail a load that
         # succeeded exactly as asked.
-        loaded_name = loaded
-        try:
-            loaded_name, _suffix_engine = engine_routing.split_engine_suffix(
-                loaded, engine_routing.configured_engine_urls()
-            )
-        except Exception:  # noqa: BLE001 — a strip failure must never fail the load
-            loaded_name = loaded
-        try:
-            resolved_loaded = (
-                _model_manager.resolve_model(loaded_name) if _model_manager else loaded_name
-            )
-        except ValueError:
-            resolved_loaded = loaded_name
-        requested_name = model
-        try:
-            requested_name, _requested_engine = engine_routing.split_engine_suffix(
-                model, engine_routing.configured_engine_urls()
-            )
-        except Exception:  # noqa: BLE001 — same reason as the loaded side
-            requested_name = model
-        try:
-            resolved_requested = (
-                _model_manager.resolve_model(requested_name) if _model_manager else requested_name
-            )
-        except ValueError:
-            resolved_requested = requested_name
+        resolved_loaded = _canonical_model_id(loaded)
+        resolved_requested = _canonical_model_id(model)
         if resolved_loaded != resolved_requested:
             logger.warning(
                 "F5: caretaker loaded '%s' instead of requested '%s' — "
@@ -956,6 +932,31 @@ async def _ensure_with_retry(
                     "on the backend"
                 ) from exc2
             raise
+
+
+def _canonical_model_id(name: str) -> str:
+    """The model identity of ``name``: engine suffix stripped, alias resolved.
+
+    ONE helper, called for both sides of every identity comparison. Two copies of these
+    steps is the defect this check exists to catch, wearing a second costume: one edit
+    desynchronises the pair and the comparison silently starts comparing different things
+    (raised by the engine tuner against #208, which had exactly that duplication).
+
+    Deliberately fail-open at every step. A strip or resolve that raises must leave the raw
+    string — a raw name never accidentally equals a resolved one, and an identity check that
+    raises would fail a load that may well have succeeded.
+    """
+    stripped = name
+    try:
+        stripped, _engine = engine_routing.split_engine_suffix(
+            name, engine_routing.configured_engine_urls()
+        )
+    except Exception:  # noqa: BLE001 — a strip failure must never fail the load
+        stripped = name
+    try:
+        return _model_manager.resolve_model(stripped) if _model_manager else stripped
+    except ValueError:
+        return stripped
 
 
 async def _swap_engine(
