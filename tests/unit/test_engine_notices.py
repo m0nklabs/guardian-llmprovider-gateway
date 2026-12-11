@@ -294,3 +294,58 @@ def test_an_address_travels_with_the_record_verbatim(tmp_path: Path) -> None:
     record = notices.read_notices(path=target)[0]
     assert record["address"] == "ai-kvm2-local/qwen/qwen4-35b-a3b"
     assert record["model"] == "qwen4-35b-a3b"
+
+
+# ── the hold declaration a consumer will parse ──
+
+
+def test_the_unencoded_offset_is_repaired_rather_than_stored_broken() -> None:
+    """`+` in a query string arrives as a space; the record must not keep it.
+
+    Measured on production 2026-12-10 23:30Z: the stored value was
+    "2026-12-10T23:35:04 00:00", which no consumer can parse.
+    """
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04 00:00")
+        == "2026-12-10T23:35:04+00:00"
+    )
+
+
+def test_a_hold_is_canonicalised_to_utc() -> None:
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04+02:00")
+        == "2026-12-10T21:35:04+00:00"
+    )
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04Z")
+        == "2026-12-10T23:35:04+00:00"
+    )
+    assert (
+        notices.normalize_hold_until("2026-12-10T23:35:04")
+        == "2026-12-10T23:35:04+00:00"
+    )
+
+
+def test_an_unparseable_hold_is_rejected() -> None:
+    """Better a 400 than a record a monitor cannot interpret."""
+    import pytest
+
+    with pytest.raises(ValueError):
+        notices.normalize_hold_until("tomorrow-ish")
+
+
+def test_no_hold_stays_none() -> None:
+    assert notices.normalize_hold_until(None) is None
+    assert notices.normalize_hold_until("   ") is None
+
+
+def test_a_timestamp_that_overflows_on_the_way_to_utc_is_a_400_not_a_500() -> None:
+    """`0001-01-01T00:00:00+01:00` parses fine and then overflows (review finding).
+
+    A caller-supplied value must never reach the server as an uncaught exception.
+    """
+    import pytest
+
+    for value in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-05:00"):
+        with pytest.raises(ValueError):
+            notices.normalize_hold_until(value)
