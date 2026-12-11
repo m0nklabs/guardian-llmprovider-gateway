@@ -539,11 +539,18 @@ def _reported_model(result: dict[str, Any], route: str) -> str | None:
     mode to the routing path. ``None`` means caretaker adopted an engine it cannot
     attribute, and then nothing is adopted at all.
     """
-    reported = result.get("loaded_model")
-    if not isinstance(reported, str) and route != "/ensure":
+    if "loaded_model" in result:
+        # Present wins even when it is null: that is an explicit "nothing loaded", and
+        # the identity handling in `_complete_remote` reads it the same way. Falling
+        # through to ``model`` here would let the two paths disagree about one response
+        # and cache an answer the identity check treats as unattributed.
+        reported = result["loaded_model"]
+    elif route != "/ensure":
         # caretaker's engine surfaces report the catalog model they STARTED in ``model``
         # (llama's ``/ensure`` contract is ``loaded_model``).
         reported = result.get("model")
+    else:
+        reported = None
     return reported if isinstance(reported, str) else None
 
 

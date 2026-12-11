@@ -2189,6 +2189,16 @@ class TestReportedModelAttribution:
 
         assert _reported_model({"model": "A"}, "/ensure") is None
 
+    def test_a_present_null_outranks_the_model_field(self):
+        """The identity check treats `loaded_model: null` as unattributed, so must this.
+
+        Two readers of one response that disagree is how an unattributed result reaches
+        an authoritative cache under a name nobody proved.
+        """
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": None, "model": "A"}, "/strata/ensure") is None
+
     def test_an_unattributed_answer_yields_nothing(self):
         from app.gateway.caretaker_runtime import _reported_model
 
