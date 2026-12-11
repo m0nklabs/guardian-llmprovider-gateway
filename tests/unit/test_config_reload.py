@@ -234,6 +234,11 @@ async def test_a_default_engine_flip_lands_in_the_notice_record(monkeypatch, tmp
         {"qwen4": {"default_engine": "basalt"}},
     )
     _patch_reload_subsystems(monkeypatch, admin_api, manager)
+    monkeypatch.setattr(
+        admin_api._model_discovery,
+        "local_model_addresses",
+        lambda: {"qwen4": "ai-kvm2-local/qwen/qwen4-35b-a3b"},
+    )
 
     result = await admin_api.reload_config(
         "tmp-flip-reload", hold_until="2026-12-10T18:06:00+00:00"
@@ -248,6 +253,9 @@ async def test_a_default_engine_flip_lands_in_the_notice_record(monkeypatch, tmp
     assert record["by"] == "tmp-flip-reload"
     assert record["hold_until"] == "2026-12-10T18:06:00+00:00"
     assert record["component"] == "guardian"
+    assert record["address"] == "ai-kvm2-local/qwen/qwen4-35b-a3b", (
+        "a consumer matches on the advertised id, so it is recorded verbatim"
+    )
 
 
 @pytest.mark.asyncio
