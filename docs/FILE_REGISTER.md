@@ -178,6 +178,7 @@ This targeted addition does not refresh the historical generated inventory/count
 | `scripts/needle_test.py` | Needle-in-haystack context test | llama-server |
 | `scripts/pre_restart_check.py` | Restart gate: py_compile + pyflakes + signature + full pytest | `app/*`, `scripts/*`, pytest |
 | `scripts/recommend_context.py` | Recommend context window sizes | guardrails tuning |
+| `scripts/self_deploy.py` | Gated self-deploy: fast-forward main, pre-restart gate, detached restart with health rollback | `scripts/pre_restart_check.py`, `scripts/verify_post_restart.py`, systemd unit, `data/self-deploy/` |
 | `scripts/start_llama.sh` | Launch llama-server backend; honors `GUARDIAN_LLMPROVIDER_GATEWAY_*` env | `app/engine/manager.py`, llama-server |
 | `scripts/stress_test.py` | Load/stress test | /v1 routes |
 | `scripts/sync_models.py` | Sync model registry | `config/models.local.settings.yaml` |
