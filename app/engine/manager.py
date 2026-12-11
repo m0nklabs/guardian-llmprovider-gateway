@@ -302,10 +302,12 @@ class ModelManager:
         # that says so is telling us the process the probe would describe is gone.
         nothing_loaded = "loaded_model" in payload and payload.get("loaded_model") is None
 
-        if nothing_loaded:
-            # Invalidate independently of attribution: without this, an attributed
-            # `true` for model A survives an explicit unload and the routing path keeps
-            # reporting a mode for a process that is gone.
+        if nothing_loaded or target is None:
+            # A response we cannot attribute must not leave an older one standing: an
+            # `ensure` that omits both the identity and the field would otherwise keep a
+            # previous model's `true` authoritative. Same rule as an explicit unload,
+            # for the same reason -- a cached answer may not outlive the process it
+            # describes.
             self._daemon_vision.clear()
         self._daemon_unloaded = nothing_loaded
 

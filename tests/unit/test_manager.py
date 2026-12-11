@@ -2162,6 +2162,22 @@ class TestDaemonStateAttribution:
 
         assert mgr.current_runtime_uses_mmproj("minimal") is False
 
+    def test_an_unattributable_response_clears_an_earlier_answer(self, tmp_path: Path):
+        """Seven rounds of this PR have been about one thing: cached state outliving its process.
+
+        An `ensure` result that omits both the identity and the field cannot speak for
+        model A, so A's cached `true` must not survive it — otherwise the probe and the
+        cache disagree and the cache wins.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.registry.current_runtime_uses_mmproj = lambda *_a, **_k: False
+        mgr.adopt_daemon_state({"loaded_model": "minimal", "vision_enabled": True}, model="minimal")
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state({})   # no identity, no field
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False, "the probe answers again"
+
     def test_an_unattributed_payload_keys_nothing(self, tmp_path: Path):
         """`loaded_model: null` means caretaker cannot prove the identity — adopt nothing."""
         mgr = _make_manager(tmp_path)
