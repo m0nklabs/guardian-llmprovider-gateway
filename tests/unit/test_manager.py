@@ -2145,6 +2145,23 @@ class TestDaemonStateAttribution:
 
         assert mgr.current_runtime_uses_mmproj("minimal") is before, "nothing adopted"
 
+    def test_an_explicit_unload_invalidates_a_cached_vision_answer(self, tmp_path: Path):
+        """The production sequence: attributed yes, then the daemon says nothing is loaded.
+
+        The unload payload carries `loaded_model: null`, so it is unattributed — and an
+        earlier version left model A's cached `true` in place, keeping the routing path
+        reporting a mode for a process that was gone.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state(
+            {"loaded_model": "minimal", "vision_enabled": True}, model="minimal"
+        )
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state({"loaded_model": None})   # the exact unload shape
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False
+
     def test_an_unattributed_payload_keys_nothing(self, tmp_path: Path):
         """`loaded_model: null` means caretaker cannot prove the identity — adopt nothing."""
         mgr = _make_manager(tmp_path)

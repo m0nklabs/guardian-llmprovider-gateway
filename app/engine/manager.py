@@ -180,6 +180,10 @@ class ModelManager:
         self._daemon_vision: dict[str, bool] = {}
         self._daemon_context: int | None = None
         self._daemon_context_known = False
+        #: True while the daemon's last word was "nothing is loaded". Independent of
+        #: attribution: an unloaded engine has no runtime to describe, so no model can
+        #: be reported as running with mmproj.
+        self._daemon_unloaded = False
         self.current_vision_enabled = False
 
         # Initial model: use pinned model if set, otherwise fallback
@@ -298,6 +302,13 @@ class ModelManager:
         # that says so is telling us the process the probe would describe is gone.
         nothing_loaded = "loaded_model" in payload and payload.get("loaded_model") is None
 
+        if nothing_loaded:
+            # Invalidate independently of attribution: without this, an attributed
+            # `true` for model A survives an explicit unload and the routing path keeps
+            # reporting a mode for a process that is gone.
+            self._daemon_vision.clear()
+        self._daemon_unloaded = nothing_loaded
+
         vision = payload.get("vision_enabled")
         if target is not None:
             if isinstance(vision, bool):
@@ -329,6 +340,10 @@ class ModelManager:
             self._daemon_context_known = False
 
     def current_runtime_uses_mmproj(self, model_name: str | None = None) -> bool:
+        if self._daemon_unloaded:
+            # The daemon said nothing is loaded: there is no running process to describe,
+            # and a stale per-model answer must not outrank that.
+            return False
         target = model_name or self.current_model
         adopted = self._daemon_vision.get(target) if target else None
         if adopted is not None:
