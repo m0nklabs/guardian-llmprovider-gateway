@@ -2111,3 +2111,51 @@ def test_refreshing_picks_up_a_changed_default_engine(tmp_path: Path):
     assert mgr.models[target]["default_engine"] == "basalt", (
         "the manager's mirror must follow the file after a refresh"
     )
+
+
+class TestDaemonStateAttribution:
+    """Adopted state belongs to the model the daemon reports, not the one we asked for."""
+
+    def test_state_is_cached_under_the_reported_model(self, tmp_path: Path):
+        """A retargeted ensure must not paint another model's mode onto the request.
+
+        The payload says B is loaded; caching B's answer under A would make
+        `current_runtime_uses_mmproj(A)` report B's mode without ever probing A.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True, "loaded_model": "other"}, model="other")
+
+        assert mgr.current_runtime_uses_mmproj("other") is True
+        assert mgr.current_runtime_uses_mmproj("minimal") is not True, "A must not inherit B"
+
+    def test_an_unattributed_payload_keys_nothing(self, tmp_path: Path):
+        """`loaded_model: null` means caretaker cannot prove the identity — adopt nothing."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True, "loaded_model": None}, model=None)
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is not True
+
+
+class TestReportedModelAttribution:
+    """Adoption is keyed by the model caretaker reports, never by the one requested."""
+
+    def test_loaded_model_wins(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": "B", "model": "A"}, "/ensure") == "B"
+
+    def test_engine_surfaces_report_the_started_model_under_model(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"model": "B"}, "/strata/ensure") == "B"
+
+    def test_llama_ensure_does_not_read_model(self):
+        """llama's /ensure contract is `loaded_model`; `model` there is not the loaded one."""
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"model": "A"}, "/ensure") is None
+
+    def test_an_unattributed_answer_yields_nothing(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": None, "model": None}, "/strata/ensure") is None

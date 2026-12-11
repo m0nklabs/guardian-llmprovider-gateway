@@ -531,6 +531,22 @@ def _map_caretaker_error(exc: CaretakerError) -> Exception:
     return ModelLoadError(str(exc))
 
 
+def _reported_model(result: dict[str, Any], route: str) -> str | None:
+    """The model caretaker says it loaded, or ``None`` when it cannot prove one.
+
+    Adoption is keyed by THIS, never by the model the caller requested: caching B's
+    answer under A is how a retargeted or rejected ensure would hand another model's
+    mode to the routing path. ``None`` means caretaker adopted an engine it cannot
+    attribute, and then nothing is adopted at all.
+    """
+    reported = result.get("loaded_model")
+    if not isinstance(reported, str) and route != "/ensure":
+        # caretaker's engine surfaces report the catalog model they STARTED in ``model``
+        # (llama's ``/ensure`` contract is ``loaded_model``).
+        reported = result.get("model")
+    return reported if isinstance(reported, str) else None
+
+
 async def _complete_remote(
     model: str,
     result: dict,
@@ -571,11 +587,15 @@ async def _complete_remote(
     # ModelLoadError to its existing crash/503 handling.
     route = engine_routing.caretaker_ensure_path(engine)
     result = result if isinstance(result, dict) else {}
-    # Adopt the typed answer the moment it arrives: presence is the signal, so a daemon
-    # that reports `launched_context: null` (nothing loaded) is believed, while one that
-    # omits the key leaves the local args probe in charge (#216).
+    # Adopt the typed answer the moment it arrives, keyed by the model the daemon says it
+    # loaded -- NOT by the one this call requested. Caching B's answer under A is how a
+    # retargeted or rejected ensure would report another model's mode to the routing path.
+    # ``None`` means caretaker cannot prove the identity (an adopted engine), and then
+    # nothing is adopted at all. Presence of a key is the signal, so a reported
+    # `launched_context: null` ("nothing loaded") is believed, while an omitted key leaves
+    # the local args probe in charge (#216).
     try:
-        _model_manager.adopt_daemon_state(result, model=model)
+        _model_manager.adopt_daemon_state(result, model=_reported_model(result, route))
     except Exception:  # noqa: BLE001 - adoption must never break an ensure
         logger.debug("could not adopt daemon state from %s", route, exc_info=True)
     identity_known = True
