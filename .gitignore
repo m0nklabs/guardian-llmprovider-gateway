@@ -76,3 +76,10 @@ data/cloud_catalog_cache.json.lock
 
 # installer render output (machine-local)
 deploy-rendered/
+
+# Backups of secrets and environment files. The deploy procedure writes `.env.bak-*`
+# and key scopes produce `*.bak-<timestamp>`; `.env` and `.gitignore` alone do not cover
+# them, so a single `git add -A` would put a credential backup into history where it
+# cannot be removed cleanly (reported 2026-12-12 by Peilstok, verified with check-ignore).
+.env.bak*
+*.bak-*
