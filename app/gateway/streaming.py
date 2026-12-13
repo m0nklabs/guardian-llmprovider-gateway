@@ -9,6 +9,7 @@ with token usage metadata.
 """
 
 from __future__ import annotations
+from app.log_safety import clean_log_value
 
 import asyncio
 import json
@@ -406,13 +407,16 @@ async def iter_sse_lines_with_watchdog(
             await pump_task
         # Diagnostics must never break a stream: a logging failure is swallowed whole.
         try:
+            # Every one of those four values can originate with a client, so each goes
+            # through the repo's sanitizer: a raw newline in a model name would forge a
+            # second log record (CodeQL log-injection, and the reason log_safety exists).
             logger.info(
                 "stream closed request_id=%s route=%s client=%s model=%s "
                 "end_reason=%s keepalives_emitted=%d lines=%d",
-                request_id or "-",
-                route or "-",
-                client_id or "-",
-                model_name or "-",
+                clean_log_value(request_id or "-"),
+                clean_log_value(route or "-"),
+                clean_log_value(client_id or "-"),
+                clean_log_value(model_name or "-"),
                 end_reason,
                 keepalive_count,
                 line_count,

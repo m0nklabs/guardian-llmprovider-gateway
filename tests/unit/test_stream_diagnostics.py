@@ -85,6 +85,32 @@ class TestEndReasonAndKeepalives:
         assert emitted >= 2, f"expected keepalives during the gap, got {summary!r}"
 
     @pytest.mark.anyio
+    async def test_a_forged_newline_in_a_client_value_cannot_make_a_second_record(
+        self, caplog
+    ):
+        """CodeQL found this on the first push: the four context values are client data.
+
+        A model name carrying a newline would otherwise let a caller write their own log
+        line, which is the injection `log_safety` exists to stop.
+        """
+        caplog.set_level(logging.INFO, logger="Guardian")
+        response = _FakeResponse(["data: one"])
+
+        async for _ in streaming.iter_sse_lines_with_watchdog(
+            response,
+            _watchdog(),
+            request_id="req-4",
+            model_name="evil\nINFO:Guardian:forged record",
+        ):
+            pass
+
+        guarded = [r for r in caplog.records if "stream closed" in r.getMessage()]
+        assert len(guarded) == 1, "one stream must produce exactly one summary record"
+        summary = guarded[0].getMessage()
+        assert "\n" not in summary
+        assert "forged record" not in summary or summary.count("\n") == 0
+
+    @pytest.mark.anyio
     async def test_a_client_that_stops_pulling_reports_client_disconnect(self, caplog):
         """The 05:40:26 case: the consumer abandons the stream before the upstream ends."""
         caplog.set_level(logging.INFO, logger="Guardian")
