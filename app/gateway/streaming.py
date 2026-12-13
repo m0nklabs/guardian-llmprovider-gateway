@@ -283,6 +283,12 @@ async def iter_sse_lines_with_watchdog(
     queue: asyncio.Queue[tuple[str, Any | None]] = asyncio.Queue()
     pump_task = asyncio.create_task(_pump_sse_lines(response.aiter_lines(), queue))
     last_data_at = time.monotonic()
+    # Diagnostics for a stream that ends without saying why. Two fields decide the question
+    # that three wrong hypotheses could not (#221): how many keepalives this stream emitted,
+    # and which of the four ways it ended. Without them a stall can only be argued about.
+    keepalive_count = 0
+    line_count = 0
+    end_reason = "unknown"
 
     try:
         while True:
@@ -340,10 +346,12 @@ async def iter_sse_lines_with_watchdog(
                     remaining_timeout_s = watchdog.current_timeout_s - elapsed_without_data_s
                     if heartbeat_interval_s is not None and remaining_timeout_s > 0:
                         yield build_sse_keepalive_comment(request_id)
+                        keepalive_count += 1
                         yield ""
                         continue
                 else:
                     if event_type == "eof":
+                        end_reason = "upstream_done"
                         return
                     if event_type == "error":
                         error = payload
@@ -354,6 +362,7 @@ async def iter_sse_lines_with_watchdog(
                     line = str(payload or "")
                     last_data_at = time.monotonic()
                     watchdog.observe_sse_line(line)
+                    line_count += 1
                     yield line
                     continue
 
@@ -374,10 +383,39 @@ async def iter_sse_lines_with_watchdog(
                 f"{context_suffix}"
             )
             logger.warning(message)
+            end_reason = "stalled"
             if timeout_exc is None:
                 raise httpx.ReadTimeout(message, request=response.request)
             raise httpx.ReadTimeout(message, request=response.request) from timeout_exc
+    except _GuardianRequestCancelled:
+        end_reason = "cancelled"
+        raise
+    except GeneratorExit:
+        # The downstream client stopped pulling from this generator: it went away.
+        end_reason = "client_disconnect"
+        raise
+    except httpx.ReadTimeout:
+        end_reason = "stalled"
+        raise
+    except BaseException:
+        end_reason = "exception"
+        raise
     finally:
         pump_task.cancel()
         with suppress(asyncio.CancelledError):
             await pump_task
+        # Diagnostics must never break a stream: a logging failure is swallowed whole.
+        try:
+            logger.info(
+                "stream closed request_id=%s route=%s client=%s model=%s "
+                "end_reason=%s keepalives_emitted=%d lines=%d",
+                request_id or "-",
+                route or "-",
+                client_id or "-",
+                model_name or "-",
+                end_reason,
+                keepalive_count,
+                line_count,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics are never load-bearing
+            pass
