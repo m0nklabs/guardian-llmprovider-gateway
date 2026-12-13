@@ -402,10 +402,15 @@ async def iter_sse_lines_with_watchdog(
         end_reason = "client_disconnect"
         raise
     except httpx.ReadTimeout:
-        end_reason = "stalled"
+        # The watchdog path sets "stalled" before raising; a ReadTimeout arriving from the
+        # pump is the UPSTREAM's transport timeout and must not masquerade as our own
+        # watchdog firing — conflating them is what this diagnostic exists to prevent.
+        if end_reason != "stalled":
+            end_reason = "exception"
         raise
     except BaseException:
-        end_reason = "exception"
+        if end_reason == "unknown":
+            end_reason = "exception"
         raise
     finally:
         pump_task.cancel()

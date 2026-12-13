@@ -140,6 +140,48 @@ class TestEndReasonAndKeepalives:
         assert "end_reason=client_disconnect" in summary
 
     @pytest.mark.anyio
+    async def test_an_upstream_transport_timeout_is_not_called_a_stall(self, caplog):
+        """The review's finding: the upstream's own ReadTimeout is not our watchdog firing."""
+        caplog.set_level(logging.INFO, logger="Guardian")
+
+        async def _raises():
+            raise httpx.ReadTimeout("upstream gave up", request=None)
+            yield  # pragma: no cover - unreachable, keeps this a generator
+
+        response = _FakeResponse([])
+        response.aiter_lines = _raises  # type: ignore[method-assign]
+
+        with pytest.raises(httpx.ReadTimeout):
+            async for _ in streaming.iter_sse_lines_with_watchdog(
+                response, _watchdog(), request_id="req-6"
+            ):
+                pass
+
+        summary = _summary(caplog)
+        assert "end_reason=exception" in summary, summary
+
+    @pytest.mark.anyio
+    async def test_the_watchdog_firing_is_still_called_stalled(self, caplog):
+        """The other half: our own stall must keep its name."""
+        caplog.set_level(logging.INFO, logger="Guardian")
+
+        async def _silent():
+            await asyncio.sleep(5.0)
+            yield "data: never"
+
+        response = _FakeResponse([])
+        response.aiter_lines = _silent  # type: ignore[method-assign]
+
+        with pytest.raises(httpx.ReadTimeout):
+            async for _ in streaming.iter_sse_lines_with_watchdog(
+                response, _watchdog(base_timeout_s=0.05), request_id="req-7"
+            ):
+                pass
+
+        summary = _summary(caplog)
+        assert "end_reason=stalled" in summary, summary
+
+    @pytest.mark.anyio
     async def test_a_client_that_stops_pulling_reports_client_disconnect(self, caplog):
         """The 05:40:26 case: the consumer abandons the stream before the upstream ends."""
         caplog.set_level(logging.INFO, logger="Guardian")
