@@ -346,8 +346,12 @@ async def iter_sse_lines_with_watchdog(
                     elapsed_without_data_s = time.monotonic() - last_data_at
                     remaining_timeout_s = watchdog.current_timeout_s - elapsed_without_data_s
                     if heartbeat_interval_s is not None and remaining_timeout_s > 0:
-                        yield build_sse_keepalive_comment(request_id)
+                        # Count before yielding: when the consumer closes right after
+                        # receiving this value, GeneratorExit lands at the yield and an
+                        # increment placed after it never runs — the summary would then
+                        # undercount, reporting zero for a keepalive that was delivered.
                         keepalive_count += 1
+                        yield build_sse_keepalive_comment(request_id)
                         yield ""
                         continue
                 else:
@@ -363,6 +367,8 @@ async def iter_sse_lines_with_watchdog(
                     line = str(payload or "")
                     last_data_at = time.monotonic()
                     watchdog.observe_sse_line(line)
+                    # Same reasoning as the keepalive: the count is "handed to the
+                    # consumer", and the generator suspends exactly when it has been.
                     line_count += 1
                     yield line
                     continue

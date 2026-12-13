@@ -111,6 +111,35 @@ class TestEndReasonAndKeepalives:
         assert "forged record" not in summary or summary.count("\n") == 0
 
     @pytest.mark.anyio
+    async def test_a_keepalive_delivered_just_before_a_close_is_still_counted(self, caplog):
+        """The review's finding: GeneratorExit lands at the yield it followed.
+
+        A counter incremented after the yield never runs when the consumer closes on the
+        value it just received, so the summary undercounted exactly the case it exists to
+        measure — and reported zero for a keepalive the client demonstrably got.
+        """
+        caplog.set_level(logging.INFO, logger="Guardian")
+
+        async def _silent_upstream():
+            await asyncio.sleep(5.0)
+            yield "data: never"
+
+        response = _FakeResponse([])
+        response.aiter_lines = _silent_upstream  # type: ignore[method-assign]
+
+        agen = streaming.iter_sse_lines_with_watchdog(
+            response, _watchdog(), request_id="req-5", heartbeat_interval_s=0.05
+        )
+        first = await agen.__anext__()
+        assert first.startswith(": guardian-keepalive"), first
+        await agen.aclose()
+
+        summary = _summary(caplog)
+        emitted = int(summary.split("keepalives_emitted=")[1].split()[0])
+        assert emitted >= 1, f"a delivered keepalive must be counted: {summary!r}"
+        assert "end_reason=client_disconnect" in summary
+
+    @pytest.mark.anyio
     async def test_a_client_that_stops_pulling_reports_client_disconnect(self, caplog):
         """The 05:40:26 case: the consumer abandons the stream before the upstream ends."""
         caplog.set_level(logging.INFO, logger="Guardian")
