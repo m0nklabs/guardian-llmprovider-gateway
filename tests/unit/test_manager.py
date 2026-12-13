@@ -1719,6 +1719,87 @@ class TestClientContextHint:
 
         assert "--parallel" not in args_str
 
+    def test_the_daemon_typed_answer_wins_over_the_args_file(self, tmp_path: Path):
+        """#216: what the daemon says the process runs with beats what we can parse.
+
+        On this host the args file does not exist at all, so the probe is not a second
+        opinion — it is the only thing that ever answered, which is why the defect
+        survived. Presence of the key is the signal, not its truthiness.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": 32768}, model="minimal")
+
+        assert mgr.current_launch_context() == 32768, "typed answer, not the file"
+
+    def test_a_null_context_is_authoritative_and_not_a_missing_key(self, tmp_path: Path):
+        """`null` means "nothing is loaded"; an ABSENT key means "this daemon is old".
+
+        Reading the first as the second sends the caller back to the file, and this
+        issue is reborn with a new timestamp.
+        """
+        mgr = _make_manager(tmp_path)
+        assert mgr.current_launch_context() == 8192, "the file answers before adoption"
+
+        mgr.adopt_daemon_state({"launched_context": None}, model="minimal")
+
+        assert mgr.current_launch_context() is None, "null is an answer, not an absence"
+
+    def test_an_absent_context_key_leaves_the_file_in_charge(self, tmp_path: Path):
+        """An older daemon must not silently disable the local probe."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True}, model="minimal")
+
+        assert mgr.current_launch_context() == 8192, "the file is still the fallback"
+
+    def test_the_daemon_typed_vision_wins_over_the_local_belief(self, tmp_path: Path):
+        """The hot path must honour the rule caretaker_runtime states in prose."""
+        mgr = _make_manager(tmp_path)
+        before = mgr.current_runtime_uses_mmproj("minimal")
+
+        mgr.adopt_daemon_state({"vision_enabled": not before}, model="minimal")
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is (not before)
+
+    def test_a_bool_is_never_adopted_as_a_context(self, tmp_path: Path):
+        """bool is an int subclass: `true` must never become context 1."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": True}, model="minimal")
+
+        assert mgr.current_launch_context() is None
+
+    def test_a_later_payload_without_the_key_clears_the_adopted_answer(
+        self, tmp_path: Path
+    ):
+        """A stale generation must not outlive its process.
+
+        Adopt a context, then a payload from a daemon that does not report the field at
+        all: the probe must answer again, instead of the old number staying authoritative
+        for a process that is no longer the one described.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"launched_context": 32768}, model="minimal")
+        assert mgr.current_launch_context() == 32768
+
+        mgr.adopt_daemon_state({"loaded_model": "minimal"}, model="minimal")
+
+        assert mgr.current_launch_context() == 8192, "the file is in charge again"
+
+    def test_a_null_vision_answer_clears_a_previous_yes(self, tmp_path: Path):
+        """`vision_enabled: null` plus an unloaded model means no mmproj, authoritatively."""
+        mgr = _make_manager(tmp_path)
+        # The fallback must disagree, or a test of "adopted False" would pass on a
+        # mutation that never adopts anything: the probe below says yes by construction.
+        mgr.registry.current_runtime_uses_mmproj = lambda *_a, **_k: True
+
+        mgr.adopt_daemon_state({"vision_enabled": True}, model="minimal")
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state(
+            {"vision_enabled": None, "loaded_model": None}, model="minimal"
+        )
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False
+
     def test_current_launch_context_accessor(self, tmp_path: Path):
         """current_launch_context() reads -c from the persisted args file."""
         mgr = _make_manager(tmp_path)
@@ -2030,3 +2111,111 @@ def test_refreshing_picks_up_a_changed_default_engine(tmp_path: Path):
     assert mgr.models[target]["default_engine"] == "basalt", (
         "the manager's mirror must follow the file after a refresh"
     )
+
+
+class TestDaemonStateAttribution:
+    """Adopted state belongs to the model the daemon reports, not the one we asked for."""
+
+    def test_state_is_cached_under_the_reported_model(self, tmp_path: Path):
+        """A retargeted ensure must not paint another model's mode onto the request.
+
+        The payload says B is loaded; caching B's answer under A would make
+        `current_runtime_uses_mmproj(A)` report B's mode without ever probing A.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True, "loaded_model": "other"}, model="other")
+
+        assert mgr.current_runtime_uses_mmproj("other") is True
+        assert mgr.current_runtime_uses_mmproj("minimal") is not True, "A must not inherit B"
+
+    def test_an_unattributed_payload_does_not_touch_the_current_model(
+        self, tmp_path: Path
+    ):
+        """The regression the review asked for: current model set to the queried target.
+
+        With `current_model` set, a `loaded_model: null` payload used to fall back to it
+        and cache the daemon's fields there -- attributing an unprovable answer to
+        whatever happened to be loaded.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.current_model = "minimal"
+        before = mgr.current_runtime_uses_mmproj("minimal")
+
+        mgr.adopt_daemon_state({"loaded_model": None, "vision_enabled": not before})
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is before, "nothing adopted"
+
+    def test_an_explicit_unload_invalidates_a_cached_vision_answer(self, tmp_path: Path):
+        """The production sequence: attributed yes, then the daemon says nothing is loaded.
+
+        The unload payload carries `loaded_model: null`, so it is unattributed — and an
+        earlier version left model A's cached `true` in place, keeping the routing path
+        reporting a mode for a process that was gone.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state(
+            {"loaded_model": "minimal", "vision_enabled": True}, model="minimal"
+        )
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state({"loaded_model": None})   # the exact unload shape
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False
+
+    def test_an_unattributable_response_clears_an_earlier_answer(self, tmp_path: Path):
+        """Seven rounds of this PR have been about one thing: cached state outliving its process.
+
+        An `ensure` result that omits both the identity and the field cannot speak for
+        model A, so A's cached `true` must not survive it — otherwise the probe and the
+        cache disagree and the cache wins.
+        """
+        mgr = _make_manager(tmp_path)
+        mgr.registry.current_runtime_uses_mmproj = lambda *_a, **_k: False
+        mgr.adopt_daemon_state({"loaded_model": "minimal", "vision_enabled": True}, model="minimal")
+        assert mgr.current_runtime_uses_mmproj("minimal") is True
+
+        mgr.adopt_daemon_state({})   # no identity, no field
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is False, "the probe answers again"
+
+    def test_an_unattributed_payload_keys_nothing(self, tmp_path: Path):
+        """`loaded_model: null` means caretaker cannot prove the identity — adopt nothing."""
+        mgr = _make_manager(tmp_path)
+        mgr.adopt_daemon_state({"vision_enabled": True, "loaded_model": None}, model=None)
+
+        assert mgr.current_runtime_uses_mmproj("minimal") is not True
+
+
+class TestReportedModelAttribution:
+    """Adoption is keyed by the model caretaker reports, never by the one requested."""
+
+    def test_loaded_model_wins(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": "B", "model": "A"}, "/ensure") == "B"
+
+    def test_engine_surfaces_report_the_started_model_under_model(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"model": "B"}, "/strata/ensure") == "B"
+
+    def test_llama_ensure_does_not_read_model(self):
+        """llama's /ensure contract is `loaded_model`; `model` there is not the loaded one."""
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"model": "A"}, "/ensure") is None
+
+    def test_a_present_null_outranks_the_model_field(self):
+        """The identity check treats `loaded_model: null` as unattributed, so must this.
+
+        Two readers of one response that disagree is how an unattributed result reaches
+        an authoritative cache under a name nobody proved.
+        """
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": None, "model": "A"}, "/strata/ensure") is None
+
+    def test_an_unattributed_answer_yields_nothing(self):
+        from app.gateway.caretaker_runtime import _reported_model
+
+        assert _reported_model({"loaded_model": None, "model": None}, "/strata/ensure") is None
