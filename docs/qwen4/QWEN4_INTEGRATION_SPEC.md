@@ -221,10 +221,15 @@ Recommendation order for this model:
 1. **`-ctk q8_0 -ctv q8_0`** (default) — 3.2 GB at 256K, effectively lossless.
 2. **f16** if the expert cache can spare 2.8 GB — zero quantisation loss, and at
    256K it still fits.
-3. **`-ctk q8_0 -ctv q4_1`** if a 4-bit-ish cache is wanted (2.5 GB). `q4_1` is
-   the best 4-bit type whose CUDA FA pair is actually compiled by default;
-   `iq4_nl`/`f8_e4m3` are accepted by the CLI but are not in the documented FA
-   kernel set.
+3. **`-ctk q8_0 -ctv q4_1`** if a 4-bit-ish K/V cache is wanted (2.5 GB) — but this pair is
+   **not compiled** in the documented build, so it only behaves as intended after a rebuild.
+   The recorded set (§2.2, the build's `CMakeCache.txt`, and the source default in
+   `ggml/CMakeLists.txt:208`) is `q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3`:
+   every **asymmetric** K/V pair — `q8_0`/`q4_1` included — falls back to the f16 kernel with
+   a warning, so the memory saving is real while the speed is f16 speed. Benchmark it only
+   after rebuilding with `-DGGML_CUDA_FA_QUANTS="…;q8_0-q4_1"`. `f8_e4m3` *is* in the set, as
+   the symmetric pair `f8_e4m3-f8_e4m3`; `iq4_nl` is the type that is accepted by the CLI but
+   absent from it.
 4. **Never `-ctk q4_0` on this architecture**: RoPE sensitivity *and* the indexer
    inherits `-ctk`, so `q4_0` K degrades block selection, not just values.
 
