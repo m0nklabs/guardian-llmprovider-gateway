@@ -137,10 +137,11 @@ Rules the generator must follow, each one paid for already:
 4. **Verify after start, not just before.** The adapter's ready-file already separates
    `api_state` from `model_state`; keep requiring both at `ready`.
 5. **Verify the layer split actually happened — on the stage count, not on a string.**
-   The fail condition is:
+   The **success** condition is a matching line with `N >= 2`; fail when the line is
+   absent or reports `N < 2`:
 
    ```
-   ^.*layer split across ([0-9]+) GPUs.*$        with N >= 2
+   ^.*layer split across ([0-9]+) GPUs.*$
    ```
 
    *[decided]* adopted into caretaker's acceptance procedure. Measured on the logs

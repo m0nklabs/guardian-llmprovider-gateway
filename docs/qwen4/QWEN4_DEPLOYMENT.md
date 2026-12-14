@@ -336,8 +336,10 @@ reasoning arrived correctly under `reasoning_content` [O].
 ### 6a. Health checks to run before relying on the deployment
 
 ```bash
-# 1. engine binary in use
-grep LLAMA_SERVER_BINARY /home/flip/caretaker/.env
+# 1. engine binary actually serving — the process, not caretaker/.env
+PID=$(ss -tlnpH 'sport = :11440' | grep -oP 'pid=\K[0-9]+' | head -1)
+readlink /proc/"$PID"/exe; sha256sum /proc/"$PID"/exe | cut -c1-16
+grep LLAMA_SERVER_BINARY /home/flip/caretaker/.env   # what caretaker WOULD use — may differ
 
 # 2. caretaker knows the model and reports the backend alive
 KEY=$(grep '^CARETAKER_KEY=' /home/flip/caretaker/.env | cut -d= -f2- | tr -d "'\"")
@@ -352,8 +354,14 @@ curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:11434/v1/models | grep 
 # 5. one real completion through Guardian (allocate ≥400 tokens for a thinking model)
 ```
 
-Expected: patched path, `loaded_model: qwen4-35b-a3b`, `backend_alive: true`,
-`n_ctx 262144`, the model present, and `finish_reason: stop`.
+Expected: the executable and digest tell you **which** engine serves, because there are two
+builds on this host and the path alone is not the answer (`caretaker/.env` names the patched
+`pr33682` build, `llama-server.service` sets the official one itself and deliberately does not
+read `caretaker/.env` — §1 Correction 2). On this host the recorded state is
+`/home/flip/llama_cpp_official/build/bin/llama-server` with digest `6a679bce…`; a digest of
+`fe32e360…` means the patched engine is live (the switch §5b step 2 intended, still open in §8).
+Then `loaded_model: qwen4-35b-a3b`, `backend_alive: true`, `n_ctx 262144`, the model present,
+and `finish_reason: stop`.
 
 **Measurement trap, keep it in mind for any test longer than five minutes**:
 Guardian unloads the model after `idle_unload_minutes: 5`
