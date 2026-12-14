@@ -9,6 +9,7 @@ with token usage metadata.
 """
 
 from __future__ import annotations
+from app.log_safety import clean_log_value
 
 import asyncio
 import json
@@ -283,6 +284,12 @@ async def iter_sse_lines_with_watchdog(
     queue: asyncio.Queue[tuple[str, Any | None]] = asyncio.Queue()
     pump_task = asyncio.create_task(_pump_sse_lines(response.aiter_lines(), queue))
     last_data_at = time.monotonic()
+    # Diagnostics for a stream that ends without saying why. Two fields decide the question
+    # that three wrong hypotheses could not (#221): how many keepalives this stream emitted,
+    # and which of the four ways it ended. Without them a stall can only be argued about.
+    keepalive_count = 0
+    line_count = 0
+    end_reason = "unknown"
 
     try:
         while True:
@@ -339,11 +346,17 @@ async def iter_sse_lines_with_watchdog(
                     elapsed_without_data_s = time.monotonic() - last_data_at
                     remaining_timeout_s = watchdog.current_timeout_s - elapsed_without_data_s
                     if heartbeat_interval_s is not None and remaining_timeout_s > 0:
+                        # Count before yielding: when the consumer closes right after
+                        # receiving this value, GeneratorExit lands at the yield and an
+                        # increment placed after it never runs — the summary would then
+                        # undercount, reporting zero for a keepalive that was delivered.
+                        keepalive_count += 1
                         yield build_sse_keepalive_comment(request_id)
                         yield ""
                         continue
                 else:
                     if event_type == "eof":
+                        end_reason = "upstream_done"
                         return
                     if event_type == "error":
                         error = payload
@@ -354,6 +367,9 @@ async def iter_sse_lines_with_watchdog(
                     line = str(payload or "")
                     last_data_at = time.monotonic()
                     watchdog.observe_sse_line(line)
+                    # Same reasoning as the keepalive: the count is "handed to the
+                    # consumer", and the generator suspends exactly when it has been.
+                    line_count += 1
                     yield line
                     continue
 
@@ -374,10 +390,47 @@ async def iter_sse_lines_with_watchdog(
                 f"{context_suffix}"
             )
             logger.warning(message)
+            end_reason = "stalled"
             if timeout_exc is None:
                 raise httpx.ReadTimeout(message, request=response.request)
             raise httpx.ReadTimeout(message, request=response.request) from timeout_exc
+    except _GuardianRequestCancelled:
+        end_reason = "cancelled"
+        raise
+    except GeneratorExit:
+        # The downstream client stopped pulling from this generator: it went away.
+        end_reason = "client_disconnect"
+        raise
+    except httpx.ReadTimeout:
+        # The watchdog path sets "stalled" before raising; a ReadTimeout arriving from the
+        # pump is the UPSTREAM's transport timeout and must not masquerade as our own
+        # watchdog firing — conflating them is what this diagnostic exists to prevent.
+        if end_reason != "stalled":
+            end_reason = "exception"
+        raise
+    except BaseException:
+        if end_reason == "unknown":
+            end_reason = "exception"
+        raise
     finally:
         pump_task.cancel()
         with suppress(asyncio.CancelledError):
             await pump_task
+        # Diagnostics must never break a stream: a logging failure is swallowed whole.
+        try:
+            # Every one of those four values can originate with a client, so each goes
+            # through the repo's sanitizer: a raw newline in a model name would forge a
+            # second log record (CodeQL log-injection, and the reason log_safety exists).
+            logger.info(
+                "stream closed request_id=%s route=%s client=%s model=%s "
+                "end_reason=%s keepalives_emitted=%d lines=%d",
+                clean_log_value(request_id or "-"),
+                clean_log_value(route or "-"),
+                clean_log_value(client_id or "-"),
+                clean_log_value(model_name or "-"),
+                end_reason,
+                keepalive_count,
+                line_count,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics are never load-bearing
+            pass
