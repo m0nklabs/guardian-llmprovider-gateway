@@ -273,7 +273,7 @@ optimises memory fit, not throughput, and also cannot load a `--ple`-only set.
 
 ## 8. Host, VM and BIOS
 
-Moved to **[`docs/VM_HOST_SETUP.md`](VM_HOST_SETUP.md)** (2026-12-04): board
+Moved to **[`docs/VM_HOST_SETUP.md`](../VM_HOST_SETUP.md)** (2026-12-04): board
 identity, the memory-channel finding, PCIe/CPU2 lane wiring, what the firmware
 exposes, the VM-definition gaps and the BIOS checklist for the on-site pass.
 
@@ -286,7 +286,7 @@ Only two host facts matter for *this* model:
   withdrawn. CPU2 with 2+2 DIMMs may expose four populated channels in aggregate;
   actual bandwidth and model speed depend on board wiring, memory placement,
   thread affinity and QPI traffic. See
-  [`memory-before.md`](../data/aikvm2-memory-baseline-2026-12-04/memory-before.md) for the
+  [`memory-before.md`](../../data/aikvm2-memory-baseline-2026-12-04/memory-before.md) for the
   replacement baseline and `VM_HOST_SETUP.md` §2.1 for the qualified CPU2 plan.
   No thread/NUMA setting is benchmark-proven optimal yet.
 - **Where the engram file lives**: it is the only file read randomly per token, so

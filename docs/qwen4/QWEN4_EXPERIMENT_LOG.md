@@ -1314,16 +1314,24 @@ run — the warmup is per-card autotuning and the two cards differ by an order o
 | start kind | dominant term | observed |
 | --- | --- | --- |
 | first start after long idle (cold page cache) | **file loading** — 10.7 GiB PLE table + 782 MB pack | >112 s loading alone; killed before any warmup line |
-| restart with warm page cache | **GPU-0 warmup** | 31-84 s total, of which 17-69 s is the warmup |
+| restart with warm page cache | **GPU-0 warmup** | 31-87 s total, of which 16.5-68.8 s is the warmup |
 
-Readiness across 12 starts of one night: min 31 s, median 42 s, max 87 s. The 120 s wake budget
-(`CARETAKER_STRATA_WAKE_TIMEOUT` default) sat **inside** that distribution rather than below it,
-which is why the deadline was missed intermittently rather than always. Raised to 170 s — below
-Guardian's 180 s `activation_deadline_seconds` on purpose, because a caretaker budget above the
-gateway's would move the refusal instead of removing it. 170 s covers the warm-cache regime amply
-and the cold-cache p95 (≈110-113 s) with seven seconds to spare; the worst observed cold-cache case
-(112 s loading + up to 83 s warmup ≈ 181 s) it does not cover, and no constant would: that start is
-bounded by the disk, not by patience.
+Readiness across 12 served starts of one night (warm page cache): min 31 s, median 42 s, max 87 s.
+The 120 s wake budget (`CARETAKER_STRATA_WAKE_TIMEOUT` default) exceeds that sample's maximum, so
+these starts do **not** explain the intermittent deadline misses — the misses came from the other
+regime, and the sample was never evidence for the budget in the first place.
+
+The only cold-cache start observed was killed after **>112 s of loading and before any warmup line
+appeared**, so its total readiness time is unknown: the cold-cache regime has a floor and no
+measured distribution. Combining that floor with the warm-cache warmup maximum is an illustration,
+not a measurement: 112 + 83 = **195 s**, which neither the 170 s caretaker budget nor Guardian's
+180 s `activation_deadline_seconds` covers.
+
+170 s was chosen as 10 s below the gateway deadline, deliberately: a caretaker budget *above* it
+moves the refusal into Guardian instead of removing it. It is adequate for every warm-cache start
+observed (max 87 s) and it does not make a cold-cache start fit — that one is bounded by the disk
+and by cache residency rather than by patience, which is why the remedy there is not a bigger
+constant.
 
 **Wasted starts are countable without touching the log.** The supervisor writes one timed
 `[strata] … engine started` line per activation:
