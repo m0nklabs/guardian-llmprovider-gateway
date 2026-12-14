@@ -39,11 +39,49 @@ def _ensure_api_keys_file_permissions() -> None:
         logger.error("Failed to secure Guardian API key file permissions: %s", exc)
 
 
-def _normalize_api_key_prefix(prefix: str | None) -> str:
-    """Return a safe API key prefix with exactly one trailing underscore."""
-    normalized = (prefix or DEFAULT_API_KEY_PREFIX).strip().strip("_")
+#: A prefix is the leading segment of a key id, so it must survive being read
+#: back from a log or an audit: lowercase, alphanumeric, no separator beyond a
+#: hyphen. The trailing underscore is added by the normalizer, never stored.
+_API_KEY_PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _derive_api_key_prefix(name: str | None) -> str:
+    """The application prefix implied by a key's name, or ``""`` when it has none.
+
+    A key name names the caller, not the host: ``a33-agent33`` belongs to the
+    application ``a33``, and ``flip-main`` to ``flip``. Taking the leading
+    segment means the operator's own naming keeps producing ``flip_`` keys while
+    every other caller gets its own prefix without having to pass a flag.
+
+    Returning an empty string is deliberate: refusing loudly is the caller's
+    job, not falling back to a host-wide default that would make someone else's
+    key look like the operator's.
+    """
+    if not name:
+        return ""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
+    if not slug:
+        return ""
+    head = slug.split("-", 1)[0]
+    return head if _API_KEY_PREFIX_PATTERN.match(head) else ""
+
+
+def _normalize_api_key_prefix(prefix: str | None, name: str | None = None) -> str:
+    """Return a safe API key prefix with exactly one trailing underscore.
+
+    An explicit ``prefix`` wins. Otherwise it is derived from the key's ``name``:
+    a default that names the host suits only the host's owner, and an application
+    minting without a flag must not receive a key indistinguishable from the
+    principal's by prefix.
+    """
+    normalized = (prefix or "").strip().strip("_").lower()
     if not normalized:
-        normalized = DEFAULT_API_KEY_PREFIX
+        normalized = _derive_api_key_prefix(name)
+    if not normalized:
+        raise ValueError(
+            "an API key prefix is required: pass one explicitly, or use a name "
+            "whose leading segment identifies the application (e.g. 'a33-agent33')"
+        )
     return f"{normalized}_"
 
 
@@ -657,7 +695,7 @@ def generate_api_key(
     ``True`` — a host-local operator minting a key by hand is not constrained by
     another key's envelope.
     """
-    prefix = _normalize_api_key_prefix(prefix)
+    prefix = _normalize_api_key_prefix(prefix, name)
     random_part = secrets.token_hex(16)
     api_key = f"{prefix}{random_part}"
     

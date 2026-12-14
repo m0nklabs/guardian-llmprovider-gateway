@@ -94,10 +94,16 @@ class TestSaveApiKeys:
 
 class TestGenerateApiKey:
     def test_key_has_prefix(self, api_keys_file: Path):
+        """The prefix names the caller, not the host (guardian#231).
+
+        This used to assert ``flip_``: the default named the operator, so every
+        application's key was indistinguishable from the principal's by prefix.
+        """
         auth, orig = _load_auth_with_path(api_keys_file)
         try:
             key = auth.generate_api_key("new-client")
-            assert key.startswith("flip_")
+            assert key.startswith("new_")
+            assert not key.startswith("flip_")
         finally:
             _restore_auth_path(auth, orig)
 
@@ -105,8 +111,17 @@ class TestGenerateApiKey:
         auth, orig = _load_auth_with_path(api_keys_file)
         try:
             key = auth.generate_api_key("new-client")
-            # flip_ (5 chars) + 32 hex chars = 37
-            assert len(key) == 37
+            # new_ (4 chars, derived from the name) + 32 hex chars = 36
+            assert len(key) == len("new_") + 32
+        finally:
+            _restore_auth_path(auth, orig)
+
+    def test_the_operator_prefix_is_still_reachable_by_name(self, api_keys_file: Path):
+        """A ``flip-*`` name keeps producing ``flip_*``: no regression for the owner."""
+        auth, orig = _load_auth_with_path(api_keys_file)
+        try:
+            key = auth.generate_api_key("flip-main")
+            assert key.startswith("flip_")
         finally:
             _restore_auth_path(auth, orig)
 
