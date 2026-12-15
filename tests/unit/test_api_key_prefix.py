@@ -63,3 +63,52 @@ def test_the_cli_derives_the_same_prefix():
 def test_the_cli_refuses_a_name_it_cannot_derive_from():
     with pytest.raises(SystemExit):
         generate_key_module.normalize_prefix(None, "---")
+
+
+@pytest.mark.asyncio
+async def test_admin_mint_returns_400_for_an_underivable_prefix(monkeypatch):
+    """The handler translates the ValueError; it must not surface as a 500.
+
+    PR-Piet's finding on the first head: a name that cannot yield a prefix and
+    no explicit prefix raised straight out of generate_api_key().
+    """
+    from fastapi import HTTPException
+    from app.gateway import admin_api
+
+    class _Req:
+        async def json(self):
+            return {"name": "---"}
+
+    monkeypatch.setattr(
+        admin_api, "resolve_mint_grant",
+        lambda *a, **k: type("G", (), {"metadata": {}, "cloud_gateway_access": True})(),
+    )
+    monkeypatch.setattr(admin_api, "_generate_api_key", auth_module.generate_api_key)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await admin_api.create_api_key(_Req(), "tester")
+    assert excinfo.value.status_code == 400
+    assert "prefix is required" in str(excinfo.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_mint_returns_400_for_an_underivable_prefix(monkeypatch):
+    """Same translation on the dashboard surface (app/main.py)."""
+    from fastapi import HTTPException
+    from app import main as main_module
+    from app.gateway import admin_api
+
+    class _Req:
+        async def json(self):
+            return {"name": "---"}
+
+    monkeypatch.setattr(main_module, "load_api_keys", lambda: {})
+    monkeypatch.setattr(
+        admin_api, "resolve_mint_grant",
+        lambda *a, **k: type("G", (), {"metadata": {}, "cloud_gateway_access": True})(),
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await main_module.create_api_key_ui(_Req(), _client_id="tester")
+    assert excinfo.value.status_code == 400
+    assert "prefix is required" in str(excinfo.value.detail)

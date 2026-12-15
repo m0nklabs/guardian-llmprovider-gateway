@@ -185,12 +185,18 @@ async def create_api_key(request: Request, client_id: str) -> Any:
         body.get("cloud_gateway_access"),
         source="proxy",
     )
-    api_key = _generate_api_key(
-        name,
-        metadata=grant.metadata,
-        prefix=prefix,
-        cloud_gateway_access=grant.cloud_gateway_access,
-    )
+    try:
+        api_key = _generate_api_key(
+            name,
+            metadata=grant.metadata,
+            prefix=prefix,
+            cloud_gateway_access=grant.cloud_gateway_access,
+        )
+    except ValueError as exc:
+        # A name that cannot yield a prefix, and no explicit prefix: the caller
+        # gets a 400, not the 500 an unhandled ValueError would produce
+        # (guardian#231 — PR-Piet finding on the first head).
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info(
         "🔑 Admin '%s' generated new API key for '%s' (scopes=%s, cloud_gateway_access=%s)",
         clean_log_value(client_id),

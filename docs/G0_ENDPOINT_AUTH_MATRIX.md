@@ -120,9 +120,9 @@ are reachable, not because they belong to the Guardian API.
 | 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:264` | `verify_api_key` | admin | admin | none |
 | 12 | dashboard | GET | `/api/keys` | `app/main.py:272` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
 | 13 | dashboard | POST | `/api/keys` | `app/main.py:287` | `verify_api_key` | admin | admin | none |
-| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:325` | `verify_api_key` | admin | admin | none |
-| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:333` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
-| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:348` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
+| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:330` | `verify_api_key` | admin | admin | none |
+| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:338` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
+| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:353` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
 
 ## G1-01 changes to this matrix
 
