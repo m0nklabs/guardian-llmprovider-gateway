@@ -93,6 +93,7 @@ _CARETAKER_DEFAULTS = {
     "rebind_poll_attempts": 15,
     "rebind_poll_interval_seconds": 1.0,
     "client_timeout_seconds": 5.0,
+    "activation_deadline_seconds": 180.0,
 }
 # Safety bounds: a too-short adopt window would 503 legitimate cold loads
 # (the in-flight /ensure is the only controller); an unbounded one holds the
@@ -102,18 +103,36 @@ _CARETAKER_BOUNDS = {
     "adopt_poll_seconds": (1.0, 600.0),
     "rebind_poll_attempts": (0, 60),
     "rebind_poll_interval_seconds": (0.1, 30.0),
-    # 30 s ceiling: /ensure answers within seconds when the daemon is alive
-    # (long cold loads are covered by the adoption poll, not by the client
-    # timeout), and a higher ceiling would let a single in-bounds value
-    # silence the re-bind recovery path entirely via the budget cap below.
+    # 30 s ceiling: every ordinary control call (status/unload/release) answers
+    # within seconds when the daemon is alive, and a higher ceiling would let a
+    # single in-bounds value silence the re-bind recovery path entirely via the
+    # budget cap below.  The ACTIVATION call is the exception and has its own
+    # budget (``activation_deadline_seconds``): a cold engine start is a known,
+    # bounded operation, so it must not be measured against this window.
     "client_timeout_seconds": (0.5, 30.0),
+    # The activation deadline is the one budget a legitimate cold start is
+    # measured against, so both bounds are about the START, not about control
+    # traffic:
+    #   floor 1 s   — a floor exists so a config typo cannot make every
+    #                 activation fail before an engine could possibly answer.
+    #                 It sits BELOW the 5 s control timeout on purpose: an
+    #                 operator who knows a small local engine loads fast may
+    #                 shorten the wait past the old control window, which the
+    #                 0.5-30 s client-timeout bounds do not allow.
+    #   ceiling 900 s — an activation that outlives 15 min is a broken host, not
+    #                 a slow one, and this bounds the model-switch lock hold
+    #                 (see the re-bind budget below) at a value an operator can
+    #                 still reason about.
+    "activation_deadline_seconds": (1.0, 900.0),
 }
 # Combined re-bind budget: the WHOLE ensure_backend runs under the caller's
-# model-switch lock — the two initial /ensure probes (up to 2× client_timeout)
-# plus every re-bind iteration (interval + a full /ensure round-trip).  The
-# budget caps the re-bind phase at 120 s (per-attempt divisor), so the
-# in-bounds worst-case lock-hold is 2×30 + 120 = 180 s; with the defaults
-# (15 × (1.0 + 5.0) s = 90 s, probes 10 s) it is ~100 s.
+# model-switch lock — the activation attempt (bounded by
+# ``activation_deadline_seconds``) plus every re-bind iteration (interval + a
+# full /ensure round-trip).  The budget caps the re-bind phase at 120 s
+# (per-attempt divisor, which counts an iteration as interval + client_timeout:
+# a re-probe against a still-refused port returns immediately, so that divisor
+# is the honest one for the phase it bounds).  With the shipped defaults the
+# worst case is 180 s activation + 15 × (1.0 + 5.0) s = 270 s.
 _REBIND_BUDGET_S = 120.0
 
 
@@ -229,6 +248,11 @@ def load_caretaker_runtime_config(config: dict[str, Any] | None = None) -> dict:
     values fall back to the default, and out-of-bounds values are clamped to
     the safety bounds (fail-safe: a config typo cannot disable the daemon
     path or hold the switch lock forever).
+
+    ``activation_deadline_seconds`` is not a poll window like the others: it is
+    the budget one ACTIVATION (a cold engine start, which caretaker's ensure
+    route blocks on until the engine is ready) may consume.  It is returned
+    here because it lives in the same section and hot-reloads with it.
     """
     cfg = config if config is not None else CONFIG
     section = cfg.get("caretaker", {})

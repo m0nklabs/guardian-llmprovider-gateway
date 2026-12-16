@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MATRIX_PATH = REPO_ROOT / "docs" / "G0_ENDPOINT_AUTH_MATRIX.md"
 TESTS_DIR = REPO_ROOT / "tests"
 
-PRIVILEGE_CLASSES = {"public", "client", "operator", "admin", "capture-export"}
+PRIVILEGE_CLASSES = {"public", "client", "operator", "admin", "capture-export", "notices-read"}
 MOUNT_METHOD = "MOUNT"
 WEBSOCKET_METHOD = "WEBSOCKET"
 OTHER_METHOD = "OTHER"

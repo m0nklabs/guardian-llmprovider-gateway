@@ -2847,6 +2847,67 @@ async def test_reload_backend_after_connect_error_reloads_when_down():
         assert mm.is_unloaded is True
 
 
+async def test_recovery_keeps_the_engine_the_failed_request_named():
+    """A failed `@llama` request must recover on llama, never on the catalogue default.
+
+    Measured 2026-12-10 12:05Z: Guardian routed `…@llama` to the llama engine, the hop hit
+    a closed port, and the recovery re-activated the model with no engine at all — so the
+    catalogue `default_engine` (strata) started instead, and the retry failed identically.
+    """
+    ensure = AsyncMock(return_value="remote")
+
+    async def _run_operation(**kwargs):
+        return await kwargs["operation"]()
+
+    with (
+        patch.object(server._local_models, "_model_manager") as mm,
+        patch.object(server._local_models, "_model_switch_lock", asyncio.Lock()),
+        patch.object(server._local_models, "_reset_startup_check_status", return_value=42),
+        patch.object(server._local_models, "_run_guardian_operation", side_effect=_run_operation),
+        patch.object(server._local_models, "_caretaker_runtime") as crt,
+    ):
+        crt.ensure_backend = ensure
+        mm.get_current_model = AsyncMock(return_value="qwen4-35b-a3b")
+        mm.backend_health_ok = AsyncMock(return_value=False)
+        mm.resolve_reload_target.return_value = "qwen4-35b-a3b"
+        mm.load = AsyncMock()
+
+        await server._reload_backend_after_connect_error(
+            "chat/completions", RuntimeError("boom"), engine="llama"
+        )
+
+        assert ensure.await_args.kwargs["engine"] == "llama"
+
+
+async def test_recovery_without_a_named_engine_keeps_resolving_the_default():
+    """A request that named no engine must keep the pre-existing resolution.
+
+    `engine=None` is what makes `ensure_backend` resolve the catalogue default; sending
+    something else there would change the behaviour of every bare-name request.
+    """
+    ensure = AsyncMock(return_value="remote")
+
+    async def _run_operation(**kwargs):
+        return await kwargs["operation"]()
+
+    with (
+        patch.object(server._local_models, "_model_manager") as mm,
+        patch.object(server._local_models, "_model_switch_lock", asyncio.Lock()),
+        patch.object(server._local_models, "_reset_startup_check_status", return_value=42),
+        patch.object(server._local_models, "_run_guardian_operation", side_effect=_run_operation),
+        patch.object(server._local_models, "_caretaker_runtime") as crt,
+    ):
+        crt.ensure_backend = ensure
+        mm.get_current_model = AsyncMock(return_value="qwen4-35b-a3b")
+        mm.backend_health_ok = AsyncMock(return_value=False)
+        mm.resolve_reload_target.return_value = "qwen4-35b-a3b"
+        mm.load = AsyncMock()
+
+        await server._reload_backend_after_connect_error("chat/completions", RuntimeError("boom"))
+
+        assert ensure.await_args.kwargs["engine"] is None
+
+
 def test_admin_api_handler_signatures_match_wrappers():
     """Regression: the admin_api extraction gave every handler the same
     (request, client_id) signature — wrappers calling with the original

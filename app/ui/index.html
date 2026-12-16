@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Llama Model Guardian</title>
+    <title>Guardian</title>
     <link rel="stylesheet" href="/static/tailwind.min.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
@@ -76,7 +76,7 @@
     <div class="max-w-7xl mx-auto">
         <header class="mb-8 flex justify-between items-center">
             <div>
-                <h1 class="text-3xl font-bold text-white">🛡️ Llama Model Guardian</h1>
+                <h1 class="text-3xl font-bold text-white">🛡️ Guardian</h1>
                 <p class="text-slate-400">VRAM Scheduler & Optimization Suite</p>
             </div>
             <div class="flex gap-4">
@@ -180,7 +180,7 @@
                         <div class="text-lg font-semibold text-cyan-300" id="live-request-total-tokens">0</div>
                     </div>
                     <div>
-                        <div class="stat-label">Live Throughput</div>
+                        <div class="stat-label" id="live-request-tps-label">Live Throughput</div>
                         <div class="text-lg font-semibold text-cyan-300" id="live-request-tps">0 tok/s</div>
                     </div>
                     <div>
@@ -836,8 +836,18 @@
             return Boolean(normalized) && normalized !== 'unauthenticated';
         }
 
+        function isLiveEligible(entry) {
+            // The tracker decides who may be presented as the live request:
+            // it marks a row that never authenticated (and drops one that
+            // outlived the silence bound) instead of leaving that judgement to
+            // the widget. Older payloads carry no marker at all.
+            return Boolean(entry) && entry.live_eligible !== false;
+        }
+
         function pickLiveRequest(activeRequests) {
-            const authenticatedRequests = activeRequests.filter(entry => isAuthenticatedClientId(entry.client_id));
+            const eligibleRequests = (Array.isArray(activeRequests) ? activeRequests : [])
+                .filter(isLiveEligible);
+            const authenticatedRequests = eligibleRequests.filter(entry => isAuthenticatedClientId(entry.client_id));
             const inferenceRequests = authenticatedRequests.filter(entry => {
                 const endpoint = String(entry.endpoint || '');
                 const category = String(entry.category || '');
@@ -881,7 +891,11 @@
                 request_id: telemetryEntry?.request_id || queueEntry?.request_id || merged.request_id || null,
                 queue_request_id: queueRequestId || null,
                 telemetry_attached: Boolean(telemetryEntry),
-                client_id: merged.client_id || 'unknown',
+                // The pre-auth placeholder is not an identity: the queue knows
+                // who owns the slot even when the row does not.
+                client_id: (merged.client_id && merged.client_id !== 'unauthenticated')
+                    ? merged.client_id
+                    : (queueEntry?.client_id || merged.client_id || 'unknown'),
                 model: merged.model || '—',
                 phase: merged.phase || merged.status || 'handling',
                 endpoint: merged.endpoint || 'queue-managed inference',
@@ -891,25 +905,41 @@
                 completion_tokens: Number(merged.completion_tokens || 0),
                 total_tokens: Number(merged.total_tokens || 0),
                 output_chars: Number(merged.output_chars || 0),
+                output_chars_per_second: Number(merged.output_chars_per_second || 0),
                 elapsed_ms: Number(elapsedMs || 0),
                 elapsed_s: Number(merged.elapsed_s || queueEntry?.elapsed_s || 0),
                 queue_wait_ms: Number(queueWaitMs || 0),
                 tokens_per_second: Number(merged.tokens_per_second || 0),
+                estimated_tokens_per_second: Number(merged.estimated_tokens_per_second || 0),
+                throughput_source: merged.throughput_source || null,
                 last_update_at: merged.last_update_at || queueEntry?.started_at || queueEntry?.enqueued_at || null,
             };
         }
 
         function resolveLiveRequest(activeRequests, queueActiveRequests) {
+            const telemetryEntry = pickLiveRequest(activeRequests);
             const queueEntry = pickQueueActiveRequest(queueActiveRequests);
             if (queueEntry) {
                 const queueRequestId = String(queueEntry.request_id || '').trim();
-                const telemetryEntry = activeRequests.find(entry => {
+                const matchingEntry = (Array.isArray(activeRequests) ? activeRequests : []).find(entry => {
                     const candidateId = String(entry.queue_request_id || entry.request_id || '').trim();
                     return Boolean(candidateId) && candidateId === queueRequestId;
                 }) || null;
-                return buildLiveRequestFromQueue(queueEntry, telemetryEntry);
+                // A queue slot the tracker knows nothing about is a slot that
+                // outlived its request. It must not mask the row that is
+                // actually moving — that is how the widget came to render
+                // 0.00 tok/s while a real stream was running (guardian#200).
+                if (matchingEntry && isLiveEligible(matchingEntry)) {
+                    return buildLiveRequestFromQueue(queueEntry, matchingEntry);
+                }
+                // No row the tracker stands behind explains this slot, so the
+                // slot itself is not evidence of a live request — promoting it
+                // is how a phantom slot kept rendering zeros after its request
+                // was gone. The queue table still lists it; this widget stays
+                // honest and reports idle.
+                return telemetryEntry;
             }
-            return pickLiveRequest(activeRequests);
+            return telemetryEntry;
         }
 
         function renderQueueContents(queueStatus) {
@@ -1024,6 +1054,8 @@
                 document.getElementById('live-request-completion-tokens').textContent = '0';
                 document.getElementById('live-request-total-tokens').textContent = '0';
                 document.getElementById('live-request-tps').textContent = '0 tok/s';
+                document.getElementById('live-request-tps').title = '';
+                document.getElementById('live-request-tps-label').textContent = 'Live Throughput';
                 document.getElementById('live-request-queue-wait').textContent = '0 ms';
                 document.getElementById('live-request-output').textContent = '0';
                 document.getElementById('live-request-id').textContent = '—';
@@ -1042,7 +1074,27 @@
             const source = sourceSummary(liveRequest, fallbackClient);
             const queueId = liveRequest.queue_request_id || liveRequest.request_id || '—';
             const endpointLabel = `${liveRequest.method || '—'} ${liveRequest.endpoint || '—'}`;
-            const throughput = Number(liveRequest.tokens_per_second || 0);
+            // Live throughput: a provider-reported token rate exists only once
+            // the usage chunk arrives (usually the final chunk, sometimes
+            // never). While a stream is open the tracked output-character rate
+            // is the only live signal, so it is shown as a clearly labelled
+            // estimate; a measured value always wins when it exists.
+            const measuredThroughput = Number(liveRequest.tokens_per_second || 0);
+            const estimatedThroughput = Number(liveRequest.estimated_tokens_per_second || 0);
+            const outputCharsPerSecond = Number(liveRequest.output_chars_per_second || 0);
+            const throughputSource = String(liveRequest.throughput_source || '');
+            // A measurement exists whenever the tracker says so — including a
+            // measured rate that rounds to 0.00. The estimate is for "no usage
+            // has arrived yet", never for "the measurement is small".
+            const throughputMeasured = throughputSource === 'measured' || measuredThroughput > 0;
+            const throughputIsEstimated = !throughputMeasured && estimatedThroughput > 0;
+            const throughputLabel = throughputIsEstimated ? 'Live Throughput (est.)' : 'Live Throughput';
+            const throughputValue = throughputIsEstimated
+                ? `≈${formatRate(estimatedThroughput)} tok/s`
+                : `${formatRate(measuredThroughput)} tok/s`;
+            const throughputTitle = throughputIsEstimated
+                ? `Estimated from ${formatRate(outputCharsPerSecond)} output chars/s (≈4 chars per token) — no measured provider usage yet`
+                : (throughputMeasured ? 'Measured from provider-reported token usage' : 'No provider usage reported yet');
             const updatedLabel = liveRequest.last_update_at ? formatIso(liveRequest.last_update_at) : 'just now';
             const requestKind = liveRequest.telemetry_attached
                 ? (liveRequest.streamed ? 'Streaming' : 'Blocking')
@@ -1056,7 +1108,9 @@
             document.getElementById('live-request-prompt-tokens').textContent = formatNumber(liveRequest.prompt_tokens || 0);
             document.getElementById('live-request-completion-tokens').textContent = formatNumber(liveRequest.completion_tokens || 0);
             document.getElementById('live-request-total-tokens').textContent = formatNumber(liveRequest.total_tokens || 0);
-            document.getElementById('live-request-tps').textContent = `${formatRate(throughput)} tok/s`;
+            document.getElementById('live-request-tps').textContent = throughputValue;
+            document.getElementById('live-request-tps').title = throughputTitle;
+            document.getElementById('live-request-tps-label').textContent = throughputLabel;
             document.getElementById('live-request-queue-wait').textContent = formatDuration(liveRequest.queue_wait_ms || 0);
             document.getElementById('live-request-output').textContent = `${formatNumber(liveRequest.output_chars || 0)} chars`;
             document.getElementById('live-request-id').textContent = queueId;

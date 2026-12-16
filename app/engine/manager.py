@@ -88,6 +88,21 @@ class ModelLoadError(Exception):
         self.crash_record = crash_record
 
 
+class ModelConfigError(ModelLoadError):
+    """A model entry cannot be launched by llama-server at all.
+
+    Engine-owned catalogue entries (caretaker's ``default_engine: strata``
+    models) describe a separate engine — ``model``, ``data_dir``, ``gpu``, an
+    ``exe`` — and carry no GGUF ``path``: there is nothing for llama-server to
+    launch and nothing for the launch-args/signature builders to fingerprint.
+    The local lifecycle must never reach that launch; if a caller does, this
+    typed error replaces the bare ``KeyError('path')`` that the request hotpath
+    used to surface as HTTP 500.  Subclassing ``ModelLoadError`` keeps every
+    caller that already maps a load failure (the gateway returns a typed 503
+    with the message) working unchanged.
+    """
+
+
 class ActiveRequestSlot:
     """One in-flight request's ``active_requests`` slot, released at most once.
 
@@ -159,6 +174,16 @@ class ModelManager:
         self._last_successful_verification_at: str | None = None
         self._last_verified_model: str | None = None
         self._last_backend_model: str | None = None
+        # Adopted daemon state (#216): what caretaker says the process runs with.
+        # Separate from the file probe, which stays the fallback for a daemon that
+        # predates these fields or runs on another host.
+        self._daemon_vision: dict[str, bool] = {}
+        self._daemon_context: int | None = None
+        self._daemon_context_known = False
+        #: True while the daemon's last word was "nothing is loaded". Independent of
+        #: attribution: an unloaded engine has no runtime to describe, so no model can
+        #: be reported as running with mmproj.
+        self._daemon_unloaded = False
         self.current_vision_enabled = False
 
         # Initial model: use pinned model if set, otherwise fallback
@@ -190,6 +215,18 @@ class ModelManager:
         _vision_capabilities stale (used by direct readers in gateway modules)."""
         self.models = self.registry.models
         self._vision_capabilities = self.registry._vision_capabilities
+
+    def refresh_models(self) -> None:
+        """Re-read the catalogue NOW and re-point this manager's mirror.
+
+        The gateway's model manager is this wrapper, not the registry: `self.models` is a
+        mirror of `registry.models`, and gateway modules read the MIRROR directly. A caller
+        that refreshes only the registry leaves the mirror stale, so both halves happen
+        here — the registry owns the file read, the manager owns the attribute everybody
+        else looks at.
+        """
+        self.registry.refresh_models()
+        self._sync_registry_mirror()
 
     def resolve_model(self, name: str) -> str:
         try:
@@ -247,10 +284,77 @@ class ModelManager:
     def mark_vision_validation(self, model_name: str, status: str, error: str | None = None) -> None:
         self.registry.mark_vision_validation(model_name, status, error)
 
+    def adopt_daemon_state(self, payload: dict[str, Any], *, model: str | None = None) -> None:
+        """Adopt what the caretaker says the loaded process actually runs with.
+
+        Presence is the signal, not truthiness. A key that is **present** with ``null``
+        is an authoritative "nothing is loaded"; an **absent** key means the daemon
+        predates the field, and the local args probe stays the fallback. Reading null
+        as "did not say" sends the caller back to a file that does not exist on this
+        host -- which is the defect (#216) this adoption exists to end.
+        """
+        # No fallback to `current_model`: an answer caretaker could not attribute must
+        # adopt nothing per-model, or a `loaded_model: null` payload would paint its
+        # fields onto whatever happens to be current -- contradicting the runtime
+        # contract that an unattributed response adopts nothing.
+        target = model
+        # An explicit "nothing is loaded" answer outranks a per-field read: a daemon
+        # that says so is telling us the process the probe would describe is gone.
+        nothing_loaded = "loaded_model" in payload and payload.get("loaded_model") is None
+
+        if nothing_loaded or target is None:
+            # A response we cannot attribute must not leave an older one standing: an
+            # `ensure` that omits both the identity and the field would otherwise keep a
+            # previous model's `true` authoritative. Same rule as an explicit unload,
+            # for the same reason -- a cached answer may not outlive the process it
+            # describes.
+            self._daemon_vision.clear()
+        self._daemon_unloaded = nothing_loaded
+
+        vision = payload.get("vision_enabled")
+        if target is not None:
+            if isinstance(vision, bool):
+                self._daemon_vision[target] = vision
+            elif "vision_enabled" in payload or nothing_loaded:
+                # Present but null (or an explicit unloaded answer) is authoritative:
+                # no mmproj is loaded, whatever a previous generation reported.
+                self._daemon_vision[target] = False
+            else:
+                # Absent key: an older daemon. The local probe is in charge again, and
+                # keeping the old answer would let a stale generation outlive its
+                # process — the failure this whole issue is about.
+                self._daemon_vision.pop(target, None)
+
+        if "launched_context" in payload:
+            value = payload.get("launched_context")
+            # bool is an int subclass: a `true` here would render as context 1.
+            self._daemon_context = (
+                value if isinstance(value, int) and not isinstance(value, bool) else None
+            )
+            self._daemon_context_known = True
+        elif nothing_loaded:
+            self._daemon_context = None
+            self._daemon_context_known = True
+        else:
+            # Same reasoning as vision: an absent key means this daemon cannot answer,
+            # so the probe resumes instead of a stale number staying authoritative.
+            self._daemon_context = None
+            self._daemon_context_known = False
+
     def current_runtime_uses_mmproj(self, model_name: str | None = None) -> bool:
+        if self._daemon_unloaded:
+            # The daemon said nothing is loaded: there is no running process to describe,
+            # and a stale per-model answer must not outrank that.
+            return False
+        target = model_name or self.current_model
+        adopted = self._daemon_vision.get(target) if target else None
+        if adopted is not None:
+            return adopted
         return self.registry.current_runtime_uses_mmproj(model_name)
 
     def current_launch_context(self) -> int | None:
+        if self._daemon_context_known:
+            return self._daemon_context
         return self.registry.current_launch_context()
 
     def build_runtime_config(
@@ -675,6 +779,23 @@ class ModelManager:
             logger.debug(f"Backend health probe failed: {e}")
             return False
 
+    def _require_llama_launch_config(self, model_name: str, *, operation: str) -> None:
+        """Refuse a local llama lifecycle for a model with no GGUF ``path``.
+
+        Engine-owned catalogue entries (caretaker's ``default_engine: strata``
+        models) describe another engine; llama-server has nothing to launch for
+        them.  This is checked BEFORE the lifecycle touches the running backend
+        — ``switch_model`` stops llama-server and only then builds the args —
+        so a misdirected local switch fails as a typed ``ModelConfigError``
+        instead of stopping the backend and then raising ``KeyError('path')``.
+        """
+        config = self.models.get(model_name) or {}
+        if not str(config.get("path") or "").strip():
+            raise ModelConfigError(
+                f"Cannot {operation} '{model_name}': the entry has no llama "
+                "'path' — it is served by its own engine, not by llama-server"
+            )
+
     async def switch_model(
         self,
         model_name: str,
@@ -687,6 +808,9 @@ class ModelManager:
         self._refresh_model_registry()
         if model_name not in self.models:
             raise ValueError(f"Model {model_name} not found in configuration")
+        # A model owned by another engine has no llama launch: refuse before the
+        # lifecycle stops the running backend (step 2 below).
+        self._require_llama_launch_config(model_name, operation="switch to")
 
         # SECURITY: Pinned model protection
         # Allowlisted clients can override the pin (they're trusted)
@@ -897,6 +1021,8 @@ class ModelManager:
         model_name: str,
         enable_vision: bool | None = None,
         context_hint: int | None = None,
+        *,
+        llama_launch: bool = True,
     ) -> None:
         """F5: the caretaker daemon confirmed (``POST /ensure`` 200) that
         ``model_name`` is loaded and healthy on the backend.
@@ -909,6 +1035,13 @@ class ModelManager:
         verified at ensure time), launch signature persisted so same-model
         context-hint caching and the drift check keep working, and the
         vision-validation cache reset.
+
+        ``llama_launch`` is False when a non-llama engine (caretaker's
+        ``/<engine>/ensure`` surface) serves the model: there is no
+        llama-server launch whose arguments could be fingerprinted, so no
+        launch signature is computed or persisted.  The caller resolves the
+        engine and owns that dispatch; this flag keeps the manager free of
+        engine-name knowledge.
         """
         self._refresh_model_registry()
         # Accept client-facing aliases the way the hotpath resolves them
@@ -935,11 +1068,18 @@ class ModelManager:
         self.is_unloaded = False
         self._model_verified = True
         self._last_backend_model = model_name
-        launch_sig = self._compute_launch_signature(
-            model_name, enable_vision=desired_vision, context_hint=context_hint
-        )
-        if launch_sig is not None:
-            self._write_persisted_signature(launch_sig)
+        if llama_launch:
+            launch_sig = self._compute_launch_signature(
+                model_name, enable_vision=desired_vision, context_hint=context_hint
+            )
+            if launch_sig is not None:
+                self._write_persisted_signature(launch_sig)
+        else:
+            logger.info(
+                "F5: '%s' is served by another engine — no llama launch "
+                "signature to persist",
+                clean_log_value(model_name),
+            )
         self.reset_vision_validation(model_name)
         logger.info("F5: caretaker confirmed model '%s' loaded", clean_log_value(model_name))
 
@@ -1088,6 +1228,9 @@ class ModelManager:
                 raise ValueError(f"Model '{target}' not found in configuration")
         if target not in self.models:
             raise ValueError(f"Model '{target}' not found in configuration")
+        # A model owned by another engine has no llama launch: refuse before any
+        # local lifecycle side effect (see _require_llama_launch_config).
+        self._require_llama_launch_config(target, operation="load")
         desired_vision = self._resolve_runtime_vision_flag(target, enable_vision)
         logger.info(f"🔄 Loading model '{target}' in {'vision' if desired_vision else 'text'} mode...")
         target_config = self.build_runtime_config(
@@ -1278,8 +1421,19 @@ class ModelManager:
         """Build the llama-server CLI args string + env vars from a runtime config.
         MUST be byte-identical to what _write_server_args writes to current_model.args
         and current_model.env. Single source of truth for both launch and signature.
+
+        The ``path`` (the GGUF llama-server launches) is mandatory: an entry
+        without one is served by its own engine, never by llama-server, so this
+        is a typed configuration error rather than a ``KeyError`` — the 500 the
+        request hotpath used to return when a remote engine activation
+        succeeded and the local launch mirror then read the missing field.
         """
-        path = config["path"]
+        path = str(config.get("path") or "").strip()
+        if not path:
+            raise ModelConfigError(
+                "llama-server launch config has no 'path': the model entry is "
+                "not llama-served (engine-owned entries carry no GGUF path)"
+            )
         ctx = config.get("context", 4096)
         ngl = config.get("ngl", 99)
         kv_type = config.get("kv_type", "q4_0")
@@ -1414,13 +1568,22 @@ class ModelManager:
         context_hint: int | None = None,
     ) -> dict | None:
         """Compute the launch signature for a model+vision-mode from CURRENT models.yaml.
-        Returns None if the model is unknown. Uses build_runtime_config (so vision/text
-        overrides and the client context hint resolve correctly)."""
+        Returns None if the model is unknown or is not llama-served (no ``path``:
+        another engine owns its launch, so there is no llama argument string to
+        fingerprint). Uses build_runtime_config (so vision/text overrides and
+        the client context hint resolve correctly)."""
         if model_name not in self.models:
             return None
         runtime_config = self.build_runtime_config(
             model_name, enable_vision=enable_vision, context_hint=context_hint
         )
+        if not str(runtime_config.get("path") or "").strip():
+            logger.info(
+                "Launch signature not applicable for '%s': no llama launch path "
+                "(another engine serves the model)",
+                clean_log_value(model_name),
+            )
+            return None
         args_str, env_dict = self._build_args_string(runtime_config)
         return {
             "model": model_name,

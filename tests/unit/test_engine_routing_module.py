@@ -390,3 +390,46 @@ launch_settings_file: {launch_file}
     assert engine_routing.model_engines(
         registry.models, "qwen4-35b-a3b"
     ) == ("strata",)
+
+
+# ── the caretaker control routes ─────────────────────────────────────
+
+
+class TestCaretakerControlPaths:
+    """One route per engine, for BOTH halves of the surface.
+
+    ``ensure`` activates an engine and ``release`` stops it; caretaker #53 gives
+    every non-llama engine its own pair, and llama keeps the two routes that
+    predate engine surfaces. Losing that symmetry would send a ``release`` to a
+    route that cannot stop the engine.
+    """
+
+    @pytest.mark.parametrize(
+        ("engine", "ensure_path", "release_path"),
+        [
+            (None, "/ensure", "/unload"),
+            ("llama", "/ensure", "/unload"),
+            ("strata", "/strata/ensure", "/strata/release"),
+            ("vllm", "/vllm/ensure", "/vllm/release"),
+        ],
+    )
+    def test_each_engine_has_its_own_pair(self, engine, ensure_path, release_path):
+        assert engine_routing.caretaker_ensure_path(engine) == ensure_path
+        assert engine_routing.caretaker_release_path(engine) == release_path
+
+    @pytest.mark.parametrize(
+        "engine",
+        ["/etc/passwd", "../strata", "strata release", "strata/release", ""],
+    )
+    def test_an_unusable_engine_name_never_falls_back_to_unload(self, engine):
+        """A malformed name must not unload llama on its way to a bad route.
+
+        ``release`` is destructive, so the safe answer is a refusal — the ensure
+        path keeps its documented fallback because caretaker then answers a typed
+        refusal naming the right route, which a release cannot do.
+        """
+        if engine == "":
+            assert engine_routing.caretaker_release_path(engine) == "/unload"
+        else:
+            with pytest.raises(ValueError):
+                engine_routing.caretaker_release_path(engine)

@@ -44,6 +44,13 @@ import yaml
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 DEFAULT_STORE = CONFIG_DIR / "guardian.keys.yaml"
+#: Deliberately a fixed host prefix, unlike the generic minting paths: this
+#: script mints ONE plan of host-owned keys (dashboard/operator/client/
+#: capture-export) that all belong to the same principal, so a per-name
+#: derivation would split a single keyset across four prefixes. The
+#: per-application default lives in scripts/generate_key.py and
+#: app/proxy/auth.py; this one stays explicit and is overridable with
+#: --prefix (guardian#231).
 DEFAULT_PREFIX = "flip"
 
 #: The four keys, with the reason each one exists. ``admin`` implies

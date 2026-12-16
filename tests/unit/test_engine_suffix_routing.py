@@ -522,3 +522,53 @@ async def test_status_reports_the_engine_routing_of_the_active_model(monkeypatch
         "configured": {"strata": STRATA_URL},
         "current_model_engines": ["strata"],
     }
+
+# ── a third engine is not a special case ─────────────────────────────
+#
+# The routing layer knows engine *names*, never a fixed set, so adding an engine
+# must stay a configuration act. Basalt is the second engine to use this surface
+# after Strata, and it is pinned here so a future change that quietly special-cases
+# llama/strata breaks a test instead of dropping an engine that production declares.
+
+
+BASALT_URL = "http://127.0.0.1:11470/v1"
+
+
+async def test_third_engine_is_advertised_and_routed_like_any_other(monkeypatch):
+    """llama + strata + basalt declared: basalt gets its own id and its own hop."""
+    _install_engine_urls(
+        monkeypatch,
+        {"llama": LLAMA_URL, "strata": STRATA_URL, "basalt": BASALT_URL},
+    )
+    variants = {MODEL: {"engines": {"strata": {}, "basalt": {}}}}
+
+    data = await _list_ids(monkeypatch, {MODEL: MODEL}, variants)
+    assert [entry["id"] for entry in data] == [
+        MODEL,
+        f"{MODEL}@strata",
+        f"{MODEL}@basalt",
+    ]
+
+    response = await _post(monkeypatch, f"{MODEL}@basalt", models=variants)
+
+    assert response.status_code == 200
+    url, body = _single_call()
+    assert url == f"{BASALT_URL}/chat/completions"
+    assert body["model"] == MODEL  # the suffix never reaches the engine
+
+
+async def test_basalt_declared_without_its_url_is_not_advertised(monkeypatch):
+    """The variant and the URL must both exist: a half-configured engine is hidden.
+
+    This is the exact production failure mode worth pinning — a caretaker entry
+    that declares ``basalt`` while the provider document has no ``engine_urls``
+    entry for it must not produce an address that 502s on first use.
+    """
+    _install_engine_urls(monkeypatch, {"llama": LLAMA_URL, "strata": STRATA_URL})
+    data = await _list_ids(
+        monkeypatch,
+        {MODEL: MODEL},
+        {MODEL: {"engines": {"strata": {}, "basalt": {}}}},
+    )
+
+    assert [entry["id"] for entry in data] == [MODEL, f"{MODEL}@strata"]

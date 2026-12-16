@@ -16,7 +16,7 @@ migration window, rotation design — is
 | Port | Surface | Auth in current code |
 | --- | --- | --- |
 | `11434` | Guardian proxy and control plane | Required except `/healthz` and the FastAPI docs routes (`/docs`, `/redoc`, `/openapi.json`, `/docs/oauth2-redirect`); `/metrics` requires a key with the `client` scope |
-| `11437` | Dashboard UI and stats API | UI assets are unauthenticated; every `/api/*` route requires a Bearer key with the route's scope (`admin`) |
+| `11437` | Dashboard UI and stats API | UI assets are unauthenticated; every `/api/*` route requires a Bearer key with the route's scope (read-only GETs `operator`, mutating controls `admin`) |
 | `11440` | Raw `llama-server` backend | Private Guardian-managed backend |
 
 ## Authentication
@@ -39,8 +39,8 @@ Every key carries zero or more scopes in its `metadata.scopes` list:
 | Scope | Authorizes |
 | --- | --- |
 | `client` | inference, model discovery, own-request queue status/cancel |
-| `operator` | `/admin/load`, `/admin/unload` (implies `client`) |
-| `admin` | `/api/keys`, `/api/config/reload`, cloud catalog/scaler/session/status diagnostics (implies `operator`, `client`, `capture-export`) |
+| `operator` | `/admin/load`, `/admin/unload`, read-only dashboard data (`GET /api/stats`, `/api/keys`, `/api/cloud/catalog`, `/api/benchmark`) (implies `client`) |
+| `admin` | key minting (`POST /api/keys`), `/api/config/reload`, cloud provider/scaler/session/status diagnostics (implies `operator`, `client`, `capture-export`) |
 | `capture-export` | `/api/capture/status`, `/api/capture/rotate`, capture WAL export |
 
 A request whose key lacks the route's scope returns a stable typed `403`
@@ -176,7 +176,7 @@ One JSON object per line on logger `Guardian.Audit` (`INFO` for allow, `WARNING`
 for deny), one line per decision:
 
 ```json
-{"decision":"deny","detail":"insufficient_scope","event":"audit","key_fingerprint":"4e99bf5e7dae","key_name":"agent-one","limit":null,"limit_value":null,"method":"GET","reason":"insufficient_scope","required_scope":"admin","route":"/api/keys","scopes":["client"],"status":403,"surface":"proxy","ts":"2026-10-28T13:54:17.256Z"}
+{"decision":"deny","detail":"insufficient_scope","event":"audit","key_fingerprint":"4e99bf5e7dae","key_name":"agent-one","limit":null,"limit_value":null,"method":"GET","reason":"insufficient_scope","required_scope":"operator","route":"/api/keys","scopes":["client"],"status":403,"surface":"proxy","ts":"2026-10-28T13:54:17.256Z"}
 ```
 
 | Field | Meaning |
@@ -249,11 +249,11 @@ Common statuses:
   scope. Body shape:
   ```json
   {"detail": {"type": "insufficient_scope",
-              "message": "key 'dashboard' lacks the required scope 'admin' for GET /api/keys",
+              "message": "key 'dashboard' lacks the required scope 'admin' for POST /api/config/reload",
               "required_scope": "admin",
               "granted_scopes": ["client"],
               "key": "dashboard",
-              "route": "GET /api/keys"}}
+              "route": "POST /api/config/reload"}}
   ```
   `WWW-Authenticate: Bearer error="insufficient_scope", scope="admin"` is set.
   Other `type` values: `scope_escalation` (minting a key with more privilege than
@@ -1263,7 +1263,9 @@ answers.
 | `GET` | `/api/keys` | No | List all Guardian keys (tokens masked, fingerprints, declared and effective scopes) |
 | `POST` | `/api/keys` | No | Generate a new Guardian API key (returns the full key once) |
 
-Scope: **`admin`** for both. `POST /api/keys` body:
+Scope: **`operator`** for `GET` (read-only audit metadata — fingerprints and
+scope state, never tokens) and **`admin`** for `POST` (minting). `POST /api/keys`
+body:
 `{"name": "my-app", "prefix": "myapp", "metadata": {"client": "my-app", "scopes": ["client"]}}`.
 The full key is returned only once — store it immediately.
 
@@ -1675,12 +1677,14 @@ These endpoints are served by the separate UI app in `app/main.py`.
 | Method | Path | Auth | Scope | Purpose |
 | --- | --- | --- | --- | --- |
 | `GET` | `/` | No | `public` | Serve static dashboard UI |
-| `GET` | `/api/stats` | Bearer | `admin` | Aggregate VRAM, cached models, and API usage snapshot |
-| `GET` | `/api/benchmark` | Bearer | `admin` | Read-only benchmark summary |
+| `GET` | `/api/stats` | Bearer | `operator` | Aggregate VRAM, cached models, and API usage snapshot |
+| `GET` | `/api/benchmark` | Bearer | `operator` | Read-only benchmark summary |
 | `POST` | `/api/benchmark/start` | Bearer | `admin` | Returns `410 Gone` |
 | `POST` | `/api/benchmark/stop` | Bearer | `admin` | Returns `410 Gone` |
-| `GET` `POST` | `/api/keys` | Bearer | `admin` | List / mint keys (same rule as the proxy surface) |
-| `GET` | `/api/cloud/providers` `catalog` | Bearer | `admin` | Cloud provider/catalog state |
+| `GET` | `/api/keys` | Bearer | `operator` | List keys (fingerprints and scope state, never tokens) |
+| `POST` | `/api/keys` | Bearer | `admin` | Mint a key (same rule as the proxy surface) |
+| `GET` | `/api/cloud/providers` | Bearer | `admin` | Cloud provider state |
+| `GET` | `/api/cloud/catalog` | Bearer | `operator` | Cloud catalog state |
 
 ### `GET /api/stats`
 
@@ -1728,8 +1732,10 @@ longer a live control path.
   `/api/config/reload`, `/admin/*` and the capture routes. See
   [decisions/G1-01-privilege-scopes.md](decisions/G1-01-privilege-scopes.md).
 - The dashboard UI assets on `:11437` are unauthenticated; every `/api/*` route
-  on that surface requires a Bearer key with the route's scope (all of them
-  `admin`).
+  on that surface requires a Bearer key with the route's scope. The four
+  read-only GETs (`/api/stats`, `/api/keys`, `/api/cloud/catalog`,
+  `/api/benchmark`) need `operator`; the mutating controls (key minting,
+  catalog refresh, the benchmark controls) need `admin`.
 - Model changes are governed by `guardian.pinned_model` and
   `guardian.switch_allowlist`.
 - Admission bounds (G1-03) cap the request body (32 MiB -> `413`), the waiting

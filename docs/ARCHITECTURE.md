@@ -607,7 +607,9 @@ These are intentional or current-state limits that docs should not overclaim:
 - Guardian runs one inference slot at a time by design.
 - There is no built-in token-bucket or per-client rate limiter.
 - The dashboard is auth-gated and bound to `127.0.0.1` (commit `6b46f46`); its
-  `/api/*` routes require scope `admin` since G1-01.
+  read-only `/api/*` GETs (`/api/stats`, `/api/keys`, `/api/cloud/catalog`,
+  `/api/benchmark`) require scope `operator`, and its mutating controls require
+  `admin`, since 2026-12-09 (`docs/decisions/G1-01-privilege-scopes.md`).
 - Privilege scopes are enforced per route (`app/proxy/auth.py:verify_api_key` +
   `app/proxy/scopes.py:ROUTE_SCOPES`). Keys without an explicit
   `metadata.scopes` list stay fully privileged only until

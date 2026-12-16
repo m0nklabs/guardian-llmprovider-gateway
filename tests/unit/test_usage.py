@@ -2,6 +2,7 @@
 
 import time
 
+from app.proxy import usage as usage_module
 from app.proxy.usage import ApiUsageTracker
 
 
@@ -449,3 +450,138 @@ class TestApiUsageTracker:
         assert finished_snapshot["summary"]["active_requests_count"] == 0
         assert finished_snapshot["summary"]["total_requests"] == 1
         assert finished_snapshot["recent_requests"][0]["client_id"] == "hydroponics"
+
+
+# ── Live throughput: measured versus derived ──────────────────────────
+#
+# The dashboard's "Live Throughput" widget can only show a measured token rate
+# once a provider usage chunk arrives — for many OpenAI-compatible providers
+# that is the final chunk, and for some it never arrives. These tests pin the
+# derived live rate that fills the gap and, above all, that the two can never
+# be confused: ``tokens_per_second`` stays measured-only, and the derived value
+# carries its own name plus a source discriminator.
+
+
+class _FakeClock:
+    """Deterministic clock so the rate arithmetic is asserted, not sampled."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def _live_tracker(tmp_path, monkeypatch, *, streamed: bool = True):
+    """Start one in-flight request exactly one second in the past."""
+    clock = _FakeClock()
+    monkeypatch.setattr(usage_module, "time", clock)
+    tracker = ApiUsageTracker(state_file=tmp_path / "usage_state.json")
+    tracker.start_request(
+        request_id="live-req",
+        client_id="tester",
+        endpoint="/v1/chat/completions",
+        method="POST",
+        model="Qwen3.5-9B",
+        streamed=streamed,
+    )
+    clock.now += 1.0
+    return tracker, clock
+
+
+def _live_row(tracker):
+    snapshot = tracker.snapshot()
+    assert snapshot["summary"]["active_requests_count"] == 1
+    return snapshot["active_requests"][0]
+
+
+def test_streaming_row_derives_a_labelled_rate_before_usage(tmp_path, monkeypatch):
+    """40 chars over 1 s is 40 chars/s, i.e. a 10 tok/s *estimate* — the
+    measured field stays 0.0 because no provider usage exists yet."""
+    tracker, _clock = _live_tracker(tmp_path, monkeypatch)
+
+    tracker.update_active_request(request_id="live-req", output_chars_delta=40)
+
+    row = _live_row(tracker)
+    assert row["output_chars"] == 40
+    assert row["output_chars_per_second"] == 40.0
+    assert row["tokens_per_second"] == 0.0
+    assert row["estimated_tokens_per_second"] == 10.0
+    assert row["throughput_source"] == "estimated"
+
+
+def test_measured_rate_replaces_the_estimate_for_the_rest_of_the_request(
+    tmp_path, monkeypatch
+):
+    """Once usage lands the measured rate wins and the estimate disappears,
+    even though the character rate keeps being reported truthfully."""
+    tracker, clock = _live_tracker(tmp_path, monkeypatch)
+    tracker.update_active_request(request_id="live-req", output_chars_delta=40)
+    assert _live_row(tracker)["throughput_source"] == "estimated"
+
+    clock.now += 1.0  # elapsed 2 s
+    tracker.update_active_request(
+        request_id="live-req", prompt_tokens=3, completion_tokens=8
+    )
+
+    row = _live_row(tracker)
+    assert row["tokens_per_second"] == 4.0  # 8 measured tokens / 2 s
+    assert row["estimated_tokens_per_second"] == 0.0
+    assert row["throughput_source"] == "measured"
+    assert row["output_chars_per_second"] == 20.0  # still honest, still separate
+
+
+def test_non_streaming_row_never_derives_a_rate(tmp_path, monkeypatch):
+    """A blocking request has no stream to estimate from: characters may be
+    counted, but no token rate may be fabricated for it."""
+    tracker, _clock = _live_tracker(tmp_path, monkeypatch, streamed=False)
+
+    tracker.update_active_request(request_id="live-req", output_chars_delta=40)
+
+    row = _live_row(tracker)
+    assert row["output_chars_per_second"] == 40.0
+    assert row["tokens_per_second"] == 0.0
+    assert row["estimated_tokens_per_second"] == 0.0
+    assert row["throughput_source"] is None
+
+
+def test_row_without_output_reports_no_rate_at_all(tmp_path, monkeypatch):
+    """Before the first delta there is nothing to derive a rate from."""
+    tracker, _clock = _live_tracker(tmp_path, monkeypatch)
+
+    row = _live_row(tracker)
+    assert row["output_chars_per_second"] == 0.0
+    assert row["tokens_per_second"] == 0.0
+    assert row["estimated_tokens_per_second"] == 0.0
+    assert row["throughput_source"] is None
+
+
+def test_small_measured_rate_is_still_the_measurement(tmp_path, monkeypatch):
+    """Review finding: gate on the presence of usage, not on the rounded rate.
+
+    1 completion token after 21 s rounds to 0.0 tok/s. That 0.0 is the
+    measurement; publishing the 0.1 tok/s character estimate instead (and
+    labelling it "estimated") contradicts the label. A later, larger elapsed
+    time must not revert a measured request to estimated either.
+    """
+    tracker, clock = _live_tracker(tmp_path, monkeypatch)  # elapsed 1 s
+    tracker.update_active_request(request_id="live-req", output_chars_delta=8)
+
+    clock.now += 20.0  # elapsed 21 s
+    tracker.update_active_request(request_id="live-req", completion_tokens=1)
+
+    row = _live_row(tracker)
+    assert row["output_chars"] == 8
+    assert row["output_chars_per_second"] == 0.4  # 8 chars / 21 s
+    assert row["tokens_per_second"] == 0.0  # 1 token / 21 s rounds to 0.0
+    assert row["estimated_tokens_per_second"] == 0.0  # NOT the 0.1 estimate
+    assert row["throughput_source"] == "measured"
+
+    clock.now += 30.0  # elapsed 51 s: the measured rate shrinks further
+    row = _live_row(tracker)
+    assert row["tokens_per_second"] == 0.0
+    assert row["estimated_tokens_per_second"] == 0.0
+    assert row["throughput_source"] == "measured"

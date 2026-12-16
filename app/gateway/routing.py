@@ -35,6 +35,7 @@ from app.gateway import caretaker_runtime as _caretaker_runtime
 from app.gateway import engine_routing as _engine_routing
 from app.gateway.normalization import openai_error_response
 from app.gateway.streaming import StreamProgressWatchdog
+from app.gateway.usage import OwnedStreamingResponse
 from app.local_inference.models import reject_unserved_inference_model
 from app.log_safety import clean_log_value
 from app.proxy.anthropic_bridge import _format_sse_event
@@ -655,7 +656,8 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             owner=client_id,
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
-                                engine=_engine_for_activation(reload_model),
+                                engine=engine or _engine_for_activation(reload_model),
+                                engine_is_explicit=bool(engine),
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
@@ -747,7 +749,8 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=_engine_for_activation(desired_model),
+                                                engine=engine or _engine_for_activation(desired_model),
+                                                engine_is_explicit=bool(engine),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 pre_switch_save=True,
@@ -763,7 +766,8 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=_engine_for_activation(desired_model),
+                                                engine=engine or _engine_for_activation(desired_model),
+                                                engine_is_explicit=bool(engine),
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 local_fallback=lambda: _model_manager.load(
@@ -935,7 +939,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 )
             except httpx.ConnectError as e:
                 await client.aclose()
-                await _reload_backend_after_connect_error(path, e)
+                await _reload_backend_after_connect_error(path, e, engine=engine)
 
                 client = guarded_async_client(timeout=stream_timeout, purpose="local-inference")
                 req = client.build_request(
@@ -1043,6 +1047,10 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 is_anthropic_stream = path == "messages"
                 anthropic_input_tokens = 0
                 anthropic_cache_read = 0
+                # Set by every non-success exit (cancellation, closed stream,
+                # client disconnect) so the row and the history record the
+                # request as cancelled rather than completed.
+                stream_cancelled = False
                 try:
                     watchdog = StreamProgressWatchdog(timeout_sec)
                     async for line in _iter_sse_lines_with_watchdog(
@@ -1126,13 +1134,21 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 pass
                         yield encoded_line
                 except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
-                    pass
+                    stream_cancelled = True
+                except GeneratorExit:
+                    # Closed by the response owner (client went away) rather
+                    # than finished: record it as cancelled, not as a success.
+                    stream_cancelled = True
+                    raise
                 finally:
-                    cancel_cleanup_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await cancel_cleanup_task
-                    await resp.aclose()
-                    await client.aclose()
+                    # ── Bookkeeping first, awaits after ──────────────────
+                    # This block is the only place a streaming request releases
+                    # its live row and its queue slot (guardian#200). It can run
+                    # under a cancellation (a client disconnect, or the async
+                    # generator being closed while it was parked on a ``yield``),
+                    # and a re-entrant CancelledError can be raised at ANY await
+                    # below. Awaits therefore come last: everything that must be
+                    # true afterwards is already done before the first one.
                     _record_request_token_usage(
                         client_id,
                         f"/v1/{path}",
@@ -1143,11 +1159,17 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     )
                     _finish_live_request_usage(
                         request,
-                        status_code=499 if _inference_queue.is_cancel_requested(request_id) else resp.status_code,
+                        status_code=499
+                        if stream_cancelled or _inference_queue.is_cancel_requested(request_id)
+                        else resp.status_code,
                     )
                     _slot.release()
+                    _model_manager.last_request_time = time.time()
+                    _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
 
                     # ── Capture: request_completed or request_cancelled ──
+                    # Last of the sync steps: capture is fail-open and must not
+                    # stand between the release above and the exit below.
                     _dispatch_capture_stream_completed(
                         request, request_id, client_id,
                         active_model_for_request, _capture_ctx,
@@ -1155,19 +1177,47 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         usage_totals, path, resp.status_code,
                     )
 
-                    _model_manager.last_request_time = time.time()
-                    _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
+                    # ── Resources: best-effort, after the bookkeeping ────
+                    cancel_cleanup_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await cancel_cleanup_task
+                    with suppress(asyncio.CancelledError, Exception):
+                        await resp.aclose()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await client.aclose()
                     await _stop_background_task(disconnect_task)
 
+            async def _release_stream_ownership(status_code: int) -> None:
+                """Release everything the stream owned, whichever exit ran.
+
+                The generator's ``finally`` is the normal path; this runs when
+                the body ends or is abandoned, and covers what the generator
+                cannot: a response that is closed before its first iteration
+                never runs its ``finally`` at all. Every step is idempotent, so
+                the two paths cannot double-count or double-release.
+                """
+                # Sync first: a re-entrant cancellation can cut any await
+                # below, and these are the steps that must have happened.
+                _finish_live_request_usage(request, status_code=status_code)
+                _slot.release()
+                _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
+                # Then the upstream resources the generator would have closed
+                # had it started.
+                await _close_stream_resources(resp, client)
+                await _stop_background_task(disconnect_task)
+
             queue_wait_ms = _inference_queue.get_queue_wait_ms(request_id)
-            response = StreamingResponse(
-                stream_passthrough(),
-                status_code=resp.status_code,
-                media_type="text/event-stream",
-                headers={
-                    k: v for k, v in resp.headers.items()
-                    if k.lower() not in ("transfer-encoding", "content-length")
-                } | {"X-Request-Id": request_id, "X-Queue-Wait-Ms": str(int(queue_wait_ms))},
+            response = OwnedStreamingResponse(
+                StreamingResponse(
+                    stream_passthrough(),
+                    status_code=resp.status_code,
+                    media_type="text/event-stream",
+                    headers={
+                        k: v for k, v in resp.headers.items()
+                        if k.lower() not in ("transfer-encoding", "content-length")
+                    } | {"X-Request-Id": request_id, "X-Queue-Wait-Ms": str(int(queue_wait_ms))},
+                ),
+                on_close=_release_stream_ownership,
             )
             _stream_generator_owns_release = True
             return response
@@ -1187,7 +1237,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         cleanup=client.aclose,
                     )
                 except httpx.ConnectError as e:
-                    await _reload_backend_after_connect_error(path, e)
+                    await _reload_backend_after_connect_error(path, e, engine=engine)
                     try:
                         post_task = asyncio.create_task(
                             client.post(

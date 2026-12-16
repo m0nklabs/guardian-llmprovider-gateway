@@ -6,6 +6,7 @@ Does not require full app context.
 
 import argparse
 import json
+import re
 import secrets
 import sys
 import time
@@ -16,7 +17,6 @@ import yaml
 # Canonical Guardian API-key store (guardian.keys.yaml).
 CONFIG_DIR = Path(__file__).parent.parent / "config"
 API_KEYS_FILE = CONFIG_DIR / "guardian.keys.yaml"
-DEFAULT_API_KEY_PREFIX = "flip"
 
 def _normalize(entries):
     out = {}
@@ -45,20 +45,43 @@ def save_keys(keys):
     with open(API_KEYS_FILE, 'w') as f:
         yaml.safe_dump(keys, f, allow_unicode=True, sort_keys=False)
 
+def derive_prefix(name):
+    """The application prefix implied by a key's name, or "" when it has none.
 
-def normalize_prefix(prefix):
-    normalized = (prefix or DEFAULT_API_KEY_PREFIX).strip().strip("_")
+    ``a33-agent33`` belongs to ``a33`` and ``flip-main`` to ``flip``, so the
+    host owner's own naming keeps producing ``flip_`` keys while any other
+    caller gets its own prefix without passing a flag.
+    """
+    if not name:
+        return ""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
+    if not slug:
+        return ""
+    head = slug.split("-", 1)[0]
+    return head if re.match(r"^[a-z0-9][a-z0-9-]*$", head) else ""
+
+def normalize_prefix(prefix, name=None):
+    """Explicit prefix wins; otherwise derive it from the key's name.
+
+    There is no host-wide fallback: a caller that names neither must fail here
+    rather than mint a key that looks like the operator's.
+    """
+    normalized = (prefix or "").strip().strip("_").lower()
     if not normalized:
-        normalized = DEFAULT_API_KEY_PREFIX
+        normalized = derive_prefix(name)
+    if not normalized:
+        raise SystemExit(
+            "Error: a key prefix is required — pass --prefix, or use a name whose "
+            "leading segment identifies the application (e.g. 'a33-agent33')"
+        )
     return f"{normalized}_"
-
 
 def generate_key(name, metadata=None, prefix=None):
     if not name:
         print("Error: Name required")
         sys.exit(1)
 
-    prefix = normalize_prefix(prefix)
+    prefix = normalize_prefix(prefix, name)
     token = secrets.token_hex(16)
     api_key = f"{prefix}{token}"
     
@@ -101,7 +124,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate or list Guardian API keys.")
     parser.add_argument("name", nargs="?", help="Key name to persist")
     parser.add_argument("metadata_json", nargs="?", help="Optional metadata JSON")
-    parser.add_argument("--prefix", default=DEFAULT_API_KEY_PREFIX, help="Key prefix without trailing underscore")
+    parser.add_argument("--prefix", default=None, help="Key prefix without trailing underscore (default: derived from the name")
     parser.add_argument("--list", action="store_true", help="List existing keys")
     args = parser.parse_args()
 

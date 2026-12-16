@@ -425,6 +425,29 @@ def caretaker_ensure_path(engine: str | None) -> str:
     return f"/{engine}/ensure"
 
 
+def caretaker_release_path(engine: str | None) -> str:
+    """The caretaker control-API path that releases ``engine``'s engine.
+
+    The mirror of :func:`caretaker_ensure_path`, for the same reason: exactly one
+    release route per engine. llama's release is the pre-existing ``/unload``;
+    every other engine owns ``/<engine>/release`` (caretaker's Strata surface:
+    "stop the engine, freeing its VRAM; idempotent"). ``None`` — no engine
+    resolved — keeps llama's route, exactly like the ensure path.
+
+    An unusable engine name raises instead of falling back to ``/unload``: a
+    release is destructive, so a malformed name must never unload llama on its
+    way to a route that does not exist. Only a resolved engine (one of
+    ``engine_urls``, see :func:`resolved_engine`) reaches here in practice.
+    """
+    if not engine or engine == DEFAULT_ENGINE:
+        return "/unload"
+    if not _ENGINE_NAME_PATTERN.match(engine):
+        raise ValueError(
+            f"refusing to build a release path for engine {clean_engine_name(engine)!r}"
+        )
+    return f"/{engine}/release"
+
+
 class EngineVariantNotServed(LookupError):
     """The selected engine is configured, but this model does not serve it."""
 

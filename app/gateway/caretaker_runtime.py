@@ -14,6 +14,17 @@ Decision logic:
 - ``CaretakerClient`` built and reachable → ``POST /ensure``; on 200 the
   manager state is mirrored via ``mark_loaded_by_caretaker`` and the result is
   ``"remote"``.
+- ACTIVATION DEADLINE (#192): the ensure (and, when a start conflict licenses
+  it, the swap that follows) is one bounded WAIT, not a probe.  Caretaker holds
+  ``/<engine>/ensure`` open until the engine is ready — measured cold starts
+  here are 50 s (loop profile) and ~64 s (MTP profile) — so it is measured
+  against ``caretaker.activation_deadline_seconds`` (180 s default) and never
+  against the 5 s control timeout.  The request waits; there is no
+  client-visible retry loop.  When the deadline passes the raise is
+  :class:`ModelActivationTimeout`, typed and naming the measured elapsed time,
+  so the 503 it becomes carries a diagnosis.  A typed refusal (crash, VRAM
+  limit, start conflict, wrong engine) is not slowed down by this: ``wait_for``
+  re-raises it the moment it arrives.
 - SWITCHES (``pre_switch_save=True``) restore the target's session context
   only when the daemon reports ``fresh_load`` (observed via
   ``CaretakerClient.supports_fresh_load``, re-validated on every /ensure
@@ -67,6 +78,16 @@ Decision logic:
   already handle (``ModelLoadError`` / ``ValueError``), so crash recording
   (the daemon's ``crash_details`` become the raised ``crash_record``) and the
   503 paths keep working unchanged.
+- ENGINE SWAP (two catalogue entries sharing one exclusive engine): the engine
+  surface refuses a start while it is warm with another profile
+  (``strata_start_conflict``, whose documented repair is "release, then
+  ensure"). That ONE refusal — recognised by its code, never by its status —
+  is answered with a bounded swap: release the warm engine, then retry the
+  ensure exactly once (``EngineSwapError``, naming the failed stage, on either
+  failure). Every other rejection keeps the typed no-destructive-action
+  behaviour above. Swaps are serialised per engine: a request that is past its
+  own conflict while another swap is in flight re-ensures into what that swap
+  started instead of releasing a second time.
 - Client ``None`` (no caretaker configured) → ``local_fallback`` directly —
   exact pre-F5 behaviour.
 """
@@ -77,6 +98,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 
@@ -84,12 +106,14 @@ from app.config_loader import load_caretaker_runtime_config
 from app.engine.manager import CrashRecord, ModelLoadError
 from app.gateway import engine_routing
 from app.gateway.caretaker_client import (
+    CaretakerEngineStartConflict,
     CaretakerError,
     CaretakerInvalidRequest,
     CaretakerModelLoadFailed,
     CaretakerModelNotFound,
     CaretakerUnavailable,
     CaretakerVramExceeded,
+    activation_deadline_seconds,
 )
 from app.log_safety import clean_log_value
 
@@ -98,6 +122,159 @@ logger = logging.getLogger("Guardian")
 # Injected by server.init(); None = no caretaker configured (legacy behaviour).
 _caretaker_client = None  # CaretakerClient | None
 _model_manager = None  # ModelManager | None
+
+
+class EngineSwapError(ModelLoadError):
+    """A bounded engine swap failed, at a named stage.
+
+    Raised instead of a silent success or a half-swapped engine reported as
+    healthy.  ``stage`` is ``"release"`` (the warm engine did not unload, so the
+    swap never started the requested model) or ``"ensure"`` (it unloaded, but the
+    requested model did not come up).  ``released`` names the profile the release
+    actually freed, or ``None`` when none was released (or the daemon could not
+    name it).
+
+    A :class:`ModelLoadError` subclass on purpose: every existing hotpath handler
+    (crash recording, the ``503 model_switch_failed`` mapping) keeps working
+    untouched, while the stage and the two model names stay available to a
+    caller and to the log evidence.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str,
+        engine: str | None,
+        model: str,
+        released: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.engine = engine
+        self.model = model
+        self.released = released
+
+
+class ModelActivationTimeout(ModelLoadError):
+    """The engine did not become ready inside the activation deadline.
+
+    The one case where waiting is the wrong answer: the request held for the
+    whole budget (``caretaker.activation_deadline_seconds``) and the engine is
+    still not ready.  It says so — the model, the engine, the route that was
+    called, the deadline that bounded it and the MEASURED elapsed seconds — so
+    the client's 503 carries a diagnosis instead of a bare "did not load".
+
+    A :class:`ModelLoadError` subclass on purpose: every existing hotpath handler
+    (``except ModelLoadError`` → the ``503 model_switch_failed`` detail, crash
+    recording) keeps working untouched, while the condition stays distinguishable
+    from a load that failed, a refusal and an unreachable daemon.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        engine: str | None,
+        route: str,
+        deadline_seconds: float,
+        elapsed_seconds: float,
+    ) -> None:
+        engine_name = engine or "llama"
+        super().__init__(
+            f"Engine '{engine_name}' did not become ready in time for model "
+            f"'{model}': waited {elapsed_seconds:.1f}s of a "
+            f"{deadline_seconds:.1f}s activation deadline on caretaker {route}"
+        )
+        self.model = model
+        self.engine = engine
+        self.route = route
+        self.deadline_seconds = deadline_seconds
+        self.elapsed_seconds = elapsed_seconds
+
+
+# ── engine-swap bookkeeping ──────────────────────────────────────────
+#
+# One swap at a time PER ENGINE.  A dedicated lock rather than the caller's
+# model-switch lock, because the resource being serialised is the engine's single
+# warm slot: two interleaved release/ensure pairs would unload the model the other
+# request just started (and, for the same target, pay a second ~24 GiB load).
+# Keyed per engine so a Strata swap cannot block a llama reload.
+_swap_locks: dict[str, asyncio.Lock] = {}
+
+# Swap-generation per engine: advanced on EVERY exit of a swap attempt (success,
+# typed failure, unexpected exception, cancellation — see ``_swap_engine``).  A
+# request that detected its conflict BEFORE a swap attempt ended re-ensures
+# instead of releasing again: the attempt may have released the engine, so the
+# conflict evidence is stale, and a release there would unload an engine another
+# request is serving or starting.  The counter is read before the first ensure
+# (the fail-SAFE side: the worst case is a spurious typed failure, never an
+# unloading of a serving engine).  It carries no other meaning — in particular it
+# is not a "model is loaded"/"engine is up" flag, and there is deliberately only
+# one of these per engine.
+_swap_generations: dict[str, int] = {}
+
+
+def _swap_key(engine: str | None) -> str:
+    """The per-engine key of the swap bookkeeping (``None`` is llama)."""
+    return engine or engine_routing.DEFAULT_ENGINE
+
+
+def _swap_lock(engine: str | None) -> asyncio.Lock:
+    """The lock serialising swaps of ``engine`` (created on first use)."""
+    key = _swap_key(engine)
+    lock = _swap_locks.get(key)
+    if lock is None:
+        lock = _swap_locks[key] = asyncio.Lock()
+    return lock
+
+
+def _released_model_name(result: object) -> str | None:
+    """The profile a successful release reports it freed, when it can name one.
+
+    Caretaker's ``POST /<engine>/release`` answers with its ``_snapshot(up=False)``
+    body, whose ``model`` names the profile behind the engine it stopped (``null``
+    when it cannot prove one — an override profile, or an engine it adopted).
+    Reporting the daemon's own answer keeps the swap log measured instead of
+    guessed.
+    """
+    if not isinstance(result, dict):
+        return None
+    name = result.get("model")
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def _swap_failure(
+    *,
+    stage: str,
+    model: str,
+    engine: str | None,
+    released: str | None,
+    cause: Exception,
+    joined: bool = False,
+) -> EngineSwapError:
+    """Build the typed, stage-naming error of a failed swap."""
+    engine_name = _swap_key(engine)
+    if stage == "release":
+        state = "the warm engine could not be unloaded"
+    elif joined:
+        state = (
+            "a concurrent swap settled the engine, but the requested model "
+            "still cannot be started"
+        )
+    elif released is None:
+        state = "the engine was released, but the requested model did not come up"
+    else:
+        state = f"'{released}' was released, but the requested model did not come up"
+    return EngineSwapError(
+        f"Engine swap for '{model}' on engine '{engine_name}' failed at the "
+        f"{stage} stage: {state} ({cause})",
+        stage=stage,
+        engine=engine_name,
+        model=model,
+        released=released,
+    )
+
 
 # True once the caretaker daemon has answered ANY control-API call (success
 # or rejection) in this process lifetime.  The refused re-bind poll exists to
@@ -355,6 +532,29 @@ def _map_caretaker_error(exc: CaretakerError) -> Exception:
     return ModelLoadError(str(exc))
 
 
+def _reported_model(result: dict[str, Any], route: str) -> str | None:
+    """The model caretaker says it loaded, or ``None`` when it cannot prove one.
+
+    Adoption is keyed by THIS, never by the model the caller requested: caching B's
+    answer under A is how a retargeted or rejected ensure would hand another model's
+    mode to the routing path. ``None`` means caretaker adopted an engine it cannot
+    attribute, and then nothing is adopted at all.
+    """
+    if "loaded_model" in result:
+        # Present wins even when it is null: that is an explicit "nothing loaded", and
+        # the identity handling in `_complete_remote` reads it the same way. Falling
+        # through to ``model`` here would let the two paths disagree about one response
+        # and cache an answer the identity check treats as unattributed.
+        reported = result["loaded_model"]
+    elif route != "/ensure":
+        # caretaker's engine surfaces report the catalog model they STARTED in ``model``
+        # (llama's ``/ensure`` contract is ``loaded_model``).
+        reported = result.get("model")
+    else:
+        reported = None
+    return reported if isinstance(reported, str) else None
+
+
 async def _complete_remote(
     model: str,
     result: dict,
@@ -395,6 +595,17 @@ async def _complete_remote(
     # ModelLoadError to its existing crash/503 handling.
     route = engine_routing.caretaker_ensure_path(engine)
     result = result if isinstance(result, dict) else {}
+    # Adopt the typed answer the moment it arrives, keyed by the model the daemon says it
+    # loaded -- NOT by the one this call requested. Caching B's answer under A is how a
+    # retargeted or rejected ensure would report another model's mode to the routing path.
+    # ``None`` means caretaker cannot prove the identity (an adopted engine), and then
+    # nothing is adopted at all. Presence of a key is the signal, so a reported
+    # `launched_context: null` ("nothing loaded") is believed, while an omitted key leaves
+    # the local args probe in charge (#216).
+    try:
+        _model_manager.adopt_daemon_state(result, model=_reported_model(result, route))
+    except Exception:  # noqa: BLE001 - adoption must never break an ensure
+        logger.debug("could not adopt daemon state from %s", route, exc_info=True)
     identity_known = True
     if "loaded_model" in result:
         loaded = result["loaded_model"]
@@ -438,14 +649,13 @@ async def _complete_remote(
         # alias-load into a false ModelLoadError/503 on every such request.
         # Unknown names on either side fall back to the raw string (the equality
         # then fails closed, which is correct).
-        try:
-            resolved_loaded = _model_manager.resolve_model(loaded) if _model_manager else loaded
-        except ValueError:
-            resolved_loaded = loaded
-        try:
-            resolved_requested = _model_manager.resolve_model(model) if _model_manager else model
-        except ValueError:
-            resolved_requested = model
+        # The id we SEND carries the engine suffix (so caretaker resolves the right
+        # variant), and an identity-reporting surface may echo it back verbatim. Strip
+        # it before comparing: the engine is already proven by the route that served the
+        # call, and comparing "model@engine" against "model" would fail a load that
+        # succeeded exactly as asked.
+        resolved_loaded = _canonical_model_id(loaded)
+        resolved_requested = _canonical_model_id(model)
         if resolved_loaded != resolved_requested:
             logger.warning(
                 "F5: caretaker loaded '%s' instead of requested '%s' — "
@@ -457,7 +667,34 @@ async def _complete_remote(
                 f"Caretaker loaded '{loaded}' instead of requested '{model}'"
             )
 
-    if _model_manager is not None:
+    if _model_manager is not None and not _llama_engine(engine):
+        # A non-llama engine serves this model: none of the llama-only mirror
+        # state describes it.  The args-file mmproj probe reads a STALE llama
+        # args file (and would veto a legitimate vision request), slot-0
+        # context save/restore is llama-server's API, and the launch signature
+        # is built from llama CLI arguments — for a pathless engine catalogue
+        # entry that is exactly the ``KeyError('path')`` this dispatch removes
+        # (measured: ``/strata/ensure`` 200, then the mirror raised, HTTP 500).
+        # The daemon's 200 plus the engine's own answer to the forwarded
+        # request are the authority; only the active-model identity is
+        # mirrored, so the gateway's routing and llama-only paths stay
+        # coherent.  The llama-side vision flag is cleared explicitly: this
+        # model name may also have a llama variant, so keeping a stale
+        # ``current_vision_enabled`` would describe a backend that is not
+        # serving the request.
+        logger.info(
+            "🔀 %s serves '%s' — no llama launch signature or slot context "
+            "to mirror",
+            route,
+            clean_log_value(model),
+        )
+        _model_manager.mark_loaded_by_caretaker(
+            model,
+            enable_vision=False,
+            context_hint=context_hint,
+            llama_launch=False,
+        )
+    elif _model_manager is not None:
         # A daemon-confirmed ``vision_enabled`` bool in the /ensure response
         # is the AUTHORITATIVE vision state whenever the daemon ships it:
         # the gateway-local args-file probe is only reliable while the
@@ -541,6 +778,7 @@ async def _remote_ensure(
     engine: str | None = None,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
+    engine_is_explicit: bool = False,
 ) -> dict:
     """POST the engine's ensure route via the injected client, recording that the
     daemon answered.
@@ -561,6 +799,7 @@ async def _remote_ensure(
             engine=engine,
             enable_vision=enable_vision,
             context_hint=context_hint,
+            engine_is_explicit=engine_is_explicit,
         )
     except CaretakerUnavailable as exc:
         if exc.status_code is not None:
@@ -579,6 +818,7 @@ async def _ensure_with_retry(
     model: str,
     *,
     engine: str | None = None,
+    engine_is_explicit: bool = False,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
 ) -> dict:
@@ -619,6 +859,7 @@ async def _ensure_with_retry(
         return await _remote_ensure(
             model,
             engine=engine,
+            engine_is_explicit=engine_is_explicit,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
@@ -639,6 +880,7 @@ async def _ensure_with_retry(
                 return await _remote_ensure(
                     model,
                     engine=engine,
+                    engine_is_explicit=engine_is_explicit,
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
@@ -692,6 +934,7 @@ async def _ensure_with_retry(
             return await _remote_ensure(
                 model,
                 engine=engine,
+                engine_is_explicit=engine_is_explicit,
                 enable_vision=enable_vision,
                 context_hint=context_hint,
             )
@@ -724,6 +967,218 @@ async def _ensure_with_retry(
                     "on the backend"
                 ) from exc2
             raise
+
+
+def _canonical_model_id(name: str) -> str:
+    """The model identity of ``name``: engine suffix stripped, alias resolved.
+
+    ONE helper, called for both sides of every identity comparison. Two copies of these
+    steps is the defect this check exists to catch, wearing a second costume: one edit
+    desynchronises the pair and the comparison silently starts comparing different things
+    (raised by the engine tuner against #208, which had exactly that duplication).
+
+    Deliberately fail-open at every step. A strip or resolve that raises must leave the raw
+    string — a raw name never accidentally equals a resolved one, and an identity check that
+    raises would fail a load that may well have succeeded.
+    """
+    stripped = name
+    try:
+        stripped, _engine = engine_routing.split_engine_suffix(
+            name, engine_routing.configured_engine_urls()
+        )
+    except Exception:  # noqa: BLE001 — a strip failure must never fail the load
+        stripped = name
+    try:
+        return _model_manager.resolve_model(stripped) if _model_manager else stripped
+    except ValueError:
+        return stripped
+
+
+async def _swap_engine(
+    model: str,
+    *,
+    engine: str | None,
+    conflict: CaretakerEngineStartConflict,
+    observed_generation: int,
+    enable_vision: bool | None,
+    context_hint: int | None,
+    engine_is_explicit: bool = False,
+) -> dict:
+    """Swap the engine to ``model``: release the warm profile, retry the ensure once.
+
+    Called ONLY from the engine surface's typed start conflict — the refusal whose
+    documented repair is caretaker's own "release, then ensure". The swap is
+    deliberately narrow and bounded:
+
+    * exactly one release and one retried ensure, never a retry loop: a second
+      conflict means something else owns the engine now, and repeating the pair
+      would let one request unload another request's freshly started model;
+    * serialised per engine (``_swap_lock``): a concurrent request cannot release
+      twice or start two engines. A waiter whose conflict predates the END of
+      another attempt re-ensures instead of releasing, so an engine the winner is
+      serving or still starting is never unloaded — and, for the same target,
+      never loaded twice;
+    * invalidating on EVERY exit of the attempt (``try/finally``): success, typed
+      failure, an unexpected exception and cancellation all advance the
+      generation. This is what closes the race that used to leave a stale
+      conflict behind — a first request that released the engine and then failed
+      (or was cancelled) during the cold ensure no longer licenses a second
+      destructive release from a waiter that observed the same conflict;
+    * fail closed with :class:`EngineSwapError` naming the failed stage.
+
+    ``observed_generation`` is the swap generation the caller read BEFORE its
+    first ensure: an attempt that ended after that point makes the caller's
+    conflict stale. The worst case of a false "stale" verdict is a spurious typed
+    failure (the waiter re-ensures and conflicts again); the case this must never
+    allow is a release that unloads an engine another request is serving or
+    starting. `"remote"` consumers see the ordinary success path afterwards (the
+    caller runs :func:`_complete_remote` on the returned result), so identity and
+    vision validation are not duplicated here.
+
+    The retried ensure is a COLD start (the engine was just released), so it is
+    measured against the ACTIVATION deadline (``caretaker.
+    activation_deadline_seconds``, #192) and not against the 5 s control timeout:
+    caretaker holds the call open until the engine is ready, and a cold profile
+    takes 50-64 s on this host. A retry that still outlives the deadline fails
+    closed with ``stage="ensure"`` — never a success claim the gateway cannot
+    verify — and the caller raises :class:`ModelActivationTimeout` with the
+    measured wait. The daemon's own start keeps running server-side, so the next
+    ensure finds the requested model warm and adopts it (this exit advances the
+    generation like any other, so a waiter that observed the same conflict
+    re-ensures instead of releasing the start in flight).
+    """
+    key = _swap_key(engine)
+    engine_label = clean_log_value(key)
+    model_label = clean_log_value(model)
+    async with _swap_lock(engine):
+        if _swap_generations.get(key, 0) > observed_generation:
+            # Another request's swap attempt ENDED while this one waited for the
+            # lock — it may have released and restarted the engine, or failed or
+            # been cancelled after releasing it. Either way this request's conflict
+            # is stale evidence. Re-ensure instead: releasing here could unload an
+            # engine that is serving or still starting, and for the same target it
+            # would pay a second full load for nothing.
+            logger.info(
+                "ENGINE_SWAP_JOIN engine=%s model=%s — a concurrent swap attempt "
+                "ended while this request waited for it; retrying the ensure "
+                "without a release",
+                engine_label,
+                model_label,
+            )
+            try:
+                return await _ensure_with_retry(
+                    model,
+                    engine=engine,
+                    engine_is_explicit=engine_is_explicit,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                )
+            except (CaretakerError, ModelLoadError) as exc:
+                logger.error(
+                    "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
+                    "stage=ensure error=%s",
+                    engine_label,
+                    model_label,
+                    clean_log_value(str(exc)),
+                )
+                raise _swap_failure(
+                    stage="ensure",
+                    model=model,
+                    engine=engine,
+                    released=None,
+                    cause=exc,
+                    joined=True,
+                ) from exc
+
+        # ── the attempt ──────────────────────────────────────────────
+        # EVERY exit of the attempt below invalidates the conflicts that were
+        # observed before it: success, typed failure, an unexpected exception,
+        # and cancellation.  The release is what makes a concurrent waiter's
+        # conflict stale — once it has been issued, the engine is stopping or
+        # restarting, so "the engine is warm with another profile" no longer
+        # describes the engine that waiter would act on.
+        #
+        # The failure and cancellation exits need this just as much as the
+        # success exit (the founding bug: A released, its cold ensure timed out
+        # while the daemon kept starting the model, and B — whose conflict was
+        # observed before A's attempt — treated that conflict as current and
+        # issued a SECOND destructive release against the start in flight).
+        # A cancelled attempt is the same gap: the release may already have
+        # reached the daemon, and nothing came back to prove what state the
+        # engine ended in.
+        #
+        # ``try/finally`` rather than ``except`` clauses because this must also
+        # cover ``asyncio.CancelledError`` (a BaseException, so no exception
+        # list catches it) with ONE bookkeeping path instead of one per exit.
+        # It sits INSIDE the lock so the counter advances before a waiter can
+        # acquire the lock and read it; a context manager would work too and
+        # save nothing here — the increment is a single statement whose
+        # relationship to the exits is clearer in place.
+        try:
+            # The release: caretaker's documented repair, and the only
+            # destructive call in this module's request path.
+            try:
+                released_body = await _caretaker_client.release(engine)
+            except CaretakerError as exc:
+                logger.error(
+                    "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
+                    "stage=release error=%s",
+                    engine_label,
+                    model_label,
+                    clean_log_value(str(exc)),
+                )
+                raise _swap_failure(
+                    stage="release",
+                    model=model,
+                    engine=engine,
+                    released=None,
+                    cause=exc,
+                ) from exc
+            released = _released_model_name(released_body)
+            released_label = (
+                clean_log_value(released) if released is not None else "unknown"
+            )
+
+            # ONE retry. A conflict here means something else owns the engine
+            # again; a loop would unload whatever that is on every iteration.
+            try:
+                result = await _ensure_with_retry(
+                    model,
+                    engine=engine,
+                    engine_is_explicit=engine_is_explicit,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                )
+            except (CaretakerError, ModelLoadError) as exc:
+                logger.error(
+                    "ENGINE_SWAP_FAILED engine=%s released=%s started=%s "
+                    "stage=ensure error=%s",
+                    engine_label,
+                    released_label,
+                    model_label,
+                    clean_log_value(str(exc)),
+                )
+                raise _swap_failure(
+                    stage="ensure",
+                    model=model,
+                    engine=engine,
+                    released=released,
+                    cause=exc,
+                ) from exc
+
+            logger.info(
+                "ENGINE_SWAP engine=%s released=%s started=%s trigger=%s",
+                engine_label,
+                released_label,
+                model_label,
+                clean_log_value(conflict.code),
+            )
+            return result
+        finally:
+            # Advance the generation on the way out, whatever the exit was:
+            # a conflict observed before this attempt must never license a
+            # second release against the engine this attempt touched.
+            _swap_generations[key] = _swap_generations.get(key, 0) + 1
 
 
 async def verify_requested_model_served(model: str) -> str | None:
@@ -777,6 +1232,7 @@ async def ensure_backend(
     *,
     model: str,
     engine: str | None = None,
+    engine_is_explicit: bool = False,
     enable_vision: bool | None = None,
     context_hint: int | None = None,
     local_fallback: Callable[[], Awaitable[None]],
@@ -798,20 +1254,59 @@ async def ensure_backend(
     ``default_engine``); callers that only know a model name omit it and the
     catalogue default is resolved here, never a second parse of the id.
 
+    Engine dispatch: llama (or ``None``) keeps the local lifecycle as the
+    fallback when the daemon is absent or unreachable.  Every other engine has
+    NO local lifecycle in Guardian — caretaker owns it exclusively — so a
+    successful remote ensure mirrors only the active-model identity (no llama
+    launch signature, no slot-0 context restore), and a daemon that cannot
+    activate the model fails closed with a typed error naming the route,
+    instead of building llama arguments for an engine-owned catalogue entry.
+
     ``client_id`` is optional defense-in-depth: the request-hotpath switch
     sites already gate on ``is_switch_allowed(client_id)`` before calling
     this (routing.py / ollama.py), but the switch sites also pass their
     client id through so a future un-gated call site cannot trigger a remote
     switch for an allowlist-excluded client.  Reload sites (same-model
     reload) deliberately omit it — they are not switches.
-    """
-    if _caretaker_client is None:
-        await local_fallback()
-        return "local"
 
+    An engine surface that is warm with another profile is the one refusal this
+    function acts on: its typed start conflict is answered with a bounded swap
+    (:func:`_swap_engine` — release, then ONE retried ensure) whose result goes
+    through the same :func:`_complete_remote` validation as a normal ensure.
+    Every other rejection keeps the typed, non-destructive behaviour below, so an
+    unrelated 4xx/5xx can never unload a warm engine.
+
+    The whole activation attempt — the ensure and that swap — runs under ONE
+    deadline (``caretaker.activation_deadline_seconds``, #192), because both are
+    the same request waiting for the same engine to become ready.  A cold start
+    is a known, bounded operation (50-64 s measured here) and the request WAITS
+    for it instead of being failed fast and retried by the client; when the
+    deadline passes the raise is :class:`ModelActivationTimeout`, which names the
+    elapsed seconds.  Concurrent requests for one target do not each start an
+    activation: the caller holds its model-switch lock and re-reads the current
+    model under it, so a waiter finds nothing to do once the winner stamped the
+    loaded model.
+    """
     if engine is None:
         engine = _activation_engine(model)
     route = engine_routing.caretaker_ensure_path(engine)
+
+    if _caretaker_client is None:
+        if not _llama_engine(engine):
+            # No caretaker to drive the engine, and Guardian has no local
+            # lifecycle for anything but llama.  Refuse BEFORE calling
+            # local_fallback: building llama args for an engine-owned model
+            # raised KeyError('path') in the request hotpath (HTTP 500), and
+            # running a llama launch for it would start the wrong backend
+            # instead of the engine the caller asked for.
+            raise ModelLoadError(
+                f"Model '{model}' is served by engine '{engine}' ({route}); "
+                "Guardian runs no local lifecycle for that engine and no "
+                "caretaker control client is configured, so it cannot be "
+                "activated here"
+            )
+        await local_fallback()
+        return "local"
 
     if (
         client_id is not None
@@ -857,14 +1352,93 @@ async def ensure_backend(
             )
         await _model_manager.save_current_context()
 
+    # Read the swap-generation BEFORE the ensure. It is the fail-SAFE side of the
+    # staleness test in _swap_engine: a conflict is treated as stale when a swap
+    # ATTEMPT ended after this point (success or not — a failed or cancelled
+    # attempt may already have released the engine), so the worst case is a
+    # spurious typed failure — never a release that unloads an engine another
+    # request is serving or starting.
+    swap_observed_generation = _swap_generations.get(_swap_key(engine), 0)
+
+    async def _activate() -> dict:
+        """One activation attempt: the ensure, and the swap a conflict licenses.
+
+        Both halves are inside the deadline because both are the same request
+        waiting for the same engine to become ready — a swap's retried ensure is
+        a COLD start (the engine was just released) and must be covered by the
+        activation budget, not by the control timeout.
+        """
+        try:
+            return await _ensure_with_retry(
+                model,
+                engine=engine,
+                engine_is_explicit=engine_is_explicit,
+                enable_vision=enable_vision,
+                context_hint=context_hint,
+            )
+        except CaretakerEngineStartConflict as conflict:
+            # The engine surface's own refusal ("release, then ensure"). This is
+            # the ONLY rejection that may unload the engine: it says the model is
+            # right and the warm profile is the obstacle. Everything else stays
+            # typed.
+            return await _swap_engine(
+                model,
+                engine=engine,
+                conflict=conflict,
+                observed_generation=swap_observed_generation,
+                enable_vision=enable_vision,
+                context_hint=context_hint,
+                engine_is_explicit=engine_is_explicit,
+            )
+
+    # The activation deadline (#192).  A cold start is a known, bounded operation
+    # — caretaker holds the ensure request open until the engine is ready, so its
+    # response time IS the cold-start duration (measured here: 50 s loop profile,
+    # ~64 s MTP profile).  Bounding that by the 5 s control timeout made every
+    # cold start a transport timeout the gateway reported as a 503, which the
+    # client could only get past by retrying until the engine happened to be warm.
+    #
+    # Holding the request is the fix, and this is the bound on it: the wait is
+    # one deadline, never a client-visible retry loop.  A typed refusal (crash,
+    # VRAM limit, start conflict, wrong engine) still raises immediately and is
+    # NOT retried until the deadline — only the wait itself is bounded, because
+    # `wait_for` re-raises whatever the attempt raised.
+    deadline_seconds = activation_deadline_seconds()
+    activation_started = time.monotonic()
     try:
-        result = await _ensure_with_retry(
-            model,
-            engine=engine,
-            enable_vision=enable_vision,
-            context_hint=context_hint,
+        result = await asyncio.wait_for(_activate(), timeout=deadline_seconds)
+    except TimeoutError:
+        elapsed_seconds = time.monotonic() - activation_started
+        logger.error(
+            "ACTIVATION_DEADLINE_EXCEEDED engine=%s model=%s route=%s "
+            "deadline=%.1fs elapsed=%.1fs — the engine did not become ready in time",
+            clean_log_value(_swap_key(engine)),
+            clean_log_value(model),
+            route,
+            deadline_seconds,
+            elapsed_seconds,
         )
+        raise ModelActivationTimeout(
+            model=model,
+            engine=engine,
+            route=route,
+            deadline_seconds=deadline_seconds,
+            elapsed_seconds=elapsed_seconds,
+        ) from None
     except CaretakerUnavailable as exc:
+        if not _llama_engine(engine):
+            # A non-llama engine has no local lifecycle at all, so the
+            # transport-failure decision tree below — adopt a surviving llama
+            # backend, poll for a load, run local_fallback — describes a
+            # backend that cannot serve this model.  Fail closed, typed, and
+            # naming the control surface: never unload or spawn anything, and
+            # never fall into the local llama path that raised KeyError('path').
+            status = f" (status {exc.status_code})" if exc.status_code is not None else ""
+            raise ModelLoadError(
+                f"Caretaker control surface {route} failed{status} for engine "
+                f"'{engine}'; Guardian has no local lifecycle for that engine, "
+                f"so '{model}' cannot be activated from here"
+            ) from exc
         # CaretakerUnavailable covers transport/timeout failures AND unexpected
         # HTTP statuses.  A status_code means the daemon IS alive but rejected
         # the gateway (e.g. 401/403 after a key rotation, or the 409 a model

@@ -29,6 +29,8 @@ from app.proxy import auth, metrics, scopes, server
 # ── Key fixtures ───────────────────────────────────────────────────────
 
 CLIENT_TOKEN = "client_0000000000000000000000000000c1"
+MONITOR_TOKEN = "monitor-token-notices-read"
+CLIENT_MONITOR_TOKEN = "monitor-token-client"
 OPERATOR_TOKEN = "operator_00000000000000000000000000c2"
 ADMIN_TOKEN = "admin_00000000000000000000000000000c3"
 CAPTURE_TOKEN = "capture_000000000000000000000000000c4"
@@ -57,6 +59,16 @@ KEYS: dict[str, dict] = {
         "name": "capture-exporter",
         "created_at": 4,
         "metadata": {"scopes": ["capture-export"]},
+    },
+    MONITOR_TOKEN: {
+        "name": "engine-monitor",
+        "created_at": 8,
+        "metadata": {"scopes": ["notices-read"]},
+    },
+    CLIENT_MONITOR_TOKEN: {
+        "name": "engine-monitor-with-inference",
+        "created_at": 9,
+        "metadata": {"scopes": ["client", "notices-read"]},
     },
     LEGACY_TOKEN: {"name": "legacy-unscoped", "created_at": 5, "metadata": {}},
     TYPO_TOKEN: {
@@ -216,7 +228,7 @@ def _assert_scope_denial(response, required: str) -> dict:
 
 class TestRouteDeclaration:
     def test_head_folds_into_get(self):
-        assert scopes.required_scope_for("HEAD", "/api/keys") is scopes.Scope.ADMIN
+        assert scopes.required_scope_for("HEAD", "/api/keys") is scopes.Scope.OPERATOR
         assert scopes.required_scope_for("post", "/admin/load") is scopes.Scope.OPERATOR
 
     def test_undeclared_route_has_no_scope(self):
@@ -254,7 +266,7 @@ class TestExplicitScopes:
         assert _call(proxy_client, "post", "/admin/unload", None, token=OPERATOR_TOKEN).status_code == 200
         assert _call(proxy_client, "get", "/v1/queue/status", token=OPERATOR_TOKEN).status_code == 200
 
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=OPERATOR_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/status", token=OPERATOR_TOKEN), "admin")
         _assert_scope_denial(
             _call(proxy_client, "post", "/api/config/reload", token=OPERATOR_TOKEN), "admin"
         )
@@ -272,16 +284,17 @@ class TestExplicitScopes:
         assert _call(proxy_client, "get", "/api/capture/status", token=CAPTURE_TOKEN).status_code == 200
         assert _call(proxy_client, "post", "/api/capture/rotate", token=CAPTURE_TOKEN).status_code == 200
 
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=CAPTURE_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=CAPTURE_TOKEN), "operator")
         _assert_scope_denial(
             _call(proxy_client, "get", "/v1/queue/status", token=CAPTURE_TOKEN), "client"
         )
 
-    def test_dashboard_surface_requires_admin(self, keys_file):
+    def test_dashboard_surface_read_route_requires_operator(self, keys_file):
         from app import main as dashboard_module
 
         dashboard = TestClient(dashboard_module.app)
-        _assert_scope_denial(_call(dashboard, "get", "/api/keys"), "admin")
+        _assert_scope_denial(_call(dashboard, "get", "/api/keys"), "operator")
+        assert _call(dashboard, "get", "/api/keys", token=OPERATOR_TOKEN).status_code == 200
         assert _call(dashboard, "get", "/api/keys", token=ADMIN_TOKEN).status_code == 200
 
     def test_listed_keys_expose_their_scope_state(self, proxy_client):
@@ -293,6 +306,7 @@ class TestExplicitScopes:
             "admin",
             "capture-export",
             "client",
+            "notices-read",
             "operator",
         ]
         assert by_name["legacy-unscoped"]["scopes"] is None
@@ -355,7 +369,7 @@ class TestGraceWindow:
         self, proxy_client, deadline, caplog
     ):
         deadline(FUTURE)
-        before = metrics.SCOPE_GRACE_CALLS.labels(scope="admin", route="GET /api/keys")._value.get()
+        before = metrics.SCOPE_GRACE_CALLS.labels(scope="operator", route="GET /api/keys")._value.get()
         with caplog.at_level(logging.WARNING, logger="Auth"):
             response = _call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN)
         assert response.status_code == 200
@@ -366,15 +380,15 @@ class TestGraceWindow:
         assert event["event"] == "scope_grace"
         assert event["key"] == "legacy-unscoped"
         assert event["route"] == "GET /api/keys"
-        assert event["missing_scope"] == "admin"
+        assert event["missing_scope"] == "operator"
 
-        after = metrics.SCOPE_GRACE_CALLS.labels(scope="admin", route="GET /api/keys")._value.get()
+        after = metrics.SCOPE_GRACE_CALLS.labels(scope="operator", route="GET /api/keys")._value.get()
         assert after == before + 1
 
     def test_unscoped_key_is_denied_after_the_deadline(self, proxy_client, deadline):
         deadline(PAST)
         detail = _assert_scope_denial(
-            _call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "admin"
+            _call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "operator"
         )
         assert detail["granted_scopes"] == ["client"]
 
@@ -385,7 +399,7 @@ class TestGraceWindow:
 
     def test_explicit_client_key_is_denied_inside_the_window(self, proxy_client, deadline):
         deadline(FUTURE)
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=CLIENT_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=CLIENT_TOKEN), "operator")
 
     def test_explicit_admin_key_works_after_the_window(self, proxy_client, deadline):
         deadline(PAST)
@@ -395,7 +409,7 @@ class TestGraceWindow:
         self, proxy_client, deadline
     ):
         deadline(PAST)
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "operator")
         deadline(FUTURE)
         assert _call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN).status_code == 200
 
@@ -405,18 +419,18 @@ class TestGraceWindow:
 
 class TestFailClosed:
     def test_unknown_scope_token_denies_privilege_but_keeps_inference(self, proxy_client):
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=TYPO_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=TYPO_TOKEN), "operator")
         assert _call(proxy_client, "get", "/v1/queue/status", token=TYPO_TOKEN).status_code == 200
 
     def test_malformed_scope_declaration_denies_privilege(self, proxy_client):
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=MALFORMED_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=MALFORMED_TOKEN), "operator")
         assert (
             _call(proxy_client, "get", "/v1/queue/status", token=MALFORMED_TOKEN).status_code == 200
         )
 
     def test_malformed_timestamp_enforces_immediately(self, proxy_client, deadline):
         deadline("not-an-iso-timestamp")
-        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "admin")
+        _assert_scope_denial(_call(proxy_client, "get", "/api/keys", token=LEGACY_TOKEN), "operator")
         assert _call(proxy_client, "get", "/v1/queue/status", token=LEGACY_TOKEN).status_code == 200
 
     def test_absent_auth_section_uses_the_shipped_deadline(self, proxy_client, deadline, caplog):
@@ -495,7 +509,7 @@ class TestFailClosed:
         auth._API_KEYS_CACHE.clear()
 
         _assert_scope_denial(
-            _call(proxy_client, "get", "/api/keys", token="null_key"), "admin"
+            _call(proxy_client, "get", "/api/keys", token="null_key"), "operator"
         )
         assert _call(proxy_client, "get", "/v1/queue/status", token="null_key").status_code == 200
 
@@ -642,3 +656,66 @@ class TestMalformedVersusAbsentDeadline:
         parsed = scopes.configured_enforced_after()
         assert parsed is not None
         assert parsed.isoformat().startswith("2026-11-11")
+
+
+class TestNoticesReadScope:
+    """A monitoring key reads the routing notices and nothing else.
+
+    Requested by the consumer that runs the nightly bare-id check (2026-12-10): it must be
+    able to tell "engine deliberately held" from "caretaker broken", without being handed a
+    key that can also run inference, drive lifecycle or mint credentials.
+    """
+
+    @staticmethod
+    def _stub_notices(monkeypatch):
+        async def _fake(client_id, *, limit=50):
+            return {"count": 0, "notices": [], "limit": limit}
+
+        monkeypatch.setattr(server._admin_api, "engine_notices", _fake)
+
+    def test_a_monitor_key_reads_the_notices(self, proxy_client, monkeypatch):
+        self._stub_notices(monkeypatch)
+
+        response = _call(proxy_client, "get", "/api/engine-notices", token=MONITOR_TOKEN)
+
+        assert response.status_code == 200
+
+    def test_a_monitor_key_does_not_gain_inference(self, proxy_client, monkeypatch):
+        """`notices-read` must not imply `client` — the point of an orthogonal class."""
+        self._stub_notices(monkeypatch)
+
+        response = _call(
+            proxy_client, "get", "/api/engine-notices", token=MONITOR_TOKEN
+        )
+        assert response.status_code == 200
+
+        inference = proxy_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {MONITOR_TOKEN}"},
+            json={"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert inference.status_code == 403
+        assert inference.json()["detail"]["type"] == "insufficient_scope"
+
+    def test_a_plain_client_is_told_exactly_what_it_lacks(self, proxy_client):
+        response = _call(proxy_client, "get", "/api/engine-notices", token=CLIENT_TOKEN)
+
+        assert response.status_code == 403
+        detail = response.json()["detail"]
+        assert detail["required_scope"] == "notices-read"
+        assert detail["granted_scopes"] == ["client"]
+
+    def test_admin_keeps_access_through_the_implication_chain(self, proxy_client, monkeypatch):
+        self._stub_notices(monkeypatch)
+
+        response = _call(proxy_client, "get", "/api/engine-notices", token=ADMIN_TOKEN)
+
+        assert response.status_code == 200
+
+    def test_the_class_grants_only_the_read_surface(self, proxy_client, monkeypatch):
+        """The notices route is the whole grant: the admin API stays closed."""
+        self._stub_notices(monkeypatch)
+
+        for path in ("/api/keys", "/api/status"):
+            response = _call(proxy_client, "get", path, token=MONITOR_TOKEN)
+            assert response.status_code == 403, path

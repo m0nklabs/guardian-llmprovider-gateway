@@ -220,6 +220,17 @@ class ModelRegistry:
         self.models = self._load_config()
         self._sync_vision_capabilities()
 
+    def refresh_models(self) -> None:
+        """Re-read the catalogue NOW instead of on the next accessor call.
+
+        Every accessor refreshes lazily against the file's mtime, so `self.models` can lag
+        the file by one operation. A caller that has to compare "before" against "after"
+        around a hot reload cannot rely on that: reading the same stale dict twice yields
+        no difference at all (measured 2026-12-10 18:02Z on production — a `default_engine`
+        flip was applied, routed, and left no notice for exactly this reason).
+        """
+        self._refresh_model_registry()
+
     def _load_aliases(self) -> dict[str, str]:
         """Load model aliases from models.yaml aliases section."""
         try:

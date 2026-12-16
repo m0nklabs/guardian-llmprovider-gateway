@@ -41,6 +41,12 @@ class Scope(str, Enum):
     OPERATOR = "operator"
     ADMIN = "admin"
     CAPTURE_EXPORT = "capture-export"
+    #: Read the engine-routing notice record and nothing else. Orthogonal on purpose:
+    #: it does NOT imply ``client`` and is not implied by ``operator``, so a monitoring
+    #: credential can be given exactly this surface without gaining inference, lifecycle
+    #: control or the key store. Same shape as ``capture-export``, which exists for the
+    #: same reason: a purpose-specific reader that must not become a general client.
+    NOTICES_READ = "notices-read"
 
 
 #: Implied grants. ``admin`` is the superuser class and implies every other
@@ -49,10 +55,17 @@ class Scope(str, Enum):
 #: does NOT imply ``client``: an export-only tool must not run inference.
 IMPLIED_SCOPES: Mapping[Scope, frozenset[Scope]] = {
     Scope.ADMIN: frozenset(
-        {Scope.ADMIN, Scope.OPERATOR, Scope.CLIENT, Scope.CAPTURE_EXPORT}
+        {
+            Scope.ADMIN,
+            Scope.OPERATOR,
+            Scope.CLIENT,
+            Scope.CAPTURE_EXPORT,
+            Scope.NOTICES_READ,
+        }
     ),
     Scope.OPERATOR: frozenset({Scope.OPERATOR, Scope.CLIENT}),
     Scope.CAPTURE_EXPORT: frozenset({Scope.CAPTURE_EXPORT}),
+    Scope.NOTICES_READ: frozenset({Scope.NOTICES_READ}),
     Scope.CLIENT: frozenset({Scope.CLIENT}),
     Scope.PUBLIC: frozenset({Scope.PUBLIC}),
 }
@@ -62,7 +75,13 @@ ALL_KEY_SCOPES: frozenset[Scope] = IMPLIED_SCOPES[Scope.ADMIN]
 
 #: Scope strings accepted in ``metadata.scopes``.
 GRANTABLE_SCOPES: frozenset[Scope] = frozenset(
-    {Scope.CLIENT, Scope.OPERATOR, Scope.ADMIN, Scope.CAPTURE_EXPORT}
+    {
+        Scope.CLIENT,
+        Scope.OPERATOR,
+        Scope.ADMIN,
+        Scope.CAPTURE_EXPORT,
+        Scope.NOTICES_READ,
+    }
 )
 
 #: Scope string -> enum, for parsing ``metadata.scopes``.
@@ -120,12 +139,19 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     ("POST", "/admin/load"): Scope.OPERATOR,
     ("POST", "/admin/unload"): Scope.OPERATOR,
     # Key store, runtime configuration and shared/control state.
-    ("GET", "/api/keys"): Scope.ADMIN,
+    #
+    # The dashboard's read-only data is `operator`: `GET /api/keys` reports
+    # fingerprints, names and scope state, never tokens (see
+    # docs/decisions/G1-01-privilege-scopes.md), and `GET /api/cloud/catalog`
+    # reports reachable models. Their mutating siblings below stay `admin`:
+    # minting a key or refreshing a catalog is a control-plane act.
+    ("GET", "/api/keys"): Scope.OPERATOR,
     ("POST", "/api/keys"): Scope.ADMIN,
+    ("GET", "/api/engine-notices"): Scope.NOTICES_READ,
     ("POST", "/api/config/reload"): Scope.ADMIN,
     ("GET", "/api/cloud/ratelimit-stats"): Scope.ADMIN,
     ("GET", "/api/cloud/providers"): Scope.ADMIN,
-    ("GET", "/api/cloud/catalog"): Scope.ADMIN,
+    ("GET", "/api/cloud/catalog"): Scope.OPERATOR,
     ("POST", "/api/cloud/catalog/refresh"): Scope.ADMIN,
     ("GET", "/api/cloud/models"): Scope.ADMIN,
     ("GET", "/api/crashes"): Scope.ADMIN,
@@ -149,8 +175,10 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     ("MOUNT", "/static"): Scope.PUBLIC,
     ("GET", "/"): Scope.PUBLIC,
     ("GET", "/favicon.ico"): Scope.PUBLIC,
-    ("GET", "/api/stats"): Scope.ADMIN,
-    ("GET", "/api/benchmark"): Scope.ADMIN,
+    # Read-only dashboard data an `operator`-scoped monitoring credential renders;
+    # the benchmark controls below are mutating and stay `admin`.
+    ("GET", "/api/stats"): Scope.OPERATOR,
+    ("GET", "/api/benchmark"): Scope.OPERATOR,
     ("POST", "/api/benchmark/start"): Scope.ADMIN,
     ("POST", "/api/benchmark/stop"): Scope.ADMIN,
 }

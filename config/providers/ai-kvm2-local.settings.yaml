@@ -6,6 +6,14 @@
 # do not re-add copies here, edit the caretaker file instead.
 enabled: true
 base_url: http://127.0.0.1:11440/v1
+# Per-engine API bases for the ``<model>@<engine>`` suffix surface. An engine is
+# routable only when it appears here; the bare name keeps resolving through the
+# caretaker's ``default_engine``, so adding one here advertises an extra address
+# without migrating any existing client.
+engine_urls:
+  llama: http://127.0.0.1:11440/v1
+  strata: http://127.0.0.1:11460/v1
+  basalt: http://127.0.0.1:11470/v1
 management_url: http://127.0.0.1:11441
 management_key: ${CARETAKER_KEY}
 tts_url: http://127.0.0.1:11450

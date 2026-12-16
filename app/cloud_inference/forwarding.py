@@ -41,7 +41,8 @@ from app.gateway.queue_helpers import (
     stop_background_task,
     watch_client_disconnect,
 )
-from app.gateway.streaming import StreamProgressWatchdog
+from app.gateway.streaming import StreamProgressWatchdog, extract_assistant_delta_text
+from app.gateway.usage import OwnedStreamingResponse
 from app.log_safety import clean_log_value
 from app.proxy.providers import ProviderRegistry, _expand_env
 from app.sse import sse_data_payload
@@ -401,6 +402,37 @@ def _extract_cloud_usage_mirror(payload: Any) -> dict[str, Any]:
     if reported_model is not None:
         mirror["upstream_model"] = reported_model
     return mirror
+
+
+def _live_output_chars_delta(payload: object) -> int:
+    """Return the assistant-text characters carried by one parsed SSE payload.
+
+    Covers the three SSE envelopes the cloud streaming paths emit: an OpenAI
+    chat chunk (pass-through), an Anthropic ``content_block_delta`` and a
+    Responses text/reasoning delta (both translated). Only text the client
+    receives as assistant output counts — control events, usage reports and
+    tool-call argument fragments do not, matching the local path, which counts
+    ``content``/``reasoning_content`` deltas through
+    :func:`app.gateway.streaming.extract_assistant_delta_text`.
+    """
+    if not isinstance(payload, dict):
+        return 0
+    delta = payload.get("delta")
+    if isinstance(delta, str):
+        # Responses: response.output_text.delta / response.reasoning_text.delta.
+        return len(delta)
+    if isinstance(delta, dict):
+        # Anthropic: content_block_delta carries text_delta/thinking_delta;
+        # signature_delta/input_json_delta carry no assistant text.
+        text = delta.get("text") or delta.get("thinking")
+        if isinstance(text, str) and text:
+            return len(text)
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        choice_delta = choices[0].get("delta")
+        if isinstance(choice_delta, dict):
+            return len(extract_assistant_delta_text(choice_delta))
+    return 0
 
 
 def _sse_data_payload(line: str) -> str | None:
@@ -1367,8 +1399,11 @@ async def forward_to_cloud_provider(
                     response_model_name,
                     request_stop_sequences=json_body.get("stop_sequences") if needs_translation else None,
                 ):
-                    # Extract usage from the translated events
-                    if "message_delta" in event_line:
+                    # Extract usage from the translated events, plus the text
+                    # characters the client actually receives (the live rate's
+                    # only honest input until a usage chunk lands).
+                    output_chars_delta = 0
+                    if "message_delta" in event_line or "content_block_delta" in event_line:
                         try:
                             # Parse the data line to get output_tokens
                             for part in event_line.split("\n"):
@@ -1381,6 +1416,7 @@ async def forward_to_cloud_provider(
                                                 data.get("usage", {}).get("output_tokens", 0)
                                             ),
                                         )
+                                    output_chars_delta += _live_output_chars_delta(data)
                         except (json.JSONDecodeError, TypeError):
                             pass
                     # ── Capture: feed every translated data: line to assembler ──
@@ -1394,6 +1430,9 @@ async def forward_to_cloud_provider(
                     encoded_line = event_line.encode("utf-8")
                     _update_live_request_usage(
                         request,
+                        prompt_tokens=usage_totals["prompt_tokens"],
+                        completion_tokens=usage_totals["completion_tokens"],
+                        output_chars_delta=output_chars_delta,
                         response_bytes_delta=len(encoded_line),
                     )
                     yield encoded_line
@@ -1411,8 +1450,13 @@ async def forward_to_cloud_provider(
                 ):
                     # Extract usage from the terminal event (response.completed
                     # or response.incomplete — both carry the full response
-                    # object including usage).
-                    if any(name in event_line for name in _TERMINAL_RESPONSE_EVENTS):
+                    # object including usage), and text characters from the
+                    # per-delta events.
+                    output_chars_delta = 0
+                    if any(name in event_line for name in _TERMINAL_RESPONSE_EVENTS) or (
+                        "response.output_text.delta" in event_line
+                        or "response.reasoning_text.delta" in event_line
+                    ):
                         try:
                             for part in event_line.split("\n"):
                                 if part.startswith("data: "):
@@ -1427,6 +1471,7 @@ async def forward_to_cloud_provider(
                                             usage_totals["completion_tokens"],
                                             _coerce_usage_int(resp_usage.get("output_tokens", 0)),
                                         )
+                                    output_chars_delta += _live_output_chars_delta(data)
                         except (json.JSONDecodeError, TypeError):
                             pass
                     # ── Capture: feed every translated data: line to assembler ──
@@ -1440,12 +1485,16 @@ async def forward_to_cloud_provider(
                     encoded_line = event_line.encode("utf-8")
                     _update_live_request_usage(
                         request,
+                        prompt_tokens=usage_totals["prompt_tokens"],
+                        completion_tokens=usage_totals["completion_tokens"],
+                        output_chars_delta=output_chars_delta,
                         response_bytes_delta=len(encoded_line),
                     )
                     yield encoded_line
             else:
                 # ── Pass-through (no translation needed) ──────────
                 async for line in _read_sse_lines():
+                    output_chars_delta = 0
                     if line.startswith("data: "):
                         try:
                             data = json.loads(line[6:])
@@ -1473,11 +1522,15 @@ async def forward_to_cloud_provider(
                                         usage.get("completion_tokens", usage.get("output_tokens", 0))
                                     ),
                                 )
+                            output_chars_delta = _live_output_chars_delta(data)
                         except (TypeError, ValueError, json.JSONDecodeError):
                             pass
                     encoded_line = (line + "\n").encode("utf-8")
                     _update_live_request_usage(
                         request,
+                        prompt_tokens=usage_totals["prompt_tokens"],
+                        completion_tokens=usage_totals["completion_tokens"],
+                        output_chars_delta=output_chars_delta,
                         response_bytes_delta=len(encoded_line),
                     )
                     # ── Capture: feed raw SSE line to assembler (fail-open) ──
@@ -1489,9 +1542,20 @@ async def forward_to_cloud_provider(
                     yield encoded_line
         except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
             _cloud_stream_cancelled = True
+        except GeneratorExit:
+            # Closed by the response owner (the client stopped reading) rather
+            # than finished: the same exit the local streaming path records as
+            # cancelled. Upstream's status would call this a success.
+            _cloud_stream_cancelled = True
+            raise
         finally:
-            await resp.aclose()
-            await stream_response_client.aclose()
+            # ── Bookkeeping first, awaits after ──────────────────────
+            # This is the only place a cloud stream folds its counters and
+            # finishes its live row (guardian#200). It can run while the
+            # request is being cancelled — a client disconnect, or the
+            # generator closed while parked on a ``yield`` — and a re-entrant
+            # CancelledError can be raised at ANY await. Everything that must
+            # hold afterwards is therefore finished before the first await.
             _record_request_token_usage(
                 client_id,
                 f"/v1/{path}",
@@ -1502,8 +1566,12 @@ async def forward_to_cloud_provider(
             )
             _finish_live_request_usage(
                 request,
-                status_code=resp.status_code,
+                status_code=499 if _cloud_stream_cancelled else resp.status_code,
             )
+            with suppress(asyncio.CancelledError, Exception):
+                await resp.aclose()
+            with suppress(asyncio.CancelledError, Exception):
+                await stream_response_client.aclose()
             # ── Capture: request_completed or request_cancelled (streaming, cloud) ──
             if capture_ctx is not None:
                 if _cloud_stream_cancelled:
@@ -1592,12 +1660,29 @@ async def forward_to_cloud_provider(
                         duration_ms=(time.monotonic() - cloud_capture_start_time) * 1000 if cloud_capture_start_time else None,
                     )
 
-    return StreamingResponse(
-        cloud_stream(),
-        status_code=resp.status_code,
-        media_type="text/event-stream",
-        headers={
-            **_sanitize_proxied_response_headers(resp.headers),
-            **debug_headers,
-        },
+    async def _release_cloud_stream_ownership(status_code: int) -> None:
+        """Finish the row and close the upstream legs of an abandoned body.
+
+        The generator's ``finally`` is the normal path; this covers a response
+        that is closed before its first iteration, where that ``finally`` never
+        runs and the upstream stream and its client would stay open.
+        """
+        # Sync first: a re-entrant cancellation can cut the awaits below.
+        _finish_live_request_usage(request, status_code=status_code)
+        with suppress(asyncio.CancelledError, Exception):
+            await resp.aclose()
+        with suppress(asyncio.CancelledError, Exception):
+            await stream_response_client.aclose()
+
+    return OwnedStreamingResponse(
+        StreamingResponse(
+            cloud_stream(),
+            status_code=resp.status_code,
+            media_type="text/event-stream",
+            headers={
+                **_sanitize_proxied_response_headers(resp.headers),
+                **debug_headers,
+            },
+        ),
+        on_close=_release_cloud_stream_ownership,
     )

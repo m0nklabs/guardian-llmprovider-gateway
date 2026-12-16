@@ -307,12 +307,17 @@ async def create_api_key_ui(request: Request, _client_id: str = Depends(verify_a
         body.get("cloud_gateway_access"),
         source="dashboard",
     )
-    api_key = generate_api_key(
-        name,
-        metadata=grant.metadata,
-        prefix=prefix,
-        cloud_gateway_access=grant.cloud_gateway_access,
-    )
+    try:
+        api_key = generate_api_key(
+            name,
+            metadata=grant.metadata,
+            prefix=prefix,
+            cloud_gateway_access=grant.cloud_gateway_access,
+        )
+    except ValueError as exc:
+        # Same translation on the dashboard surface: an underivable prefix is a
+        # client error, not a server error (guardian#231, PR-Piet finding).
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "api_key": api_key,
         "key_fingerprint": _token_fingerprint(api_key),

@@ -20,7 +20,9 @@ from fastapi.responses import JSONResponse
 from app.capture.wal_writer import RotationStatus
 from app.destination_policy import current_policy, guarded_async_client
 from app.gateway import backend_death as _backend_death
+from app.gateway import engine_notices as _engine_notices
 from app.gateway import engine_routing as _engine_routing
+from app.gateway import model_discovery as _model_discovery
 from app.gateway.context_metadata import enrich_model_context_metadata
 from app.gateway.metadata_enrichment import attach_parity_metadata
 from app.log_safety import clean_log_value
@@ -183,12 +185,18 @@ async def create_api_key(request: Request, client_id: str) -> Any:
         body.get("cloud_gateway_access"),
         source="proxy",
     )
-    api_key = _generate_api_key(
-        name,
-        metadata=grant.metadata,
-        prefix=prefix,
-        cloud_gateway_access=grant.cloud_gateway_access,
-    )
+    try:
+        api_key = _generate_api_key(
+            name,
+            metadata=grant.metadata,
+            prefix=prefix,
+            cloud_gateway_access=grant.cloud_gateway_access,
+        )
+    except ValueError as exc:
+        # A name that cannot yield a prefix, and no explicit prefix: the caller
+        # gets a 400, not the 500 an unhandled ValueError would produce
+        # (guardian#231 — PR-Piet finding on the first head).
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info(
         "🔑 Admin '%s' generated new API key for '%s' (scopes=%s, cloud_gateway_access=%s)",
         clean_log_value(client_id),
@@ -560,7 +568,19 @@ async def get_server_status(client_id: str) -> Any:
     }
 
 
-async def reload_config(client_id: str) -> Any:
+async def engine_notices(client_id: str, *, limit: int = 50) -> Any:
+    """The recent engine-routing notices, newest last.
+
+    The file is an implementation detail of this deployment; a consumer on another host
+    should read this route instead of assuming ``data/engine-notices.jsonl`` exists at a
+    path it can see. Admin-authenticated like the reload that writes them: they name the
+    admin label and the models, which is operational detail, not public status.
+    """
+    records = _engine_notices.read_notices(limit=limit)
+    return {"count": len(records), "notices": records}
+
+
+async def reload_config(client_id: str, *, hold_until: str | None = None) -> Any:
     """Re-read settings.yaml live WITHOUT restarting.
 
     Reloads every subsystem that can safely swap config at runtime, in
@@ -585,6 +605,19 @@ async def reload_config(client_id: str) -> Any:
     reloaded: list[str] = []
     not_reloaded: list[str] = []
     errors: list[str] = []
+
+    # Engine routing baseline, read BEFORE the reload: this reload is the component that
+    # can move a bare model id to another engine, so it is also the one that has to leave
+    # a record (app/gateway/engine_notices.py). Read first — afterwards there is nothing
+    # left to compare against.
+    try:
+        hold_until = _engine_notices.normalize_hold_until(hold_until)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    engines_before = _engine_notices.snapshot_default_engines(
+        getattr(_model_manager, "models", None)
+    )
 
     # 1. config files (global.settings.yaml + providers.*) → shared CONFIG
     #    (atomic in-place swap).  The telemetry label keeps the legacy name so
@@ -677,13 +710,60 @@ async def reload_config(client_id: str) -> Any:
             errors.append(f"cloud_retry: {exc}")
             not_reloaded.append("cloud_retry")
 
+    # The catalogue file has ALREADY changed when a reload is requested, so `models` before
+    # this refresh is the state that was in effect until now — the correct "from" side. The
+    # "after" side must be read through a refresh, or it is the same stale dict and no
+    # change is ever visible (production, 2026-12-10 18:02Z).
+    engine_notices_available = True
+    refresh_catalogue = getattr(_model_manager, "refresh_models", None)
+    if callable(refresh_catalogue):
+        try:
+            refresh_catalogue()
+            reloaded.append("model_catalogue")
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(f"model_catalogue: {exc}")
+            not_reloaded.append("model_catalogue")
+            # A refresh that RAISED leaves the same stale dict a missing hook would: the
+            # comparison below would report zero while claiming it could observe.
+            engine_notices_available = False
+    else:
+        # A manager without the refresh hook cannot report a routing change: the two
+        # snapshots below would be the same stale dict and the answer would be a confident
+        # zero. `engine_notices: 0` must mean "nothing moved", never "I could not tell", so
+        # the absence is named in `not_reloaded` where a caller can see it.
+        logger.warning(
+            "ENGINE_NOTICES_UNAVAILABLE model manager offers no refresh_models(); "
+            "this reload cannot report routing changes"
+        )
+        # Its own field rather than `not_reloaded`: the catalogue WAS reloaded (the
+        # accessors do it lazily); what is missing is the ability to observe the change.
+        # Claiming "not reloaded" would be a different, false statement.
+        engine_notices_available = False
+
+    engines_after = _engine_notices.snapshot_default_engines(
+        getattr(_model_manager, "models", None)
+    )
+    engine_changes = _engine_notices.default_engine_changes(engines_before, engines_after)
+    if engine_changes:
+        # Name the model the way the CLIENT names it: the advertised id is what a consumer
+        # matches on, and deriving that from the catalogue key is our job, not theirs.
+        # Falls back to the catalogue key, which IS the advertised id for unbranded models.
+        addresses = _model_discovery.local_model_addresses()
+        for change in engine_changes:
+            change["address"] = addresses.get(change["model"], change["model"])
+    notices_written = _engine_notices.record_changes(
+        engine_changes, by=client_id, hold_until=hold_until
+    )
+
     logger.info(
-        "🔄 Config reload by admin '%s': reloaded=%s errors=%s",
-        clean_log_value(client_id), reloaded, errors or "none",
+        "🔄 Config reload by admin '%s': reloaded=%s errors=%s engine_notices=%d",
+        clean_log_value(client_id), reloaded, errors or "none", notices_written,
     )
     finalized_not_reloaded = sorted(set(not_reloaded))
     return {
         "status": "ok" if not errors and not finalized_not_reloaded else "partial",
+        "engine_notices": notices_written,
+        "engine_notices_available": engine_notices_available,
         "reloaded": reloaded,
         "not_reloaded": finalized_not_reloaded,
         "errors": errors,

@@ -324,8 +324,33 @@ class VramScheduler:
             self.condition.notify_all()
             logger.info(f"VRAM Released for {model_name}.")
 
-async def reload_backend_after_connect_error(path: str, error: Exception) -> None:
-    """Reload llama-server once after Guardian detects stale backend state."""
+def _recovery_probe_covers(engine: str | None) -> bool:
+    """Whether ``backend_health_ok()`` can speak for the engine that just failed.
+
+    That probe asks llama-server's ``server_url`` and nothing else, so it answers a
+    question about llama. For a request addressed to strata or basalt it answers a
+    *different* question — and the optimistic "became healthy, return" then suppresses
+    the ensure entirely. Measured 2026-12-12 05:18:40: four routed requests to a down
+    strata engine, zero ``/strata/ensure`` in caretaker, 502 to the client in 0.4 s,
+    because llama-server happened to be up (guardian#218).
+
+    ``None`` is the historical llama model (or an installation without engine routing),
+    which is why it keeps the probe.
+    """
+    return engine in (None, "llama")
+
+
+async def reload_backend_after_connect_error(
+    path: str, error: Exception, *, engine: str | None = None
+) -> None:
+    """Reload llama-server once after Guardian detects stale backend state.
+
+    ``engine`` is the engine the FAILED request was addressed to (its ``@engine``
+    suffix, or ``None`` when it named none). The recovery must re-activate on that
+    same engine: resolving only the catalogue default here meant a failed ``@llama``
+    request started Strata instead, and the retry then hit a port where nothing was
+    listening (measured 2026-12-10 12:05Z).
+    """
     current_model = await _model_manager.get_current_model()
     reload_model = resolve_auto_reload_model(current_model)
     logger.warning(
@@ -334,7 +359,10 @@ async def reload_backend_after_connect_error(path: str, error: Exception) -> Non
     )
 
     async with _model_switch_lock:
-        if await _model_manager.backend_health_ok():
+        # Only ask the llama probe when llama is what failed. For any other engine the
+        # ensure below is the only thing that can start it, and it is idempotent when the
+        # engine is already up — so skipping it on a healthy llama is never right.
+        if _recovery_probe_covers(engine) and await _model_manager.backend_health_ok():
             _model_manager.is_unloaded = False
             logger.info("✅ Backend became healthy before retry")
             return
@@ -356,6 +384,8 @@ async def reload_backend_after_connect_error(path: str, error: Exception) -> Non
                 owner="backend_recovery",
                 operation=lambda: _caretaker_runtime.ensure_backend(
                     model=reload_model,
+                    engine=engine,
+                    engine_is_explicit=bool(engine),
                     local_fallback=lambda: _model_manager.load(reload_model),
                 ),
                 generation=generation,
