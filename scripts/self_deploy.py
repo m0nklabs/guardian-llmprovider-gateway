@@ -1407,7 +1407,9 @@ def run_gate(
 
 def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
     """Capture the delta and return its size plus the digest of the exact diff bytes."""
-    result = git.exec("diff", "--binary", "HEAD")
+    # ``--no-textconv --no-ext-diff``: a configured converter can hide an edit
+    # (or make the patch unrestorable); the capture must be the real tree delta.
+    result = git.exec("diff", "--binary", "--no-textconv", "--no-ext-diff", "HEAD")
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit {result.returncode}"
         raise SelfDeployError(f"could not capture the local delta: {detail}")
@@ -1625,7 +1627,9 @@ def _snapshot_reset_refusal(
                 f"{unexpected_patch_size} bytes; refusing destructive recovery"
             )
 
-    diff_probe = git.exec("diff", "--binary", "HEAD")
+    diff_probe = git.exec(
+        "diff", "--binary", "--no-textconv", "--no-ext-diff", "HEAD"
+    )
     if diff_probe.returncode != 0:
         detail = diff_probe.stderr.strip() or f"exit {diff_probe.returncode}"
         return head, (

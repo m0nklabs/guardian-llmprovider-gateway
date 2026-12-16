@@ -1007,6 +1007,31 @@ def test_a_crlf_delta_is_captured_and_restored_byte_for_byte(tmp_path, capsys):
     assert b"\r\n" in pathlib.Path(record["local_delta"]["path"]).read_bytes()
 
 
+def test_a_textconv_driver_cannot_hide_a_comment_only_delta(tmp_path, capsys):
+    """A converter that strips comments must not make the rollback lose the edit."""
+    comment_delta = CONFIG_BASE + "# operator note\n"
+    deployment = make_deployment(tmp_path, delta_text=comment_delta)
+    config = deployment.work / "config" / "global.settings.yaml"
+    (deployment.work / ".gitattributes").write_text(
+        "config/global.settings.yaml diff=strip-comments\n"
+    )
+    git(
+        deployment.work,
+        "config",
+        "diff.strip-comments.textconv",
+        "sed '/^#/d'",
+    )
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert config.read_text() == comment_delta
+    record = load_state(deployment)["runs"][-1]
+    assert record["local_delta"]["bytes"] > 0
+    assert record["rollback"]["patch_applied"] is True
+
+
 def test_a_gate_failure_does_not_reset_over_an_edit_staged_during_the_gate(tmp_path, capsys):
     """The captured snapshot covers only the unstaged delta, never a later index."""
     deployment = make_deployment(tmp_path)
