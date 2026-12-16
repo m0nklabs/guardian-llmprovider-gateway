@@ -257,13 +257,13 @@ class FakeWorld:
                 return tool.CommandResult(tuple(argv), code, "", "" if code == 0 else "restart failed")
             return tool.CommandResult(tuple(argv), 0, "", "")
 
-        if any(part.endswith("pre_restart_check.py") for part in argv):
+        if any(part.endswith("pre_restart_check.py") for part in argv[:2]):
             self.gate_calls.append(argv)
             if self.after_gate is not None:
                 self.after_gate()
             return tool.CommandResult(tuple(argv), self.gate_rc, "gate output\n", "")
 
-        if any(part.endswith("verify_post_restart.py") for part in argv):
+        if any(part.endswith("verify_post_restart.py") for part in argv[:2]):
             self.health_calls.append(argv)
             code = self.health_rcs.pop(0) if self.health_rcs else 0
             document = {
@@ -1032,6 +1032,22 @@ def test_a_textconv_driver_cannot_hide_a_comment_only_delta(tmp_path, capsys):
     assert record["rollback"]["patch_applied"] is True
 
 
+def test_a_noprefix_diff_config_cannot_break_delta_restore(tmp_path, capsys):
+    """Captured paths need the ``a/``/``b/`` prefixes that ``git apply`` strips."""
+    deployment = make_deployment(tmp_path)
+    config = deployment.work / "config" / "global.settings.yaml"
+    git(deployment.work, "config", "diff.noprefix", "true")
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert config.read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["local_delta"]["bytes"] > 0
+    assert record["rollback"]["patch_applied"] is True
+
+
 def test_a_gate_failure_does_not_reset_over_an_edit_staged_during_the_gate(tmp_path, capsys):
     """The captured snapshot covers only the unstaged delta, never a later index."""
     deployment = make_deployment(tmp_path)
@@ -1229,6 +1245,33 @@ def test_schedule_failure_rolls_the_checkout_back_and_never_restarts(tmp_path, c
     record = load_state(deployment)["runs"][-1]
     assert record["status"] == "schedule_failed"
     assert world.restart_calls == []
+
+
+@pytest.mark.parametrize(
+    "removed",
+    [
+        "scripts/self_deploy.py",
+        "scripts/pre_restart_check.py",
+        "scripts/verify_post_restart.py",
+    ],
+)
+def test_refuses_a_target_that_lacks_required_tooling(tmp_path, capsys, removed):
+    """The fast-forwarded target must contain the worker, gate and verifier."""
+    deployment = make_deployment(tmp_path)
+    (deployment.seed / removed).unlink()
+    commit(deployment.seed, f"remove {removed}")
+    git(deployment.seed, "push", "origin", "main")
+    git(deployment.work, "fetch", "origin")
+    world = FakeWorld(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [deployment_tooling_missing]" in error
+    assert removed in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.gate_calls == [] and world.schedule_calls == []
 
 
 def test_a_timed_out_submission_is_uncertain_and_is_not_rolled_back(tmp_path, capsys):

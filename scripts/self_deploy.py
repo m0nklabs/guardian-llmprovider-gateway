@@ -1409,7 +1409,15 @@ def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
     """Capture the delta and return its size plus the digest of the exact diff bytes."""
     # ``--no-textconv --no-ext-diff``: a configured converter can hide an edit
     # (or make the patch unrestorable); the capture must be the real tree delta.
-    result = git.exec("diff", "--binary", "--no-textconv", "--no-ext-diff", "HEAD")
+    result = git.exec(
+        "diff",
+        "--binary",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+    )
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit {result.returncode}"
         raise SelfDeployError(f"could not capture the local delta: {detail}")
@@ -1628,7 +1636,13 @@ def _snapshot_reset_refusal(
             )
 
     diff_probe = git.exec(
-        "diff", "--binary", "--no-textconv", "--no-ext-diff", "HEAD"
+        "diff",
+        "--binary",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
     )
     if diff_probe.returncode != 0:
         detail = diff_probe.stderr.strip() or f"exit {diff_probe.returncode}"
@@ -1907,6 +1921,20 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 "deployment_tooling_missing",
                 f"the deployed tree lacks {plan.gate_script.name} or {plan.verifier.name}; "
                 "this is not a tree this tool can verify",
+            )
+        target_missing: list[str] = []
+        target_git = Git(repo, run)
+        for required in (plan.script, plan.gate_script, plan.verifier):
+            relative = required.relative_to(repo).as_posix()
+            if target_git.exec("cat-file", "-e", f"{plan.target}:{relative}").returncode != 0:
+                target_missing.append(relative)
+        if target_missing:
+            raise Refusal(
+                "deployment_tooling_missing",
+                f"target {plan.target[:12]} does not contain {', '.join(target_missing)}; "
+                "the timer would launch a missing worker or verifier, so nothing was "
+                "fast-forwarded",
+                {"missing": target_missing, "target": plan.target},
             )
 
         print("Plan (nothing has changed yet):")
