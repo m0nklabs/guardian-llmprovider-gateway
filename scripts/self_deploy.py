@@ -41,17 +41,22 @@ Hard rules encoded here:
   as deployed;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
-  the code that was running and restore the operator's delta.  Recovery counts
-  as complete only when both the checkout and the delta are restored; a capture
-  the state records as non-empty must still exist and apply, or the outcome is
-  ``rollback_failed``;
+  the code that was running and restore the operator's delta.  A rollback first
+  proves that HEAD, the index and the current tracked delta are still the
+  captured deployment state and refuses the destructive reset otherwise, so an
+  operator edit made after the capture is never silently overwritten.  Recovery
+  counts as complete only when both the checkout and the delta are restored; a
+  capture the state records as non-empty must still exist and apply, or the
+  outcome is ``rollback_failed``;
 * the state file, gate log and delta patch are created ``0600`` exclusively
   (and the state directory ``0700``) before any content is written, so a
   shared ``--state-file`` directory and a permissive umask cannot expose them;
 * passwordless sudo must cover the **complete** ``systemd-run`` and
   ``systemctl restart <unit>`` commands the worker runs: a cached ticket does
-  not survive the detached unit, and an argument-restricted grant covers only
-  the exact argv it names.
+  not survive the detached unit, an argument-restricted grant covers only the
+  exact argv it names, a rule scoped to another runas user does not authorize
+  the worker's root invocation, and an exclusion whose match cannot be decided
+  (such as a wildcard) fails closed.
 
 State lives in ``data/self-deploy/`` (gitignored): ``state.json`` records every
 planned and executed deploy, ``gate-*.log`` keeps the gate output and
@@ -75,6 +80,7 @@ import argparse
 import dataclasses
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -683,11 +689,39 @@ def passwordless_sudo_requirements(plan: "DeployPlan") -> dict[str, tuple[str, .
     }
 
 
+_SUDOERS_TAG_NAMES = frozenset(
+    {
+        "EXEC",
+        "NOEXEC",
+        "FOLLOW",
+        "NOFOLLOW",
+        "LOG_INPUT",
+        "NOLOG_INPUT",
+        "LOG_OUTPUT",
+        "NOLOG_OUTPUT",
+        "MAIL",
+        "NOMAIL",
+        "PASSWD",
+        "NOPASSWD",
+        "SETENV",
+        "NOSETENV",
+    }
+)
+
+#: Runas principals that permit the worker's unqualified ``sudo -n`` call.
+_ROOT_RUNAS_PRINCIPALS = frozenset({"root", "ALL"})
+
+
 def _split_sudoers_specs(text: str) -> list[str]:
-    """Split a sudoers command list on the commas that separate specifications."""
+    """Split a sudoers command list on the commas between specifications.
+
+    Commas inside a ``(user : group)`` Runas_Spec separate its members, not
+    command specifications, so parentheses are tracked while splitting.
+    """
     specs: list[str] = []
     current: list[str] = []
     escaped = False
+    depth = 0
     for character in text:
         if escaped:
             current.append(character)
@@ -695,7 +729,13 @@ def _split_sudoers_specs(text: str) -> list[str]:
         elif character == "\\":
             current.append(character)
             escaped = True
-        elif character == ",":
+        elif character == "(":
+            depth += 1
+            current.append(character)
+        elif character == ")":
+            depth = max(0, depth - 1)
+            current.append(character)
+        elif character == "," and depth == 0:
             specs.append("".join(current))
             current = []
         else:
@@ -704,27 +744,87 @@ def _split_sudoers_specs(text: str) -> list[str]:
     return [spec.strip() for spec in specs if spec.strip()]
 
 
-def _strip_runas(spec: str) -> str:
-    """Drop a leading ``(user : group)`` runas list from a specification."""
-    spec = spec.strip()
-    if spec.startswith("("):
-        closing = spec.find(")")
-        if closing != -1:
-            return spec[closing + 1 :].strip()
-    return spec
+def _split_runas_spec(spec: str, current: str | None) -> tuple[str, str | None]:
+    """Split a leading ``(user[:group])`` Runas_Spec from *spec*.
+
+    A Runas_Spec sets the default for the commands that follow it in the same
+    ``Cmnd_Spec_List``, so *current* is carried forward when the chunk has no
+    leading parentheses.  A malformed runas list becomes ``""`` (which
+    authorizes nothing) instead of silently falling back to root.
+    """
+    stripped = spec.strip()
+    if not stripped.startswith("("):
+        return stripped, current
+    depth = 0
+    for index, character in enumerate(stripped):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return stripped[index + 1 :].strip(), stripped[1:index]
+    return stripped, ""
+
+
+def _runas_authorizes_root(runas: str | None) -> bool:
+    """Whether a runas list permits the worker's unqualified ``sudo -n`` call.
+
+    The worker passes neither ``-u`` nor ``-g``, so sudo uses the default runas
+    user (root).  An absent Runas_Spec authorizes root; otherwise the user list
+    must name the literal ``root`` or ``ALL`` and must not contain a negation,
+    which could exclude that principal.  UID and group-only members are not
+    provable here and do not count on their own.  The group list only permits
+    ``-g`` values and does not restrict an invocation without ``-g``
+    (sudoers(5)), so it is not part of this decision.
+    """
+    if runas is None:
+        return True
+    user_list = runas.split(":", 1)[0]
+    members = [member.strip() for member in user_list.split(",") if member.strip()]
+    if not members or any(member.startswith("!") for member in members):
+        return False
+    return any(member in _ROOT_RUNAS_PRINCIPALS for member in members)
+
+
+def _strip_sudoers_tags(spec: str, nopasswd: bool) -> tuple[str, bool]:
+    """Strip leading ``TAG:`` prefixes and update the inherited NOPASSWD state."""
+    remaining = spec.strip()
+    while True:
+        marker = remaining.find(":")
+        if marker <= 0:
+            return remaining, nopasswd
+        tag = remaining[:marker].strip()
+        if tag not in _SUDOERS_TAG_NAMES:
+            return remaining, nopasswd
+        if tag == "NOPASSWD":
+            nopasswd = True
+        elif tag == "PASSWD":
+            nopasswd = False
+        remaining = remaining[marker + 1 :].strip()
 
 
 def _nopasswd_specs(listing: str) -> Iterator[tuple[str, bool]]:
-    """Every ``(spec, negated)`` a ``sudo -n -l`` listing tags with ``NOPASSWD``."""
+    """Every root-applicable ``(spec, negated)`` tagged NOPASSWD in a listing.
+
+    A ``sudo -n -l`` line is a ``Cmnd_Spec_List``: both the Runas_Spec and the
+    tag attach to the command they precede and are inherited by later commands
+    on that line until overridden.  Specs whose runas list does not permit root
+    are skipped, because the worker's ``sudo -n`` invocation runs as root and
+    such a rule cannot authorize it.
+    """
     for line in listing.replace("\\\n", " ").splitlines():
         if "NOPASSWD:" not in line:
             continue
-        clause = line.split("NOPASSWD:", 1)[1]
-        for spec in _split_sudoers_specs(clause):
-            spec = _strip_runas(spec)
+        runas: str | None = None
+        nopasswd = False
+        for chunk in _split_sudoers_specs(line):
+            spec, runas = _split_runas_spec(chunk, runas)
+            spec, nopasswd = _strip_sudoers_tags(spec, nopasswd)
+            if not spec or not nopasswd or not _runas_authorizes_root(runas):
+                continue
             negated = spec.startswith("!")
             if negated:
-                spec = _strip_runas(spec[1:].strip())
+                spec = spec[1:].strip()
             if spec:
                 yield spec, negated
 
@@ -737,8 +837,37 @@ def _spec_arguments(spec: str) -> tuple[str, tuple[str, ...]]:
     return parts[0].rsplit("/", 1)[-1], tuple(parts[1:])
 
 
+def _spec_covers(spec: str, command: str, needed: tuple[str, ...]) -> bool | None:
+    """Whether one sudoers command spec matches the command we run.
+
+    ``True``/``False`` are proven matches and non-matches; ``None`` means the
+    spec cannot be decided here (sudo's own wildcards, a wildcarded command
+    name, or an unparsable spec).  Callers must treat ``None`` as "not a grant"
+    and, for a negated spec, as "a denial that may apply".
+    """
+    parts = spec.split()
+    if not parts:
+        return None
+    if any(character in parts[0] for character in "*?["):
+        # A wildcarded command name may match anything, including our command.
+        return None
+    name, arguments = _spec_arguments(spec)
+    if name == "ALL":
+        return True if not arguments else None
+    if name != command:
+        return False
+    if not arguments:
+        return True
+    if arguments == ('""',):
+        # ``/usr/bin/x ""`` authorizes the command with no arguments only.
+        return not needed
+    if any(character in "".join(arguments) for character in "*?["):
+        return None
+    return arguments == needed
+
+
 def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
-    """Whether a ``sudo -n -l`` listing grants *command_argv* without a password.
+    """Whether a ``sudo -n -l`` listing grants *command_argv* as root without a password.
 
     ``sudo -n true`` only proves that this terminal's cached ticket works; the
     transient unit runs without that terminal, so the policy itself is what
@@ -747,7 +876,9 @@ def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
     covers only the exact argument list it names, and anything unprovable
     (sudo's own wildcards, ``""``, an unparsable listing) grants nothing.  Token
     splitting used to let ``NOPASSWD: /usr/bin/systemctl status <unit>``
-    authorize ``systemctl restart <unit>``; this fails closed instead.
+    authorize ``systemctl restart <unit>``; this fails closed instead.  A
+    negated spec that cannot be decided may still exclude the command, so it
+    counts as a denial rather than being skipped.
     """
     argv = [str(part) for part in command_argv]
     if not argv:
@@ -757,26 +888,11 @@ def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
     granted = False
     denied = False
     for spec, negated in _nopasswd_specs(listing):
-        name, arguments = _spec_arguments(spec)
-        if name == "ALL" and not arguments:
-            covers = True
-        elif name != command:
-            continue
-        elif not arguments:
-            covers = True
-        elif arguments == ('""',):
-            # ``/usr/bin/x ""`` authorizes the command with no arguments only.
-            covers = not needed
-        elif any(character in "".join(arguments) for character in "*?["):
-            # sudo's argument wildcards cannot be re-proven here.
-            continue
-        else:
-            covers = arguments == needed
-        if not covers:
-            continue
+        covers = _spec_covers(spec, command, needed)
         if negated:
-            denied = True
-        else:
+            if covers is None or covers:
+                denied = True
+        elif covers is True:
             granted = True
     return granted and not denied
 
@@ -1169,6 +1285,20 @@ def run_gate(
     return GateResult(tuple(argv), result.returncode, log_path, output)
 
 
+def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
+    """Capture the delta and return its size plus the digest of the exact diff."""
+    result = git.exec("diff", "--binary", "HEAD")
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise SelfDeployError(f"could not capture the local delta: {detail}")
+    encoded = result.stdout.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    if not encoded:
+        return 0, digest
+    _write_private(plan.patch_path, result.stdout)
+    return len(encoded), digest
+
+
 def capture_local_delta(plan: DeployPlan, git: Git) -> int:
     """Save tracked-but-uncommitted changes so a rollback can put them back.
 
@@ -1177,35 +1307,147 @@ def capture_local_delta(plan: DeployPlan, git: Git) -> int:
     binary patch is captured before the fast-forward and re-applied after the
     reset; untracked files are untouched by both operations.
     """
-    result = git.exec("diff", "--binary", "HEAD")
-    if result.returncode != 0:
-        detail = result.stderr.strip() or f"exit {result.returncode}"
-        raise SelfDeployError(f"could not capture the local delta: {detail}")
-    if not result.stdout:
-        return 0
-    _write_private(plan.patch_path, result.stdout)
-    return len(result.stdout.encode("utf-8"))
+    return _capture_local_delta(plan, git)[0]
 
 
 @dataclasses.dataclass(frozen=True)
 class RollbackResult:
+    """The outcome of a recovery attempt; ``refused`` means no reset was run."""
+
     reset_code: int
     head: str
     head_matches_previous: bool
     patch_applied: bool | None
     detail: str
+    refused: bool = False
+
+
+def _rollback_summary(plan: DeployPlan, result: RollbackResult) -> str:
+    """One clear line about what a rollback did, or why it did not reset."""
+    if result.refused:
+        return (
+            f"rollback refused: {result.detail}; checkout left at "
+            f"{result.head[:12] or 'unknown'} (nothing was reset)"
+        )
+    return (
+        f"checkout restored to {result.head[:12] or plan.previous[:12]}; "
+        f"local delta re-applied: {result.patch_applied}"
+    )
+
+
+def _snapshot_reset_refusal(
+    spec: "ExecutionSpec",
+    git: Git,
+    *,
+    expected_delta_bytes: int,
+    expected_delta_sha256: str | None,
+) -> tuple[str, str]:
+    """Prove the checkout still matches the captured deployment state.
+
+    ``git reset --hard`` destroys the working tree and the index.  The
+    deployment captured the tree at *previous* and then fast-forwarded it to
+    *target*, so a safe rollback must find one of those two commits at HEAD, an
+    index that still matches HEAD, and a tracked working-tree delta identical
+    to the captured snapshot.  Any other state may contain an operator edit
+    made after the capture (for example during the health retries); the reset
+    would silently replace it with the older snapshot, so the rollback refuses
+    instead.  Returns ``(current_head, refusal_detail)``; an empty detail means
+    the reset is safe.
+    """
+    head_probe = git.exec("rev-parse", "HEAD")
+    head = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
+    if head_probe.returncode != 0:
+        detail = head_probe.stderr.strip() or f"exit {head_probe.returncode}"
+        return head, f"could not read HEAD before resetting ({detail}); refusing destructive recovery"
+    if head not in (spec.previous, spec.target):
+        return head, (
+            f"HEAD {head[:12]} is neither the previous commit {spec.previous[:12]} nor the "
+            f"target {spec.target[:12]}; refusing to reset over an unexpected checkout"
+        )
+
+    index_probe = git.exec("diff", "--cached", "--name-only", "--no-renames")
+    if index_probe.returncode != 0:
+        detail = index_probe.stderr.strip() or f"exit {index_probe.returncode}"
+        return head, (
+            f"could not inspect the index before resetting ({detail}); refusing destructive recovery"
+        )
+    staged = [line for line in index_probe.stdout.splitlines() if line]
+    if staged:
+        shown = ", ".join(staged[:5])
+        more = f" (+{len(staged) - 5} more)" if len(staged) > 5 else ""
+        return head, (
+            f"the index holds staged change(s) not in the captured snapshot: {shown}{more}; "
+            "refusing to reset over them"
+        )
+    unmerged_probe = git.exec("ls-files", "--unmerged")
+    if unmerged_probe.returncode != 0:
+        detail = unmerged_probe.stderr.strip() or f"exit {unmerged_probe.returncode}"
+        return head, (
+            f"could not inspect unmerged index entries ({detail}); refusing destructive recovery"
+        )
+    unmerged = [line for line in unmerged_probe.stdout.splitlines() if line]
+    if unmerged:
+        return head, (
+            f"the index holds {len(unmerged)} unmerged entry/entries not in the captured "
+            "snapshot; refusing to reset over them"
+        )
+
+    expected_sha = expected_delta_sha256
+    if expected_sha is None:
+        if expected_delta_bytes > 0:
+            return head, (
+                "no captured delta digest was recorded, so the current tracked delta cannot "
+                "be proven unchanged; refusing destructive recovery"
+            )
+        expected_sha = hashlib.sha256(b"").hexdigest()
+    diff_probe = git.exec("diff", "--binary", "HEAD")
+    if diff_probe.returncode != 0:
+        detail = diff_probe.stderr.strip() or f"exit {diff_probe.returncode}"
+        return head, (
+            f"could not inspect the current tracked delta ({detail}); refusing destructive recovery"
+        )
+    current_sha = hashlib.sha256(diff_probe.stdout.encode("utf-8")).hexdigest()
+    if current_sha != expected_sha:
+        return head, (
+            f"the current tracked delta changed after capture (captured {expected_sha[:12]}, "
+            f"found {current_sha[:12]}); refusing to reset over the newer edits"
+        )
+    return head, ""
 
 
 def rollback(
-    spec: "ExecutionSpec", git: Git, *, expected_delta_bytes: int = 0
+    spec: "ExecutionSpec",
+    git: Git,
+    *,
+    expected_delta_bytes: int = 0,
+    expected_delta_sha256: str | None = None,
 ) -> RollbackResult:
     """Return the checkout to *previous* and restore the captured local delta.
 
     *expected_delta_bytes* is the size the state file recorded for the capture.
     A positive size means the patch must exist and apply: a deleted or emptied
     patch is a lost delta, not "nothing to restore", and must not be reported as
-    a completed rollback.
+    a completed rollback.  *expected_delta_sha256* is the digest recorded for
+    the same capture; the reset is refused when HEAD, the index or the current
+    tracked delta no longer match that captured state.  A refusal changes
+    nothing on disk: ``reset_code`` is ``-1``, ``patch_applied`` stays ``None``
+    and ``refused`` is true.
     """
+    head_before, refusal = _snapshot_reset_refusal(
+        spec,
+        git,
+        expected_delta_bytes=expected_delta_bytes,
+        expected_delta_sha256=expected_delta_sha256,
+    )
+    if refusal:
+        return RollbackResult(
+            reset_code=-1,
+            head=head_before,
+            head_matches_previous=head_before == spec.previous,
+            patch_applied=None,
+            detail=refusal,
+            refused=True,
+        )
     reset = git.exec("reset", "--hard", spec.previous)
     patch_path = pathlib.Path(spec.patch_path)
     patch_applied: bool | None = None
@@ -1432,7 +1674,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
 
         store.append(_record_base(plan))
         try:
-            delta_bytes = capture_local_delta(plan, Git(repo, run))
+            delta_bytes, delta_sha256 = _capture_local_delta(plan, Git(repo, run))
         except SelfDeployError as exc:
             store.update(
                 plan.run_id,
@@ -1441,15 +1683,38 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 detail=str(exc),
             )
             raise
-        store.update(plan.run_id, local_delta={"path": str(plan.patch_path), "bytes": delta_bytes})
+        store.update(
+            plan.run_id,
+            local_delta={
+                "path": str(plan.patch_path),
+                "bytes": delta_bytes,
+                "sha256": delta_sha256,
+            },
+        )
 
-        fast_forward = Git(repo, run).exec(*build_merge_argv(plan.target))
-        head_after = Git(repo, run).exec("rev-parse", "HEAD")
+        try:
+            fast_forward = Git(repo, run).exec(*build_merge_argv(plan.target))
+            head_after = Git(repo, run).exec("rev-parse", "HEAD")
+        except BaseException:
+            # Ctrl-C during the merge or its HEAD probe must not leave the
+            # checkout advanced with nothing scheduled and no rollback path.
+            _restore_before_schedule(
+                plan,
+                store,
+                run,
+                delta_bytes,
+                expected_delta_sha256=delta_sha256,
+                detail="interrupted during the fast-forward",
+            )
+            raise
         head_value = head_after.stdout.strip() if head_after.returncode == 0 else ""
         if fast_forward.returncode != 0 or head_value != plan.target:
             detail = fast_forward.stderr.strip() or fast_forward.stdout.strip()
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1461,7 +1726,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             raise Refusal(
                 "fast_forward_failed",
                 f"fast-forward to {plan.target[:12]} failed: {detail or 'HEAD did not move'}; "
-                f"checkout is back at {rollback_result.head[:12] or plan.previous[:12]}",
+                f"{_rollback_summary(plan, rollback_result)}",
             )
 
         try:
@@ -1475,7 +1740,10 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             # the checkout advanced, nothing scheduled and a retry refused as
             # already_at_target.  Restore the previous tree and the delta first.
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1484,15 +1752,14 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 detail="the gate was interrupted before it produced a verdict",
                 rollback=dataclasses.asdict(rollback_result),
             )
-            print(
-                f"gate interrupted; checkout restored to "
-                f"{rollback_result.head[:12] or plan.previous[:12]}; "
-                f"local delta re-applied: {rollback_result.patch_applied}"
-            )
+            print(f"gate interrupted; {_rollback_summary(plan, rollback_result)}")
             raise
         if not gate.passed:
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1501,8 +1768,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 rollback=dataclasses.asdict(rollback_result),
             )
             print(f"gate failed (exit {gate.exit_code}); nothing was scheduled.")
-            print(f"checkout restored to {rollback_result.head[:12] or plan.previous[:12]}; "
-                  f"local delta re-applied: {rollback_result.patch_applied}")
+            print(_rollback_summary(plan, rollback_result))
             raise Refusal(
                 "gate_failed",
                 f"scripts/pre_restart_check.py exited {gate.exit_code} in the deployed tree; "
@@ -1515,7 +1781,10 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
             origin_value = fetch_origin_main(repo, run)
         except Refusal as exc:
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1534,12 +1803,16 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 store,
                 run,
                 delta_bytes,
+                expected_delta_sha256=delta_sha256,
                 detail="interrupted during the post-gate fetch",
             )
             raise
         if origin_value != plan.target:
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1574,6 +1847,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 store,
                 run,
                 delta_bytes,
+                expected_delta_sha256=delta_sha256,
                 detail="interrupted before the transient unit was submitted",
             )
             raise
@@ -1581,7 +1855,10 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         if scheduled.returncode != 0:
             detail = scheduled.stderr.strip() or scheduled.stdout.strip() or f"exit {scheduled.returncode}"
             rollback_result = rollback(
-                _execution_spec(plan), Git(repo, run), expected_delta_bytes=delta_bytes
+                _execution_spec(plan),
+                Git(repo, run),
+                expected_delta_bytes=delta_bytes,
+                expected_delta_sha256=delta_sha256,
             )
             store.update(
                 plan.run_id,
@@ -1591,8 +1868,8 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 rollback=dataclasses.asdict(rollback_result),
             )
             raise SelfDeployError(
-                f"systemd-run refused the transient unit: {detail}; checkout restored to "
-                f"{rollback_result.head[:12] or plan.previous[:12]} and nothing will restart"
+                f"systemd-run refused the transient unit: {detail}; "
+                f"{_rollback_summary(plan, rollback_result)} and nothing will restart"
             )
 
         store.update(
@@ -1659,6 +1936,7 @@ def _restore_before_schedule(
     run: CommandRunner,
     expected_delta_bytes: int,
     *,
+    expected_delta_sha256: str | None = None,
     detail: str,
 ) -> None:
     """Restore the previous checkout when an interruption precedes the submission.
@@ -1668,7 +1946,10 @@ def _restore_before_schedule(
     runs the old code.
     """
     rollback_result = rollback(
-        _execution_spec(plan), Git(plan.repo, run), expected_delta_bytes=expected_delta_bytes
+        _execution_spec(plan),
+        Git(plan.repo, run),
+        expected_delta_bytes=expected_delta_bytes,
+        expected_delta_sha256=expected_delta_sha256,
     )
     store.update(
         plan.run_id,
@@ -1677,10 +1958,7 @@ def _restore_before_schedule(
         detail=detail,
         rollback=dataclasses.asdict(rollback_result),
     )
-    print(
-        f"{detail}; checkout restored to {rollback_result.head[:12] or plan.previous[:12]}; "
-        f"local delta re-applied: {rollback_result.patch_applied}"
-    )
+    print(f"{detail}; {_rollback_summary(plan, rollback_result)}")
 
 
 def _health_summary(output: str, exit_code: int) -> dict:
@@ -1748,17 +2026,39 @@ def _recover(
     expected_delta_bytes = (
         int(recorded_delta.get("bytes") or 0) if isinstance(recorded_delta, dict) else 0
     )
-    rollback_result = rollback(
-        spec, Git(spec.repo, run), expected_delta_bytes=expected_delta_bytes
+    recorded_sha256 = (
+        recorded_delta.get("sha256") if isinstance(recorded_delta, dict) else None
     )
-    restart = _restart(spec, run)
-    health = poll_health(spec, run, sleep=sleep) if rollback_result.head_matches_previous else None
+    expected_delta_sha256 = (
+        recorded_sha256 if isinstance(recorded_sha256, str) and recorded_sha256 else None
+    )
+    rollback_result = rollback(
+        spec,
+        Git(spec.repo, run),
+        expected_delta_bytes=expected_delta_bytes,
+        expected_delta_sha256=expected_delta_sha256,
+    )
+    if rollback_result.refused:
+        # The reset would have destroyed edits that are not in the captured
+        # snapshot.  Restarting here would neither restore the previous commit
+        # nor deploy the target, so record the refusal without further changes.
+        restart = None
+        health = None
+    else:
+        restart = _restart(spec, run)
+        health = (
+            poll_health(spec, run, sleep=sleep)
+            if rollback_result.head_matches_previous
+            else None
+        )
     # ``patch_applied`` is None when the state recorded no delta to restore;
     # ``rollback`` reports False when a recorded capture is gone or does not
     # apply, and only that complete truth makes the recovery complete.
-    delta_restored = rollback_result.patch_applied is not False
+    delta_restored = not rollback_result.refused and rollback_result.patch_applied is not False
     healthy = (
-        rollback_result.head_matches_previous
+        not rollback_result.refused
+        and rollback_result.head_matches_previous
+        and restart is not None
         and restart.returncode == 0
         and bool(health and health.ok)
         and delta_restored
@@ -1771,15 +2071,23 @@ def _recover(
         "first_restart": dataclasses.asdict(first_restart) if first_restart else None,
         "first_health": dataclasses.asdict(first_health) if first_health else None,
         "rollback": dataclasses.asdict(rollback_result),
-        "rollback_restart": dataclasses.asdict(restart),
+        "rollback_restart": dataclasses.asdict(restart) if restart else None,
         "rollback_health": dataclasses.asdict(health) if health else None,
         "delta_restored": delta_restored,
     }
     execution.update(dict(extra or {}))
     store.update(spec.run_id, status=status, finished_at=utc_now(), execution=execution)
-    print(f"rollback outcome: {status} (head {rollback_result.head[:12]}, "
-          f"restart exit {restart.returncode}, health {'ok' if health and health.ok else 'failed'}, "
-          f"delta restored: {delta_restored})")
+    if rollback_result.refused:
+        print(
+            f"rollback refused: {rollback_result.detail}; checkout left at "
+            f"{rollback_result.head[:12] or 'unknown'}; the newer edits were not overwritten"
+        )
+        print(f"rollback outcome: {status} (delta restored: {delta_restored})")
+    else:
+        print(f"rollback outcome: {status} (head {rollback_result.head[:12]}, "
+              f"restart exit {restart.returncode}, "
+              f"health {'ok' if health and health.ok else 'failed'}, "
+              f"delta restored: {delta_restored})")
     if rollback_result.patch_applied is False:
         print("the captured local delta could not be re-applied; restore it by hand")
     return EXIT_OK if status == "rolled_back" else EXIT_ERROR
@@ -1991,7 +2299,9 @@ def _print_record(record: dict, *, detail: bool) -> None:
             f"patch_applied={run_rollback.get('patch_applied')}  "
             f"{run_rollback.get('detail', '')}"
         )
-        if run_rollback.get("patch_applied") is False:
+        if run_rollback.get("refused"):
+            print("  WARNING: the rollback refused the destructive reset; newer changes stay in place.")
+        elif run_rollback.get("patch_applied") is False:
             print("  WARNING: the local delta could not be re-applied; restore it by hand.")
     execution = record.get("execution")
     if isinstance(execution, dict):
@@ -2016,7 +2326,9 @@ def _print_record(record: dict, *, detail: bool) -> None:
                 f"head={str(rollback.get('head', ''))[:12]} "
                 f"patch_applied={rollback.get('patch_applied')}  {rollback.get('detail', '')}"
             )
-            if rollback.get("patch_applied") is False:
+            if rollback.get("refused"):
+                print("  WARNING: the rollback refused the destructive reset; newer changes stay in place.")
+            elif rollback.get("patch_applied") is False:
                 print("  WARNING: the local delta could not be re-applied; restore it by hand.")
     if status in ("planned", "gated", "scheduled", "executing"):
         print(

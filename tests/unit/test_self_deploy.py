@@ -408,6 +408,22 @@ def _nopasswd(body: str, command_argv: list[str]) -> bool:
         # A whole-command grant authorizes any argument list.
         ("    (root) NOPASSWD: /usr/bin/systemd-run", ["systemd-run", "--unit=x"], True),
         ("    (ALL : ALL) NOPASSWD: ALL", ["systemctl", "restart", UNIT], True),
+        # The worker's sudo runs as root; a non-root runas list grants nothing.
+        (
+            f"    (backup) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        (
+            f"    (root, backup) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            True,
+        ),
+        (
+            f"    (!root, ALL) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
         # An argument-restricted grant must match the complete command we run.
         (
             f"    (root) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
@@ -440,6 +456,11 @@ def _nopasswd(body: str, command_argv: list[str]) -> bool:
         # A negated grant wins over a permissive one.
         (
             "    (root) NOPASSWD: ALL, !/usr/bin/systemctl",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        (
+            "    (root) NOPASSWD: ALL, !/usr/bin/systemctl restart *",
             ["systemctl", "restart", UNIT],
             False,
         ),
@@ -714,6 +735,44 @@ def test_refuses_a_complete_grant_that_names_a_different_unit(tmp_path, capsys):
     assert "REFUSED [sudo_password_required]" in capsys.readouterr().err
     assert world.schedule_calls == []
 
+
+def test_refuses_a_restart_grant_scoped_to_a_non_root_runas_user(tmp_path, capsys):
+    """The worker's ``sudo -n`` runs as root; a ``(backup)`` grant cannot authorize it."""
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        "    (root) NOPASSWD: /usr/bin/systemd-run\n"
+        f"    (backup) NOPASSWD: /usr/bin/systemctl restart {UNIT}\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
+def test_refuses_a_wildcard_exclusion_that_may_cover_the_restart(tmp_path, capsys):
+    """A wildcard exclusion may exclude the worker's command, so it fails closed."""
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        "    (root) NOPASSWD: ALL, !/usr/bin/systemctl restart *\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
 # ── The successful path and its rollback ─────────────────────────────
 
 
@@ -849,6 +908,33 @@ def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, c
     assert record["rollback"]["patch_applied"] is True
 
 
+def test_a_gate_failure_does_not_reset_over_an_edit_staged_during_the_gate(tmp_path, capsys):
+    """The captured snapshot covers only the unstaged delta, never a later index."""
+    deployment = make_deployment(tmp_path)
+    config = deployment.work / "config" / "global.settings.yaml"
+    newer = CONFIG_DELTA + "# staged while the gate ran\n"
+
+    def stage_edit() -> None:
+        config.write_text(newer)
+        git(deployment.work, "add", "config/global.settings.yaml")
+
+    world = FakeWorld(deployment, gate_rc=1, after_gate=stage_edit)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [gate_failed]" in error
+    assert config.read_text() == newer
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert git(deployment.work, "diff", "--cached", "--name-only") == "config/global.settings.yaml"
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "gate_failed"
+    assert record["rollback"]["refused"] is True
+    assert "index holds staged change" in record["rollback"]["detail"]
+    assert world.schedule_calls == []
+
+
 def test_an_interrupted_gate_restores_the_checkout_and_the_local_delta(tmp_path, capsys):
     """Ctrl-C after the fast-forward left the checkout advanced and nothing scheduled."""
     deployment = make_deployment(tmp_path)
@@ -916,6 +1002,48 @@ def test_an_interrupted_post_gate_fetch_restores_the_checkout(tmp_path, capsys):
     assert record["status"] == "interrupted_before_schedule"
     assert record["rollback"]["head"] == deployment.base
     assert record["rollback"]["patch_applied"] is True
+
+
+def test_an_interrupted_head_probe_after_the_fast_forward_restores_the_checkout(tmp_path, capsys):
+    """Ctrl-C during the HEAD probe right after a successful merge must roll back."""
+    deployment = make_deployment(tmp_path)
+
+    class InterruptedHeadProbe(FakeWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.merged = False
+            self.interrupted = False
+
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if argv[0] == "git" and "merge" in argv and "--ff-only" in argv:
+                result = super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+                self.merged = self.merged or result.returncode == 0
+                return result
+            if (
+                self.merged
+                and not self.interrupted
+                and argv[0] == "git"
+                and "rev-parse" in argv
+                and "HEAD" in argv
+            ):
+                self.interrupted = True
+                raise KeyboardInterrupt
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = InterruptedHeadProbe(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == 130
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.schedule_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "interrupted_before_schedule"
+    assert record["rollback"]["head"] == deployment.base
+    assert record["rollback"]["patch_applied"] is True
+    assert "interrupted during the fast-forward" in capsys.readouterr().out
 
 
 def test_an_interrupted_state_write_before_submitting_the_unit_restores_the_checkout(
@@ -1275,6 +1403,76 @@ def test_worker_does_not_treat_a_lost_capture_as_nothing_to_restore(tmp_path, ca
     output = capsys.readouterr().out
     assert "rollback_failed" in output
     assert "delta restored: False" in output
+
+
+def test_worker_refuses_to_discard_edits_made_after_the_delta_capture(tmp_path, capsys):
+    """An edit during the health retries is not in the captured patch.
+
+    ``git reset --hard`` would replace it with the older snapshot, so the
+    rollback must refuse the destructive recovery and leave the newer contents
+    in place.
+    """
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    config = deployment.work / "config" / "global.settings.yaml"
+    newer = CONFIG_DELTA + "# newer operator edit during the health retries\n"
+
+    class OperatorEdit(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if (
+                any(part.endswith("verify_post_restart.py") for part in argv)
+                and config.read_text() == CONFIG_DELTA
+            ):
+                config.write_text(newer)
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = OperatorEdit(deployment, health_rcs=[1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert config.read_text() == newer
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert "tracked delta changed after capture" in rollback["detail"]
+    assert record["execution"]["delta_restored"] is False
+    assert len(world.restart_calls) == 1
+    assert "rollback refused" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_reset_over_a_commit_made_during_the_health_retries(tmp_path, capsys):
+    """A new HEAD is not the captured deployment state, even when the delta matches."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    moved: dict[str, str] = {}
+
+    class OperatorCommit(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if any(part.endswith("verify_post_restart.py") for part in argv) and not moved:
+                git(deployment.work, "commit", "--allow-empty", "-m", "operator commit")
+                moved["head"] = git(deployment.work, "rev-parse", "HEAD")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = OperatorCommit(deployment, health_rcs=[1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert moved["head"] != deployment.target
+    assert git(deployment.work, "rev-parse", "HEAD") == moved["head"]
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    assert record["execution"]["rollback"]["refused"] is True
+    assert "neither the previous commit" in record["execution"]["rollback"]["detail"]
+    assert len(world.restart_calls) == 1
 
 
 # ── Status ───────────────────────────────────────────────────────────
