@@ -138,10 +138,12 @@ RESTART_TIMEOUT_S = 300.0
 #: The detached worker can fire while ``run`` still holds the state lock, e.g.
 #: ``--delay 1`` with a slow schedule/state write.  It waits this long for the
 #: scheduler to finish instead of exiting pending with nothing left to retry.
-#: ``run`` holds the lock across the ``systemd-run`` call, whose own ceiling is
-#: ``SCHEDULE_TIMEOUT_S``, so the wait must outlast that ceiling; a shorter one
-#: would recreate the race for a slow submission.
-EXECUTE_LOCK_WAIT_S = SCHEDULE_TIMEOUT_S + 30.0
+#: ``run`` holds the lock across the ``systemd-run`` call (ceiling
+#: ``SCHEDULE_TIMEOUT_S``) and then across reconciliation, which can make four
+#: ``systemctl show`` probes of up to ``SYSTEMCTL_TIMEOUT_S`` each.  The wait
+#: must outlast both phases plus state writes; a shorter one recreates the race
+#: for an accepted submission whose client timed out.
+EXECUTE_LOCK_WAIT_S = SCHEDULE_TIMEOUT_S + 4 * SYSTEMCTL_TIMEOUT_S + 30.0
 LOCK_RETRY_INTERVAL_S = 0.1
 
 STATE_SCHEMA = 1

@@ -1359,11 +1359,37 @@ def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_pat
 
 
 def test_worker_lock_wait_outlasts_the_scheduler_holding_the_lock():
-    """``run`` holds the lock across the systemd-run call, bounded by its timeout.
+    """``run`` holds the lock across submission and ambiguous reconciliation.
 
-    A wait shorter than that bound recreates the race the bounded wait closes.
+    A wait shorter than either bound recreates the race the bounded wait closes.
     """
-    assert tool.EXECUTE_LOCK_WAIT_S > tool.SCHEDULE_TIMEOUT_S
+    assert tool.EXECUTE_LOCK_WAIT_S >= (
+        tool.SCHEDULE_TIMEOUT_S + 4 * tool.SYSTEMCTL_TIMEOUT_S
+    )
+
+
+def test_worker_lock_wait_survives_a_slow_reconciliation(tmp_path, monkeypatch):
+    """A submitted timer plus four slow probes must not outlast the worker's wait."""
+    store = tool.StateStore(tmp_path / "state.json")
+    clock = {"now": 0.0}
+    held_until = tool.SCHEDULE_TIMEOUT_S + 4 * tool.SYSTEMCTL_TIMEOUT_S - 5.0
+
+    def fake_monotonic() -> float:
+        return clock["now"]
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += seconds
+
+    def fake_flock(_descriptor: int, _operation: int) -> None:
+        if clock["now"] < held_until:
+            raise BlockingIOError
+
+    monkeypatch.setattr(tool.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(tool.time, "sleep", fake_sleep)
+    monkeypatch.setattr(tool.fcntl, "flock", fake_flock)
+
+    with store.locked(wait_s=tool.EXECUTE_LOCK_WAIT_S):
+        assert clock["now"] >= held_until
 
 
 def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_path, capsys):
