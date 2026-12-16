@@ -44,6 +44,8 @@ sys.modules.setdefault("self_deploy", tool)
 _SPEC.loader.exec_module(tool)
 
 UNIT = "guardian-llmprovider-gateway"
+SYSTEMCTL = str(pathlib.Path(shutil.which("systemctl") or "systemctl").resolve())
+SYSTEMD_RUN = str(pathlib.Path(shutil.which("systemd-run") or "systemd-run").resolve())
 
 
 # ── Throwaway repositories ─────────────────────────────────────────────
@@ -243,10 +245,13 @@ class FakeWorld:
                     "    (ALL : ALL) NOPASSWD: ALL\n",
                     "",
                 )
-            if "systemd-run" in argv:
+            if any(pathlib.Path(part).name == "systemd-run" for part in argv):
                 self.schedule_calls.append(argv)
                 return tool.CommandResult(tuple(argv), self.schedule_rc, "", "")
-            if "systemctl" in argv and "restart" in argv:
+            if (
+                any(pathlib.Path(part).name == "systemctl" for part in argv)
+                and "restart" in argv
+            ):
                 self.restart_calls.append(argv)
                 code = self.restart_rcs.pop(0) if self.restart_rcs else 0
                 return tool.CommandResult(tuple(argv), code, "", "" if code == 0 else "restart failed")
@@ -317,7 +322,7 @@ def test_transient_argv_is_a_detached_timer_with_the_full_worker_pin(tmp_path):
     plan = make_plan(deployment)
     argv = tool.build_transient_argv(plan)
 
-    assert argv[:3] == ["sudo", "-n", "systemd-run"]
+    assert argv[:3] == ["sudo", "-n", SYSTEMD_RUN]
     assert "--unit=guardian-self-deploy" in argv
     assert "--on-active=+5s" in argv
     assert "--collect" in argv
@@ -348,6 +353,8 @@ def test_transient_argv_is_a_detached_timer_with_the_full_worker_pin(tmp_path):
         "5",
         "--python",
         "/deployed/venv/bin/python",
+        "--systemctl",
+        SYSTEMCTL,
     ]
     # The command is an argv list; nothing is handed to a shell.
     assert all(isinstance(part, str) for part in argv)
@@ -379,7 +386,7 @@ def test_health_command_uses_the_post_restart_verifier_not_a_parallel_check(tmp_
 
 def test_restart_command_is_non_interactive_sudo_not_an_inline_shell(tmp_path):
     argv = tool.build_restart_argv(UNIT)
-    assert argv == ["sudo", "-n", "systemctl", "restart", UNIT]
+    assert argv == ["sudo", "-n", SYSTEMCTL, "restart", UNIT]
 
 
 def test_the_fast_forward_never_overwrites_ignored_files():
@@ -406,80 +413,91 @@ def _nopasswd(body: str, command_argv: list[str]) -> bool:
     ("body", "command_argv", "expected"),
     [
         # A whole-command grant authorizes any argument list.
-        ("    (root) NOPASSWD: /usr/bin/systemd-run", ["systemd-run", "--unit=x"], True),
-        ("    (ALL : ALL) NOPASSWD: ALL", ["systemctl", "restart", UNIT], True),
+        ("    (root) NOPASSWD: /usr/bin/systemd-run", [SYSTEMD_RUN, "--unit=x"], True),
+        ("    (ALL : ALL) NOPASSWD: ALL", [SYSTEMCTL, "restart", UNIT], True),
         # The worker's sudo runs as root; a non-root runas list grants nothing.
         (
             f"    (backup) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         (
             f"    (root, backup) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             True,
         ),
         (
             f"    (!root, ALL) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         # An argument-restricted grant must match the complete command we run.
         (
             f"    (root) NOPASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
+            True,
+        ),
+        # Sudo matches executable paths, not basenames.
+        (
+            f"    (root) NOPASSWD: /opt/admin/systemctl restart {UNIT}",
+            [SYSTEMCTL, "restart", UNIT],
+            False,
+        ),
+        (
+            f"    (root) NOPASSWD: /opt/admin/systemctl restart {UNIT}",
+            ["/opt/admin/systemctl", "restart", UNIT],
             True,
         ),
         (
             "    (root) NOPASSWD: /usr/bin/systemctl restart other-unit",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         # ``systemctl status`` must never stand in for ``systemctl restart``.
         (
             f"    (root) NOPASSWD: /usr/bin/systemctl status {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         (
             f"    (root) NOPASSWD: /usr/bin/systemd-run, /usr/bin/systemctl status {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         # A command that is not granted at all grants nothing.
-        ("    (root) NOPASSWD: /usr/bin/systemd-run", ["systemctl", "restart", UNIT], False),
+        ("    (root) NOPASSWD: /usr/bin/systemd-run", [SYSTEMCTL, "restart", UNIT], False),
         # No NOPASSWD tag means a password (or a stale ticket) is required.
-        (f"    (root) /usr/bin/systemctl restart {UNIT}", ["systemctl", "restart", UNIT], False),
+        (f"    (root) /usr/bin/systemctl restart {UNIT}", [SYSTEMCTL, "restart", UNIT], False),
         # Unprovable argument patterns (sudo's own wildcards, ``""``) fail closed.
-        ("    (root) NOPASSWD: /usr/bin/systemctl restart *", ["systemctl", "restart", UNIT], False),
-        ("    (root) NOPASSWD: /usr/bin/systemctl \"\"", ["systemctl", "restart", UNIT], False),
+        ("    (root) NOPASSWD: /usr/bin/systemctl restart *", [SYSTEMCTL, "restart", UNIT], False),
+        ("    (root) NOPASSWD: /usr/bin/systemctl \"\"", [SYSTEMCTL, "restart", UNIT], False),
         # A negated grant wins over a permissive one.
         (
             "    (root) NOPASSWD: ALL, !/usr/bin/systemctl",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         (
             "    (root) NOPASSWD: ALL, !/usr/bin/systemctl restart *",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         # A later matching PASSWD rule overrides an earlier broad grant.
         (
             f"    (root) NOPASSWD: ALL, PASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         (
             "    (root) NOPASSWD: ALL\n"
             f"    (root) PASSWD: /usr/bin/systemctl restart {UNIT}",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             False,
         ),
         (
             f"    (root) PASSWD: /usr/bin/systemctl restart {UNIT}\n"
             "    (root) NOPASSWD: ALL",
-            ["systemctl", "restart", UNIT],
+            [SYSTEMCTL, "restart", UNIT],
             True,
         ),
     ],
@@ -751,6 +769,25 @@ def test_refuses_a_complete_grant_that_names_a_different_unit(tmp_path, capsys):
 
     assert code == tool.EXIT_REFUSED
     assert "REFUSED [sudo_password_required]" in capsys.readouterr().err
+    assert world.schedule_calls == []
+
+
+def test_refuses_a_grant_for_a_different_executable_with_the_same_basename(tmp_path, capsys):
+    """Sudo matches executable paths; ``/opt/admin/systemctl`` cannot cover the pinned path."""
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(
+        deployment,
+        f"    (root) NOPASSWD: {SYSTEMD_RUN}\n"
+        f"    (root) NOPASSWD: /opt/admin/systemctl restart {UNIT}\n",
+    )
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
     assert world.schedule_calls == []
 
 
@@ -1417,7 +1454,7 @@ def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal
 
 
 def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, capsys):
-    """A healthy previous commit does not make a lost local delta a good outcome."""
+    """A corrupted capture must not make the rollback destroy the intact delta."""
     deployment = make_deployment(tmp_path)
     execute_argv = scheduled_execute_argv(deployment)
     execute_argv = execute_argv + ["--health-attempts", "2", "--health-interval", "0"]
@@ -1429,11 +1466,17 @@ def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, caps
     code = run_main(execute_argv, world)
 
     assert code == tool.EXIT_ERROR
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
     record = load_state(deployment)["runs"][-1]
     assert record["status"] == "rollback_failed"
-    assert record["execution"]["rollback"]["head"] == deployment.base
-    assert record["execution"]["rollback"]["patch_applied"] is False
-    assert record["execution"]["rollback_health"]["ok"] is True
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert rollback["patch_applied"] is None
+    assert "captured local delta" in rollback["detail"]
+    assert record["execution"]["rollback_restart"] is None
+    assert record["execution"]["rollback_health"] is None
+    assert len(world.restart_calls) == 1
     output = capsys.readouterr().out
     assert "rollback_failed" in output
     assert "delta restored: False" in output
@@ -1457,14 +1500,64 @@ def test_worker_does_not_treat_a_lost_capture_as_nothing_to_restore(tmp_path, ca
     code = run_main(execute_argv, world)
 
     assert code == tool.EXIT_ERROR
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
     record = load_state(deployment)["runs"][-1]
     assert record["status"] == "rollback_failed"
-    assert record["execution"]["rollback"]["head"] == deployment.base
-    assert record["execution"]["rollback"]["patch_applied"] is False
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert rollback["patch_applied"] is None
+    assert "captured local delta" in rollback["detail"]
     assert record["execution"]["delta_restored"] is False
+    assert record["execution"]["rollback_restart"] is None
+    assert record["execution"]["rollback_health"] is None
+    assert len(world.restart_calls) == 1
     output = capsys.readouterr().out
     assert "rollback_failed" in output
     assert "delta restored: False" in output
+
+
+def test_worker_refuses_to_reset_when_the_captured_patch_was_replaced(tmp_path, capsys):
+    """A different valid patch must not be applied over the intact working delta."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    recorded = load_state(deployment)["runs"][-1]["local_delta"]
+    patch_path = pathlib.Path(recorded["path"])
+    config = deployment.work / "config" / "global.settings.yaml"
+    original = config.read_bytes()
+
+    config.write_text(CONFIG_BASE.replace("max_concurrent: 1", "max_concurrent: 3"))
+    diff = subprocess.run(
+        ["git", "-C", str(deployment.work), "diff", "--binary", "HEAD"],
+        capture_output=True,
+        env=_GIT_ENV,
+        check=False,
+    )
+    assert diff.returncode == 0, diff.stderr
+    replacement = diff.stdout
+    config.write_bytes(original)
+    assert config.read_bytes() == original
+    assert len(replacement) == recorded["bytes"]
+    assert replacement != patch_path.read_bytes()
+    patch_path.write_bytes(replacement)
+    world = FakeWorld(deployment, health_rcs=[1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert config.read_bytes() == original
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert "changed after capture" in rollback["detail"]
+    assert rollback["patch_applied"] is None
+    assert record["execution"]["rollback_restart"] is None
+    assert record["execution"]["rollback_health"] is None
+    assert len(world.restart_calls) == 1
+    assert "rollback refused" in capsys.readouterr().out
 
 
 def test_worker_refuses_to_discard_edits_made_after_the_delta_capture(tmp_path, capsys):

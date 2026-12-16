@@ -42,25 +42,27 @@ Hard rules encoded here:
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  A rollback first
-  proves that HEAD, the index and the current tracked delta are still the
-  captured deployment state, and that no untracked or ignored path would be
-  overwritten by restoring the previous tree, and refuses the destructive reset
-  otherwise.  An operator edit made after the capture is therefore never
-  silently overwritten.  Recovery counts as complete only when both the
-  checkout and the delta are restored; a capture the state records as
-  non-empty must still exist and apply, or the outcome is ``rollback_failed``;
+  proves that the captured patch still has the recorded size and digest, that
+  HEAD, the index and the current tracked delta are still the captured
+  deployment state, and that no untracked or ignored path would be overwritten
+  by restoring the previous tree, and refuses the destructive reset otherwise.
+  An operator edit made after the capture is therefore never silently
+  overwritten.  Recovery counts as complete only when both the checkout and the
+  delta are restored; a capture the state records as non-empty must still exist
+  and apply, or the outcome is ``rollback_failed``;
 * the state file, gate log and delta patch are created ``0600`` exclusively
   (and the state directory ``0700``) before any content is written, so a
   shared ``--state-file`` directory and a permissive umask cannot expose them.
   The delta patch is captured, hashed and re-applied as exact bytes, so CRLF
   and binary content survive the round trip;
 * passwordless sudo must cover the **complete** ``systemd-run`` and
-  ``systemctl restart <unit>`` commands the worker runs: a cached ticket does
-  not survive the detached unit, an argument-restricted grant covers only the
-  exact argv it names, a rule scoped to another runas user does not authorize
-  the worker's root invocation, a later matching ``PASSWD:`` rule overrides an
-  earlier ``NOPASSWD:`` grant, and an exclusion whose match cannot be decided
-  (such as a wildcard) fails closed.
+  ``systemctl restart <unit>`` commands the worker runs, at the **executable
+  paths** preflight pinned (sudo matches paths, not basenames): a cached ticket
+  does not survive the detached unit, an argument-restricted grant covers only
+  the exact argv it names, a rule scoped to another runas user does not
+  authorize the worker's root invocation, a later matching ``PASSWD:`` rule
+  overrides an earlier ``NOPASSWD:`` grant, and an exclusion whose match cannot
+  be decided (such as a wildcard) fails closed.
 
 State lives in ``data/self-deploy/`` (gitignored): ``state.json`` records every
 planned and executed deploy, ``gate-*.log`` keeps the gate output and
@@ -90,6 +92,7 @@ import os
 import pathlib
 import pwd
 import grp
+import shutil
 import subprocess
 import sys
 import time
@@ -711,6 +714,18 @@ def systemctl_show(prop: str, name: str, run: CommandRunner = run_command) -> st
 PASSWORDLESS_SUDO_COMMANDS = ("systemd-run", "systemctl")
 
 
+def _pin_executable(name: str) -> str:
+    """Resolve *name* once; sudo matches an executable path, not its basename."""
+    path = shutil.which(name)
+    if not path:
+        raise Refusal(
+            "executable_missing",
+            f"{name} cannot be resolved on PATH, so the detached restart command cannot "
+            "be identified for its sudoers rule",
+        )
+    return str(pathlib.Path(path).resolve())
+
+
 def _sudo_arguments(argv: Sequence[str]) -> list[str]:
     """The command ``sudo`` would run, from a ``sudo -n <command> ...`` argv."""
     parts = [str(part) for part in argv]
@@ -721,7 +736,7 @@ def passwordless_sudo_requirements(plan: "DeployPlan") -> dict[str, tuple[str, .
     """The complete commands the detached worker needs without a password."""
     invocations = {
         "systemd-run": build_transient_argv(plan),
-        "systemctl": build_restart_argv(plan.unit),
+        "systemctl": build_restart_argv(plan.unit, plan.systemctl or None),
     }
     return {
         command: tuple(_sudo_arguments(invocations[command]))
@@ -878,11 +893,11 @@ def _nopasswd_specs(listing: str) -> Iterator[tuple[str, bool]]:
 
 
 def _spec_arguments(spec: str) -> tuple[str, tuple[str, ...]]:
-    """The command name and argument list a sudoers specification authorizes."""
+    """The complete command path and argument list a sudoers specification authorizes."""
     parts = spec.split()
     if not parts:
         return "", ()
-    return parts[0].rsplit("/", 1)[-1], tuple(parts[1:])
+    return parts[0], tuple(parts[1:])
 
 
 def _spec_covers(spec: str, command: str, needed: tuple[str, ...]) -> bool | None:
@@ -934,7 +949,11 @@ def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
     argv = [str(part) for part in command_argv]
     if not argv:
         return False
-    command = argv[0].rsplit("/", 1)[-1]
+    command = argv[0]
+    if not command.startswith("/"):
+        # A bare name cannot be matched reliably: sudo resolves it through its
+        # own PATH while the listing names an absolute executable path.
+        return False
     needed = tuple(argv[1:])
     covered: bool | None = None
     denied = False
@@ -1064,6 +1083,8 @@ class DeployPlan:
     gate_log: pathlib.Path
     user: str
     group: str
+    systemd_run: str = ""
+    systemctl: str = ""
 
 
 def build_transient_argv(plan: DeployPlan) -> list[str]:
@@ -1074,10 +1095,12 @@ def build_transient_argv(plan: DeployPlan) -> list[str]:
     fixed unit name stays reusable.  ``--uid``/``--gid`` keep the worker (and
     its git rollback) owned by the invoking user instead of root.
     """
+    systemd_run = plan.systemd_run or _pin_executable("systemd-run")
+    systemctl = plan.systemctl or _pin_executable("systemctl")
     return [
         "sudo",
         "-n",
-        "systemd-run",
+        systemd_run,
         f"--unit={plan.transient_unit}",
         f"--on-active=+{plan.delay_s}s",
         "--collect",
@@ -1109,6 +1132,8 @@ def build_transient_argv(plan: DeployPlan) -> list[str]:
         str(plan.health_interval_s),
         "--python",
         plan.python,
+        "--systemctl",
+        systemctl,
     ]
 
 
@@ -1128,8 +1153,9 @@ def build_health_argv(repo: pathlib.Path, python: str, unit: str) -> list[str]:
     ]
 
 
-def build_restart_argv(unit: str) -> list[str]:
-    return ["sudo", "-n", "systemctl", "restart", unit]
+def build_restart_argv(unit: str, systemctl: str | None = None) -> list[str]:
+    """The restart, pinned to the same executable path preflight checked."""
+    return ["sudo", "-n", systemctl or _pin_executable("systemctl"), "restart", unit]
 
 
 def build_merge_argv(target: str) -> list[str]:
@@ -1485,14 +1511,14 @@ def _snapshot_reset_refusal(
 
     ``git reset --hard`` destroys the working tree and the index.  The
     deployment captured the tree at *previous* and then fast-forwarded it to
-    *target*, so a safe rollback must find one of those two commits at HEAD, an
-    index that still matches HEAD, a tracked working-tree delta identical to
-    the captured snapshot, and no untracked/ignored content the reset would
-    overwrite.  Any other state may contain an operator edit made after the
-    capture (for example during the health retries); the reset would silently
-    replace it with the older snapshot, so the rollback refuses instead.
-    Returns ``(current_head, refusal_detail)``; an empty detail means the reset
-    is safe.
+    *target*, so a safe rollback must find the captured patch unchanged, one of
+    those two commits at HEAD, an index that still matches HEAD, a tracked
+    working-tree delta identical to the captured snapshot, and no
+    untracked/ignored content the reset would overwrite.  Any other state may
+    contain an operator edit made after the capture (for example during the
+    health retries) or a replaced capture; the reset would silently restore
+    something else, so the rollback refuses instead.  Returns
+    ``(current_head, refusal_detail)``; an empty detail means the reset is safe.
     """
     head_probe = git.exec("rev-parse", "HEAD")
     head = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
@@ -1551,6 +1577,44 @@ def _snapshot_reset_refusal(
                 "be proven unchanged; refusing destructive recovery"
             )
         expected_sha = hashlib.sha256(b"").hexdigest()
+
+    patch_path = pathlib.Path(spec.patch_path)
+    if expected_delta_bytes > 0:
+        try:
+            captured_patch = patch_path.read_bytes()
+        except OSError as exc:
+            return head, (
+                f"the captured local delta at {patch_path} cannot be read ({exc}); "
+                "refusing destructive recovery"
+            )
+        if len(captured_patch) != expected_delta_bytes:
+            return head, (
+                f"the captured local delta at {patch_path} changed size (recorded "
+                f"{expected_delta_bytes} bytes, found {len(captured_patch)}); refusing "
+                "destructive recovery"
+            )
+        patch_sha = hashlib.sha256(captured_patch).hexdigest()
+        if patch_sha != expected_sha:
+            return head, (
+                f"the captured local delta at {patch_path} changed after capture (recorded "
+                f"{expected_sha[:12]}, found {patch_sha[:12]}); refusing destructive recovery"
+            )
+    else:
+        try:
+            unexpected_patch_size = patch_path.stat().st_size
+        except FileNotFoundError:
+            unexpected_patch_size = 0
+        except OSError as exc:
+            return head, (
+                f"could not inspect the local-delta path {patch_path} ({exc}); refusing "
+                "destructive recovery"
+            )
+        if unexpected_patch_size:
+            return head, (
+                f"the state records no local delta but {patch_path} contains "
+                f"{unexpected_patch_size} bytes; refusing destructive recovery"
+            )
+
     diff_probe = git.exec("diff", "--binary", "HEAD")
     if diff_probe.returncode != 0:
         detail = diff_probe.stderr.strip() or f"exit {diff_probe.returncode}"
@@ -1584,10 +1648,11 @@ def rollback(
     A positive size means the patch must exist and apply: a deleted or emptied
     patch is a lost delta, not "nothing to restore", and must not be reported as
     a completed rollback.  *expected_delta_sha256* is the digest recorded for
-    the same capture; the reset is refused when HEAD, the index or the current
-    tracked delta no longer match that captured state.  A refusal changes
-    nothing on disk: ``reset_code`` is ``-1``, ``patch_applied`` stays ``None``
-    and ``refused`` is true.
+    the same capture; the reset is refused when the patch's size or digest does
+    not match it, or when HEAD, the index or the current tracked delta no longer
+    match that captured state.  A refusal changes nothing on disk:
+    ``reset_code`` is ``-1``, ``patch_applied`` stays ``None`` and ``refused``
+    is true.
     """
     head_before, refusal = _snapshot_reset_refusal(
         spec,
@@ -1610,7 +1675,11 @@ def rollback(
     detail_parts: list[str] = []
     if reset.returncode != 0:
         detail_parts.append(reset.stderr.strip() or f"reset exit {reset.returncode}")
-    if patch_path.is_file() and patch_path.stat().st_size > 0:
+    if (
+        expected_delta_bytes > 0
+        and patch_path.is_file()
+        and patch_path.stat().st_size > 0
+    ):
         applied = git.exec("apply", "--binary", str(patch_path))
         patch_applied = applied.returncode == 0
         if not patch_applied:
@@ -1684,6 +1753,8 @@ def make_plan(
         gate_log=state_directory / f"gate-{run_id}.log",
         user=user,
         group=group,
+        systemd_run=_pin_executable("systemd-run"),
+        systemctl=_pin_executable("systemctl"),
     )
 
 
@@ -2059,6 +2130,7 @@ class ExecutionSpec:
     verifier: pathlib.Path
     health_attempts: int
     health_interval_s: int
+    systemctl: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2083,6 +2155,7 @@ def _execution_spec(plan: DeployPlan) -> ExecutionSpec:
         verifier=plan.verifier,
         health_attempts=plan.health_attempts,
         health_interval_s=plan.health_interval_s,
+        systemctl=plan.systemctl,
     )
 
 
@@ -2161,7 +2234,7 @@ def poll_health(
 
 
 def _restart(spec: ExecutionSpec, run: CommandRunner) -> CommandResult:
-    return run(build_restart_argv(spec.unit), timeout=RESTART_TIMEOUT_S)
+    return run(build_restart_argv(spec.unit, spec.systemctl or None), timeout=RESTART_TIMEOUT_S)
 
 
 def _recover(
@@ -2269,6 +2342,7 @@ def cmd_execute(
         verifier=repo / "scripts" / "verify_post_restart.py",
         health_attempts=args.health_attempts,
         health_interval_s=args.health_interval,
+        systemctl=getattr(args, "systemctl", None) or "",
     )
     base = {
         "run_id": spec.run_id,
@@ -2620,6 +2694,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--health-attempts", type=int, default=DEFAULT_HEALTH_ATTEMPTS)
     execute.add_argument("--health-interval", type=int, default=DEFAULT_HEALTH_INTERVAL_S)
     execute.add_argument("--python", default=None)
+    execute.add_argument("--systemctl", default="")
 
     return parser
 
