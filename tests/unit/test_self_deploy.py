@@ -274,6 +274,10 @@ class FakeWorld:
 
         return tool.run_command(argv, cwd=cwd, timeout=timeout, env=env)
 
+    def terminal_free(self, argv, *, timeout=None):
+        """A terminal-free permission probe succeeds unless a test says otherwise."""
+        return tool.CommandResult(tuple(str(part) for part in argv), 0, "", "")
+
 
 def run_main(args: list[str], world: FakeWorld) -> int:
     return tool.main(args, run=world, sleep=lambda _seconds: None)
@@ -643,6 +647,31 @@ def test_refuses_when_non_interactive_sudo_is_unavailable(tmp_path, capsys):
 
     assert code == tool.EXIT_REFUSED
     assert "REFUSED [sudo_unavailable]" in capsys.readouterr().err
+    assert world.schedule_calls == []
+
+
+def test_refuses_a_sudo_policy_that_requires_a_terminal(tmp_path, capsys):
+    """A terminal-only policy cannot authorize the detached worker's restarts."""
+    deployment = make_deployment(tmp_path)
+
+    class RequireTTY(FakeWorld):
+        def terminal_free(self, argv, *, timeout=None):
+            return tool.CommandResult(
+                tuple(str(part) for part in argv),
+                1,
+                "",
+                "sudo: a terminal is required to authenticate",
+            )
+
+    world = RequireTTY(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_tty_required]" in error
+    assert "terminal" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
     assert world.schedule_calls == []
 
 
@@ -1045,6 +1074,23 @@ def test_a_noprefix_diff_config_cannot_break_delta_restore(tmp_path, capsys):
     assert config.read_text() == CONFIG_DELTA
     record = load_state(deployment)["runs"][-1]
     assert record["local_delta"]["bytes"] > 0
+    assert record["rollback"]["patch_applied"] is True
+
+
+def test_a_colored_diff_config_cannot_corrupt_the_delta(tmp_path, capsys):
+    """ANSI color bytes make the captured patch unappliable to the real tree."""
+    deployment = make_deployment(tmp_path)
+    config = deployment.work / "config" / "global.settings.yaml"
+    git(deployment.work, "config", "color.diff", "always")
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert config.read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["local_delta"]["bytes"] > 0
+    assert b"\x1b[" not in pathlib.Path(record["local_delta"]["path"]).read_bytes()
     assert record["rollback"]["patch_applied"] is True
 
 

@@ -212,6 +212,8 @@ def run_command(
     cwd: pathlib.Path | None = None,
     timeout: float | None = None,
     env: Mapping[str, str] | None = None,
+    stdin: int | None = None,
+    start_new_session: bool = False,
 ) -> CommandResult:
     """Run *argv* without a shell; never raise for a missing binary or timeout."""
     argv_list = [str(part) for part in argv]
@@ -225,6 +227,8 @@ def run_command(
             text=False,
             timeout=timeout,
             env=dict(env) if env is not None else None,
+            stdin=stdin,
+            start_new_session=start_new_session,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -981,6 +985,44 @@ def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
     return bool(covered) and not denied
 
 
+def _probe_sudo_without_a_tty(plan: "DeployPlan", run: CommandRunner) -> None:
+    """Prove the exact grants work without the operator's terminal.
+
+    The detached worker has no tty.  A ``requiretty`` policy can still allow
+    ``sudo -n -l`` and the matching NOPASSWD rules from this terminal, while
+    denying the worker's restart and recovery restart.  Probe each required
+    command from a new session with stdin closed and fail before any mutation.
+    """
+    terminal_free = getattr(run, "terminal_free", None)
+    for command, command_argv in passwordless_sudo_requirements(plan).items():
+        argv = ["sudo", "-n", "-l", *command_argv]
+        if terminal_free is not None:
+            result = terminal_free(argv, timeout=SUDO_TIMEOUT_S)
+        elif run is run_command:
+            result = run_command(
+                argv,
+                timeout=SUDO_TIMEOUT_S,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            # A caller-supplied runner has no terminal-free channel; let it
+            # decide while the production path above remains tty-free.
+            result = run(argv, timeout=SUDO_TIMEOUT_S)
+        if result.returncode != 0:
+            detail = (
+                result.stderr.strip()
+                or result.stdout.strip()
+                or f"exit {result.returncode}"
+            )
+            raise Refusal(
+                "sudo_tty_required",
+                f"the detached worker cannot use the {command} grant without a terminal "
+                f"({detail}); a requiretty policy would deny both restart attempts after the "
+                "checkout had already advanced",
+            )
+
+
 def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> None:
     """Prove the checkout is the deployed tree, the unit exists and nothing is pending."""
     load_state = systemctl_show("LoadState", plan.unit, run)
@@ -1047,6 +1089,7 @@ def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> N
             "argument-restricted rule must name exactly the argv the worker runs",
             {"missing": missing},
         )
+    _probe_sudo_without_a_tty(plan, run)
 
 
 def default_python(repo: pathlib.Path) -> str:
@@ -1414,6 +1457,7 @@ def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
         "--binary",
         "--no-textconv",
         "--no-ext-diff",
+        "--no-color",
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "HEAD",
@@ -1640,6 +1684,7 @@ def _snapshot_reset_refusal(
         "--binary",
         "--no-textconv",
         "--no-ext-diff",
+        "--no-color",
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "HEAD",
