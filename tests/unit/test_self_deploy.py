@@ -464,6 +464,24 @@ def _nopasswd(body: str, command_argv: list[str]) -> bool:
             ["systemctl", "restart", UNIT],
             False,
         ),
+        # A later matching PASSWD rule overrides an earlier broad grant.
+        (
+            f"    (root) NOPASSWD: ALL, PASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        (
+            "    (root) NOPASSWD: ALL\n"
+            f"    (root) PASSWD: /usr/bin/systemctl restart {UNIT}",
+            ["systemctl", "restart", UNIT],
+            False,
+        ),
+        (
+            f"    (root) PASSWD: /usr/bin/systemctl restart {UNIT}\n"
+            "    (root) NOPASSWD: ALL",
+            ["systemctl", "restart", UNIT],
+            True,
+        ),
     ],
 )
 def test_nopasswd_matching_requires_the_complete_command(body, command_argv, expected):
@@ -773,6 +791,31 @@ def test_refuses_a_wildcard_exclusion_that_may_cover_the_restart(tmp_path, capsy
     assert world.schedule_calls == []
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"    (root) NOPASSWD: ALL, PASSWD: /usr/bin/systemctl restart {UNIT}\n",
+        "    (root) NOPASSWD: ALL\n"
+        f"    (root) PASSWD: /usr/bin/systemctl restart {UNIT}\n",
+    ],
+)
+def test_refuses_a_password_override_after_a_broad_nopasswd_grant(
+    tmp_path, capsys, body
+):
+    """Sudo applies the later matching PASSWD rule, so the worker cannot restart."""
+    deployment = make_deployment(tmp_path)
+    world = _sudo_listing_world(deployment, body)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [sudo_password_required]" in error
+    assert "systemctl" in error
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
 # ── The successful path and its rollback ─────────────────────────────
 
 
@@ -906,6 +949,25 @@ def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, c
     assert record["gate"]["exit_code"] == 1
     assert record["rollback"]["head"] == deployment.base
     assert record["rollback"]["patch_applied"] is True
+
+
+def test_a_crlf_delta_is_captured_and_restored_byte_for_byte(tmp_path, capsys):
+    """A text-mode diff drops CR from the patch, so applying it loses CRLF."""
+    crlf_delta = CONFIG_DELTA.replace("\n", "\r\n")
+    deployment = make_deployment(tmp_path, delta_text=crlf_delta)
+    config = deployment.work / "config" / "global.settings.yaml"
+    expected = crlf_delta.encode("utf-8")
+    assert config.read_bytes() == expected
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert config.read_bytes() == expected
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "gate_failed"
+    assert record["rollback"]["patch_applied"] is True
+    assert b"\r\n" in pathlib.Path(record["local_delta"]["path"]).read_bytes()
 
 
 def test_a_gate_failure_does_not_reset_over_an_edit_staged_during_the_gate(tmp_path, capsys):
@@ -1472,6 +1534,60 @@ def test_worker_refuses_to_reset_over_a_commit_made_during_the_health_retries(tm
     assert record["status"] == "rollback_failed"
     assert record["execution"]["rollback"]["refused"] is True
     assert "neither the previous commit" in record["execution"]["rollback"]["detail"]
+    assert len(world.restart_calls) == 1
+
+
+@pytest.mark.parametrize("shape", ["file", "directory", "ignored-file"])
+def test_worker_refuses_to_overwrite_a_target_deleted_path_recreated_during_health(
+    tmp_path, capsys, shape
+):
+    """Restoring the previous tree would overwrite the recreated untracked content."""
+    deployment = make_deployment(tmp_path)
+    readme = deployment.work / "README.md"
+    if shape == "ignored-file":
+        gitignore = deployment.seed / ".gitignore"
+        gitignore.write_text(gitignore.read_text() + "README.md\n")
+    (deployment.seed / "README.md").unlink()
+    commit(deployment.seed, "delete README.md")
+    git(deployment.seed, "push", "origin", "main")
+    git(deployment.work, "fetch", "origin")
+    deployment.target = git(deployment.work, "rev-parse", "origin/main")
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    assert not readme.exists()
+    newer = "# operator recreation during the health retries\n"
+    recreated = readme / "notes.txt" if shape == "directory" else readme
+
+    def recreate() -> None:
+        if readme.exists():
+            return
+        if shape == "directory":
+            readme.mkdir()
+            (readme / "notes.txt").write_text(newer)
+        else:
+            readme.write_text(newer)
+
+    class RecreateAfterTargetDeletion(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            argv = [str(part) for part in argv]
+            if any(part.endswith("verify_post_restart.py") for part in argv):
+                recreate()
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = RecreateAfterTargetDeletion(deployment, health_rcs=[1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert recreated.read_text() == newer
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert "untracked or ignored" in rollback["detail"]
+    assert "README.md" in rollback["detail"]
+    assert record["execution"]["delta_restored"] is False
     assert len(world.restart_calls) == 1
 
 

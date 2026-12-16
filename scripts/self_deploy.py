@@ -43,19 +43,23 @@ Hard rules encoded here:
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  A rollback first
   proves that HEAD, the index and the current tracked delta are still the
-  captured deployment state and refuses the destructive reset otherwise, so an
-  operator edit made after the capture is never silently overwritten.  Recovery
-  counts as complete only when both the checkout and the delta are restored; a
-  capture the state records as non-empty must still exist and apply, or the
-  outcome is ``rollback_failed``;
+  captured deployment state, and that no untracked or ignored path would be
+  overwritten by restoring the previous tree, and refuses the destructive reset
+  otherwise.  An operator edit made after the capture is therefore never
+  silently overwritten.  Recovery counts as complete only when both the
+  checkout and the delta are restored; a capture the state records as
+  non-empty must still exist and apply, or the outcome is ``rollback_failed``;
 * the state file, gate log and delta patch are created ``0600`` exclusively
   (and the state directory ``0700``) before any content is written, so a
-  shared ``--state-file`` directory and a permissive umask cannot expose them;
+  shared ``--state-file`` directory and a permissive umask cannot expose them.
+  The delta patch is captured, hashed and re-applied as exact bytes, so CRLF
+  and binary content survive the round trip;
 * passwordless sudo must cover the **complete** ``systemd-run`` and
   ``systemctl restart <unit>`` commands the worker runs: a cached ticket does
   not survive the detached unit, an argument-restricted grant covers only the
   exact argv it names, a rule scoped to another runas user does not authorize
-  the worker's root invocation, and an exclusion whose match cannot be decided
+  the worker's root invocation, a later matching ``PASSWD:`` rule overrides an
+  earlier ``NOPASSWD:`` grant, and an exclusion whose match cannot be decided
   (such as a wildcard) fails closed.
 
 State lives in ``data/self-deploy/`` (gitignored): ``state.json`` records every
@@ -166,11 +170,24 @@ class CommandResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+    #: Exact stdout bytes, kept for Git patches: text decoding must not
+    #: normalize CRLF or binary content.
+    stdout_bytes: bytes | None = None
 
     def tail(self, lines: int = 20) -> str:
         """Return the last *lines* of stdout+stderr, for logs and state."""
         text = "\n".join(part for part in (self.stdout.strip(), self.stderr.strip()) if part)
         return "\n".join(text.splitlines()[-lines:])
+
+
+def _command_result_state(result: CommandResult) -> dict:
+    """The JSON-safe state view; raw patch bytes never enter the state file."""
+    return {
+        "argv": list(result.argv),
+        "returncode": result.returncode,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+    }
 
 
 CommandRunner = Callable[..., CommandResult]
@@ -190,22 +207,45 @@ def run_command(
             argv_list,
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
-            text=True,
+            # Bytes, not text: ``text=True`` rewrites embedded CRLF (and can
+            # mangle binary data), which corrupts a captured Git patch.
+            text=False,
             timeout=timeout,
             env=dict(env) if env is not None else None,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        return CommandResult(tuple(argv_list), 124, _as_text(exc.stdout), f"timed out after {timeout}s")
+        stdout_bytes = _as_bytes(exc.stdout)
+        return CommandResult(
+            tuple(argv_list),
+            124,
+            _as_text(stdout_bytes),
+            f"timed out after {timeout}s",
+            stdout_bytes,
+        )
     except OSError as exc:
         return CommandResult(tuple(argv_list), 127, "", str(exc))
-    return CommandResult(tuple(argv_list), proc.returncode, proc.stdout, proc.stderr)
+    return CommandResult(
+        tuple(argv_list),
+        proc.returncode,
+        _as_text(proc.stdout),
+        _as_text(proc.stderr),
+        proc.stdout or b"",
+    )
 
 
 def _as_text(value: object) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", "replace")
     return "" if value is None else str(value)
+
+
+def _as_bytes(value: object) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if value is None:
+        return b""
+    return str(value).encode("utf-8")
 
 
 def utc_now() -> str:
@@ -803,30 +843,38 @@ def _strip_sudoers_tags(spec: str, nopasswd: bool) -> tuple[str, bool]:
         remaining = remaining[marker + 1 :].strip()
 
 
-def _nopasswd_specs(listing: str) -> Iterator[tuple[str, bool]]:
-    """Every root-applicable ``(spec, negated)`` tagged NOPASSWD in a listing.
+def _sudoers_command_specs(listing: str) -> Iterator[tuple[str, bool, bool]]:
+    """Every root-applicable ``(spec, negated, nopasswd)`` in listing order.
 
     A ``sudo -n -l`` line is a ``Cmnd_Spec_List``: both the Runas_Spec and the
     tag attach to the command they precede and are inherited by later commands
     on that line until overridden.  Specs whose runas list does not permit root
     are skipped, because the worker's ``sudo -n`` invocation runs as root and
-    such a rule cannot authorize it.
+    such a rule cannot authorize it.  Every command specification is yielded,
+    including password-required ones: a later matching rule overrides the
+    authentication tag of an earlier one, also when the rules are printed on
+    separate lines.
     """
     for line in listing.replace("\\\n", " ").splitlines():
-        if "NOPASSWD:" not in line:
-            continue
         runas: str | None = None
         nopasswd = False
         for chunk in _split_sudoers_specs(line):
             spec, runas = _split_runas_spec(chunk, runas)
             spec, nopasswd = _strip_sudoers_tags(spec, nopasswd)
-            if not spec or not nopasswd or not _runas_authorizes_root(runas):
+            if not spec or not _runas_authorizes_root(runas):
                 continue
             negated = spec.startswith("!")
             if negated:
                 spec = spec[1:].strip()
             if spec:
-                yield spec, negated
+                yield spec, negated, nopasswd
+
+
+def _nopasswd_specs(listing: str) -> Iterator[tuple[str, bool]]:
+    """Every ``(spec, negated)`` whose inherited tag at that point is NOPASSWD."""
+    for spec, negated, nopasswd in _sudoers_command_specs(listing):
+        if nopasswd:
+            yield spec, negated
 
 
 def _spec_arguments(spec: str) -> tuple[str, tuple[str, ...]]:
@@ -878,23 +926,30 @@ def _nopasswd_covers(listing: str, command_argv: Sequence[str]) -> bool:
     splitting used to let ``NOPASSWD: /usr/bin/systemctl status <unit>``
     authorize ``systemctl restart <unit>``; this fails closed instead.  A
     negated spec that cannot be decided may still exclude the command, so it
-    counts as a denial rather than being skipped.
+    counts as a denial rather than being skipped.  Matching specifications are
+    resolved in listing order: the last proven match decides whether the
+    command is passwordless, and an undecidable later password-required spec
+    fails closed because it may override an earlier broad grant.
     """
     argv = [str(part) for part in command_argv]
     if not argv:
         return False
     command = argv[0].rsplit("/", 1)[-1]
     needed = tuple(argv[1:])
-    granted = False
+    covered: bool | None = None
     denied = False
-    for spec, negated in _nopasswd_specs(listing):
+    for spec, negated, nopasswd in _sudoers_command_specs(listing):
         covers = _spec_covers(spec, command, needed)
         if negated:
             if covers is None or covers:
                 denied = True
         elif covers is True:
-            granted = True
-    return granted and not denied
+            covered = nopasswd
+        elif covers is None and not nopasswd:
+            # A later password requirement that might match would override the
+            # earlier grant; leave the command unproven rather than grant it.
+            covered = False
+    return bool(covered) and not denied
 
 
 def check_environment(plan: "DeployPlan", run: CommandRunner = run_command) -> None:
@@ -1089,19 +1144,13 @@ def build_merge_argv(target: str) -> list[str]:
     return ["merge", "--ff-only", "--no-overwrite-ignore", target]
 
 
-def _open_private_temp(path: pathlib.Path) -> TextIO:
-    """Create *path* exclusively with mode 0600 before any content is written.
-
-    ``path.open("w")`` inherits the umask, so under ``022`` a captured delta or
-    gate log exists as 0644 until the later ``chmod``; an interruption in that
-    window leaves the operator's configuration readable by every user.  Creating
-    the file exclusively also refuses to follow a pre-existing symlink.
-    """
+def _create_private_file(path: pathlib.Path) -> int:
+    """Create *path* exclusively with mode 0600 and return its descriptor."""
     path = pathlib.Path(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     for _attempt in range(3):
         try:
-            descriptor = os.open(path, flags, 0o600)
+            return os.open(path, flags, 0o600)
         except FileExistsError:
             # A crashed run can leave the fixed temporary name behind.  Unlinking
             # removes that name (a symlink is not followed) and the next attempt
@@ -1110,9 +1159,18 @@ def _open_private_temp(path: pathlib.Path) -> TextIO:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
-            continue
-        return os.fdopen(descriptor, "w", encoding="utf-8")
     raise SelfDeployError(f"cannot create a private temporary file at {path}")
+
+
+def _open_private_temp(path: pathlib.Path) -> TextIO:
+    """Create *path* exclusively with mode 0600 before any content is written.
+
+    ``path.open("w")`` inherits the umask, so under ``022`` a captured delta or
+    gate log exists as 0644 until the later ``chmod``; an interruption in that
+    window leaves the operator's configuration readable by every user.  Creating
+    the file exclusively also refuses to follow a pre-existing symlink.
+    """
+    return os.fdopen(_create_private_file(path), "w", encoding="utf-8")
 
 
 # ── State store ───────────────────────────────────────────────────────
@@ -1250,6 +1308,32 @@ def _write_private(path: pathlib.Path, text: str) -> None:
     _fsync_directory(path.parent)
 
 
+def _write_private_bytes(path: pathlib.Path, data: bytes) -> None:
+    """Write *data* byte-for-byte to a 0600 file atomically.
+
+    The captured delta is a Git patch, not text: newline translation or an
+    appended newline corrupts CRLF content and binary hunks, and the patch must
+    apply exactly against the tree the operator edited.
+    """
+    path = pathlib.Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    descriptor = _create_private_file(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_directory(path.parent)
+
+
 # ── Gate, fast-forward, rollback ──────────────────────────────────────
 
 
@@ -1286,17 +1370,17 @@ def run_gate(
 
 
 def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
-    """Capture the delta and return its size plus the digest of the exact diff."""
+    """Capture the delta and return its size plus the digest of the exact diff bytes."""
     result = git.exec("diff", "--binary", "HEAD")
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit {result.returncode}"
         raise SelfDeployError(f"could not capture the local delta: {detail}")
-    encoded = result.stdout.encode("utf-8")
-    digest = hashlib.sha256(encoded).hexdigest()
-    if not encoded:
+    raw = result.stdout_bytes if result.stdout_bytes is not None else result.stdout.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    if not raw:
         return 0, digest
-    _write_private(plan.patch_path, result.stdout)
-    return len(encoded), digest
+    _write_private_bytes(plan.patch_path, raw)
+    return len(raw), digest
 
 
 def capture_local_delta(plan: DeployPlan, git: Git) -> int:
@@ -1335,6 +1419,61 @@ def _rollback_summary(plan: DeployPlan, result: RollbackResult) -> str:
     )
 
 
+def _untracked_paths_the_reset_would_destroy(
+    spec: "ExecutionSpec", git: Git
+) -> tuple[tuple[str, ...] | None, str]:
+    """Untracked or ignored paths restoring *previous* would overwrite.
+
+    ``git reset --hard`` writes the previous tree over whatever occupies its
+    paths.  ``git status`` hides ignored files, and the tracked/index checks see
+    neither shape, so both lists come from ``git ls-files`` and are compared
+    with the previous tree on whole path components.  A file at a path the
+    previous commit tracks, a file where that tree needs a directory, and a
+    file inside a path the previous tree tracks as a file all count.
+    Returns ``(paths, refusal_detail)``; empty paths with no detail means safe.
+    """
+    tree_probe = git.exec("ls-tree", "-r", "-z", "--name-only", spec.previous)
+    if tree_probe.returncode != 0:
+        detail = tree_probe.stderr.strip() or f"exit {tree_probe.returncode}"
+        return None, (
+            f"could not inspect the previous tree ({detail}); refusing destructive recovery"
+        )
+    tracked = {path for path in tree_probe.stdout.split("\0") if path}
+    tracked_directories: set[str] = set()
+    for path in tracked:
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            tracked_directories.add("/".join(parts[:index]))
+
+    candidates: set[str] = set()
+    for arguments in (
+        ("ls-files", "--others", "--exclude-standard", "-z"),
+        ("ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
+    ):
+        probe = git.exec(*arguments)
+        if probe.returncode != 0:
+            detail = probe.stderr.strip() or f"exit {probe.returncode}"
+            return None, (
+                f"could not inspect untracked or ignored paths ({detail}); "
+                "refusing destructive recovery"
+            )
+        candidates.update(path for path in probe.stdout.split("\0") if path)
+
+    destroyed: list[str] = []
+    for candidate in sorted(candidates):
+        normalized = candidate.rstrip("/")
+        if not normalized:
+            continue
+        parts = normalized.split("/")
+        if (
+            normalized in tracked
+            or normalized in tracked_directories
+            or any("/".join(parts[:index]) in tracked for index in range(1, len(parts)))
+        ):
+            destroyed.append(normalized)
+    return tuple(destroyed), ""
+
+
 def _snapshot_reset_refusal(
     spec: "ExecutionSpec",
     git: Git,
@@ -1347,12 +1486,13 @@ def _snapshot_reset_refusal(
     ``git reset --hard`` destroys the working tree and the index.  The
     deployment captured the tree at *previous* and then fast-forwarded it to
     *target*, so a safe rollback must find one of those two commits at HEAD, an
-    index that still matches HEAD, and a tracked working-tree delta identical
-    to the captured snapshot.  Any other state may contain an operator edit
-    made after the capture (for example during the health retries); the reset
-    would silently replace it with the older snapshot, so the rollback refuses
-    instead.  Returns ``(current_head, refusal_detail)``; an empty detail means
-    the reset is safe.
+    index that still matches HEAD, a tracked working-tree delta identical to
+    the captured snapshot, and no untracked/ignored content the reset would
+    overwrite.  Any other state may contain an operator edit made after the
+    capture (for example during the health retries); the reset would silently
+    replace it with the older snapshot, so the rollback refuses instead.
+    Returns ``(current_head, refusal_detail)``; an empty detail means the reset
+    is safe.
     """
     head_probe = git.exec("rev-parse", "HEAD")
     head = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
@@ -1392,6 +1532,17 @@ def _snapshot_reset_refusal(
             "snapshot; refusing to reset over them"
         )
 
+    destroyed, path_refusal = _untracked_paths_the_reset_would_destroy(spec, git)
+    if path_refusal:
+        return head, path_refusal
+    if destroyed:
+        shown = ", ".join(destroyed[:5])
+        more = f" (+{len(destroyed) - 5} more)" if len(destroyed) > 5 else ""
+        return head, (
+            f"restoring {spec.previous[:12]} would overwrite untracked or ignored "
+            f"path(s): {shown}{more}; refusing destructive recovery"
+        )
+
     expected_sha = expected_delta_sha256
     if expected_sha is None:
         if expected_delta_bytes > 0:
@@ -1406,7 +1557,12 @@ def _snapshot_reset_refusal(
         return head, (
             f"could not inspect the current tracked delta ({detail}); refusing destructive recovery"
         )
-    current_sha = hashlib.sha256(diff_probe.stdout.encode("utf-8")).hexdigest()
+    diff_bytes = (
+        diff_probe.stdout_bytes
+        if diff_probe.stdout_bytes is not None
+        else diff_probe.stdout.encode("utf-8")
+    )
+    current_sha = hashlib.sha256(diff_bytes).hexdigest()
     if current_sha != expected_sha:
         return head, (
             f"the current tracked delta changed after capture (captured {expected_sha[:12]}, "
@@ -2068,10 +2224,10 @@ def _recover(
         "started_at": (existing.get("execution") or {}).get("started_at") or utc_now(),
         "finished_at": utc_now(),
         "failed_stage": failed_stage,
-        "first_restart": dataclasses.asdict(first_restart) if first_restart else None,
+        "first_restart": _command_result_state(first_restart) if first_restart else None,
         "first_health": dataclasses.asdict(first_health) if first_health else None,
         "rollback": dataclasses.asdict(rollback_result),
-        "rollback_restart": dataclasses.asdict(restart) if restart else None,
+        "rollback_restart": _command_result_state(restart) if restart else None,
         "rollback_health": dataclasses.asdict(health) if health else None,
         "delta_restored": delta_restored,
     }
@@ -2237,7 +2393,7 @@ def cmd_execute(
                     or utc_now(),
                     "finished_at": utc_now(),
                     "failed_stage": None,
-                    "first_restart": dataclasses.asdict(restart),
+                    "first_restart": _command_result_state(restart),
                     "first_health": dataclasses.asdict(health),
                     "rollback": None,
                     "rollback_restart": None,
