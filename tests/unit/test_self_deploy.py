@@ -1206,6 +1206,38 @@ def test_schedule_failure_rolls_the_checkout_back_and_never_restarts(tmp_path, c
     assert world.restart_calls == []
 
 
+def test_a_timed_out_submission_is_uncertain_and_is_not_rolled_back(tmp_path, capsys):
+    """systemd may accept the timer before the client times out; never claim otherwise."""
+    deployment = make_deployment(tmp_path)
+
+    class AcceptedThenTimedOut(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if any(pathlib.Path(part).name == "systemd-run" for part in parts):
+                self.schedule_calls.append(parts)
+                self.transient_active = "active"
+                self.transient_load = "loaded"
+                return tool.CommandResult(tuple(parts), 124, "", "timed out after 60s")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = AcceptedThenTimedOut(deployment)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_ERROR
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    assert world.restart_calls == []
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "schedule_uncertain"
+    assert record["scheduled"]["exit_code"] == 124
+    assert record["scheduled"]["submission"] == "present"
+    assert record.get("rollback") is None
+    error = capsys.readouterr().err
+    assert "uncertain" in error.lower()
+    assert "nothing will restart" not in error
+
+
 def test_dry_run_is_write_free_and_prints_the_detached_command(tmp_path, capsys):
     deployment = make_deployment(tmp_path)
     world = FakeWorld(deployment)
@@ -1451,6 +1483,65 @@ def test_worker_records_a_failed_rollback_when_the_previous_commit_does_not_heal
     assert record["execution"]["rollback"]["head"] == deployment.base
     assert record["execution"]["rollback_restart"]["returncode"] == 1
     assert "rollback_failed" in capsys.readouterr().out
+
+
+def test_worker_does_not_restart_after_a_failed_reset(tmp_path, capsys):
+    """A partial reset must not be restarted into production."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+
+    class ResetFails(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if "reset" in parts and "--hard" in parts:
+                return tool.CommandResult(tuple(parts), 1, "", "simulated reset failure")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = ResetFails(deployment, restart_rcs=[0, 0], health_rcs=[1, 1, 0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["reset_code"] == 1
+    assert rollback["head_matches_previous"] is False
+    assert record["execution"]["rollback_restart"] is None
+    assert record["execution"]["rollback_health"] is None
+    assert "not restarting" in capsys.readouterr().out
+
+
+def test_worker_does_not_restart_after_a_failed_patch_application(tmp_path, capsys):
+    """A successful reset without the operator's delta is still unsafe to restart."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+
+    class ApplyFails(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if "apply" in parts and "--binary" in parts:
+                return tool.CommandResult(tuple(parts), 1, "", "simulated apply failure")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = ApplyFails(deployment, restart_rcs=[0, 0], health_rcs=[1, 1, 0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["reset_code"] == 0
+    assert rollback["head_matches_previous"] is True
+    assert rollback["patch_applied"] is False
+    assert record["execution"]["rollback_restart"] is None
+    assert record["execution"]["rollback_health"] is None
+    assert "not restarting" in capsys.readouterr().out
 
 
 def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, capsys):

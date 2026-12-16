@@ -36,6 +36,11 @@ Hard rules encoded here:
   path, and the unit is created with a short ``--on-active`` delay so the
   operator can see the plan before it fires.  Its worker waits longer for the
   scheduling lock than ``run`` can hold it;
+* a failed ``systemd-run`` is reconciled before any rollback: a timeout is
+  ambiguous because systemd may have accepted the timer first, so only a
+  non-timeout failure whose timer and service are both proven absent and
+  inactive rolls back; any other failure records ``schedule_uncertain`` and
+  leaves the checkout on the target for the operator to inspect;
 * the worker re-checks ``HEAD`` and the deployment-code paths immediately before
   restarting, so code changed after the gate is neither restarted nor reported
   as deployed;
@@ -49,7 +54,10 @@ Hard rules encoded here:
   An operator edit made after the capture is therefore never silently
   overwritten.  Recovery counts as complete only when both the checkout and the
   delta are restored; a capture the state records as non-empty must still exist
-  and apply, or the outcome is ``rollback_failed``;
+  and apply, or the outcome is ``rollback_failed``.  The service is restarted
+  again only after a successful reset, a HEAD that equals the previous commit
+  and a restored delta; a partial recovery records ``rollback_failed`` and
+  leaves the repair to the operator instead of deploying the partial tree;
 * the state file, gate log and delta patch are created ``0600`` exclusively
   (and the state directory ``0700``) before any content is written, so a
   shared ``--state-file`` directory and a permissive umask cannot expose them.
@@ -2081,6 +2089,46 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         scheduled = run(argv, cwd=plan.repo, timeout=SCHEDULE_TIMEOUT_S)
         if scheduled.returncode != 0:
             detail = scheduled.stderr.strip() or scheduled.stdout.strip() or f"exit {scheduled.returncode}"
+            observation, observed = _transient_unit_observation(plan, run)
+            # A timeout does not prove the request was not accepted: systemd may
+            # have created the timer before the client stopped waiting.  Even an
+            # absent unit now can be created by a request still in flight, so a
+            # timed-out submission is always uncertain.  A different nonzero
+            # result may be rolled back only after proving both units are absent
+            # and inactive; otherwise no destructive rollback is safe.
+            uncertain = scheduled.returncode == 124 or observation is not False
+            if uncertain:
+                submission = (
+                    "unverifiable"
+                    if observation is None
+                    else "present"
+                    if observation is True
+                    else "unknown"
+                )
+                store.update(
+                    plan.run_id,
+                    status="schedule_uncertain",
+                    finished_at=utc_now(),
+                    detail=(
+                        "systemd-run did not return a definitive refusal; the transient "
+                        "unit may have been submitted"
+                    ),
+                    scheduled={
+                        "at": utc_now(),
+                        "exit_code": scheduled.returncode,
+                        "detail": detail,
+                        "argv": argv,
+                        "submission": submission,
+                        "observation": observed,
+                    },
+                    rollback=None,
+                )
+                raise SelfDeployError(
+                    f"systemd-run {'timed out' if scheduled.returncode == 124 else 'failed'} "
+                    f"and the submission is uncertain ({submission}): {detail}. The checkout "
+                    f"was left on the target and no rollback was attempted; inspect "
+                    f"`systemctl status {plan.transient_unit}` before retrying"
+                )
             rollback_result = rollback(
                 _execution_spec(plan),
                 Git(repo, run),
@@ -2190,6 +2238,42 @@ def _restore_before_schedule(
     print(f"{detail}; {_rollback_summary(plan, rollback_result)}")
 
 
+def _transient_unit_observation(
+    plan: DeployPlan, run: CommandRunner
+) -> tuple[bool | None, dict]:
+    """Whether the transient timer or service currently exists.
+
+    ``True`` means a unit is loaded or active, ``False`` means both are absent
+    and inactive, and ``None`` means at least one query failed, so absence
+    cannot be proven.  A failed submission is only rolled back after ``False``.
+    """
+    observed: dict[str, dict[str, object]] = {}
+    unknown = False
+    present = False
+    for name in (f"{plan.transient_unit}.timer", f"{plan.transient_unit}.service"):
+        for prop in ("LoadState", "ActiveState"):
+            result = run(
+                ["systemctl", "show", "-p", prop, "--value", name],
+                timeout=SYSTEMCTL_TIMEOUT_S,
+            )
+            value = result.stdout.strip()
+            observed[f"{name}:{prop}"] = {
+                "returncode": result.returncode,
+                "value": value,
+                "stderr": result.stderr.strip(),
+            }
+            if result.returncode != 0:
+                unknown = True
+                continue
+            if prop == "LoadState" and value not in ("", "not-found"):
+                present = True
+            elif prop == "ActiveState" and value in ACTIVE_UNIT_STATES:
+                present = True
+    if unknown:
+        return None, observed
+    return present, observed
+
+
 def _health_summary(output: str, exit_code: int) -> dict:
     """Keep the verdict, never the whole verifier document, in the state file."""
     summary: dict = {"exit_code": exit_code, "ok": exit_code == VERIFIER_PASS}
@@ -2267,30 +2351,34 @@ def _recover(
         expected_delta_bytes=expected_delta_bytes,
         expected_delta_sha256=expected_delta_sha256,
     )
-    if rollback_result.refused:
-        # The reset would have destroyed edits that are not in the captured
-        # snapshot.  Restarting here would neither restore the previous commit
-        # nor deploy the target, so record the refusal without further changes.
-        restart = None
-        health = None
-    else:
-        restart = _restart(spec, run)
-        health = (
-            poll_health(spec, run, sleep=sleep)
-            if rollback_result.head_matches_previous
-            else None
-        )
     # ``patch_applied`` is None when the state recorded no delta to restore;
     # ``rollback`` reports False when a recorded capture is gone or does not
     # apply, and only that complete truth makes the recovery complete.
-    delta_restored = not rollback_result.refused and rollback_result.patch_applied is not False
-    healthy = (
+    delta_restored = not rollback_result.refused and (
+        rollback_result.patch_applied is True
+        or (expected_delta_bytes == 0 and rollback_result.patch_applied is None)
+    )
+    recovery_complete = (
         not rollback_result.refused
+        and rollback_result.reset_code == 0
         and rollback_result.head_matches_previous
+        and delta_restored
+    )
+    if recovery_complete:
+        restart = _restart(spec, run)
+        health = poll_health(spec, run, sleep=sleep)
+    else:
+        # A failed reset, a HEAD that did not return to the previous commit or a
+        # delta that could not be restored leaves a partial tree.  Restarting
+        # it would put production on that half-restored code and configuration,
+        # so leave recovery to the operator and record no second restart.
+        restart = None
+        health = None
+    healthy = (
+        recovery_complete
         and restart is not None
         and restart.returncode == 0
         and bool(health and health.ok)
-        and delta_restored
     )
     status = "rolled_back" if healthy else "rollback_failed"
     execution = {
@@ -2310,6 +2398,20 @@ def _recover(
         print(
             f"rollback refused: {rollback_result.detail}; checkout left at "
             f"{rollback_result.head[:12] or 'unknown'}; the newer edits were not overwritten"
+        )
+        print(f"rollback outcome: {status} (delta restored: {delta_restored})")
+    elif not recovery_complete:
+        reasons: list[str] = []
+        if rollback_result.reset_code != 0:
+            reasons.append(f"reset exit {rollback_result.reset_code}")
+        if not rollback_result.head_matches_previous:
+            reasons.append(f"HEAD is {rollback_result.head[:12] or 'unknown'}, not the previous commit")
+        if not delta_restored:
+            reasons.append("the local delta was not restored")
+        print(
+            "rollback incomplete: "
+            + "; ".join(reasons or ["recovery could not be proven"])
+            + "; not restarting the service, recovery is left to the operator"
         )
         print(f"rollback outcome: {status} (delta restored: {delta_restored})")
     else:
