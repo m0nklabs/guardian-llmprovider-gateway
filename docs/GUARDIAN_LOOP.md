@@ -45,11 +45,21 @@ Hard stops:
    regardless of elapsed time or green checks.
 2. Never push to `main` or another long-lived branch, force-push, rewrite published
    history, delete branches, or overwrite another agent/operator's work.
-3. **Never restart Guardian or any service/systemd unit**, deploy code or change
-   live service configuration. The loop's model traffic passes through Guardian.
-   For code changes run `scripts/pre_restart_check.py` in an appropriate isolated
-   environment; report unavailable checks, never claim a pass. Put exact required
-   restart/deployment actions and validation in the operator batch, never execute them.
+3. **Deploy and restart are the agent's job** (operator instruction 2026-12-03),
+   never inline: restarting Guardian cuts this loop's own model traffic, so it goes
+   through a detached, health-checked procedure that outlives the session
+   (`.scratch/self-deploy/`): fast-forward the deployment checkout to the verified
+   main commit **first** (refusing when the target commit touches an operator-owned
+   dirty path), then run `scripts/pre_restart_check.py` in that checkout and require
+   every gate to pass — a gate run before the checkout validates the old tree, not
+   the commit being deployed — then hand the restart to a transient unit that polls
+   health and rolls back to the previous commit on failure; tell the operator what
+   was scheduled **before** it fires, and verify the outcome in the next run. The same
+   detached procedure may deploy caretaker (operator instruction 2026-12-15), only
+   while the bench holds the queue or no campaign is running — its shutdown drains
+   the engine it owns. Any **other** service or systemd unit still requires
+   explicit operator instruction in the session. Never deploy a commit that has not
+   been reviewed and merged, and never force-push.
 4. Never commit secrets, weaken TLS/credential isolation, print key maps, or expose
    private payloads in logs, reports or fixtures. Existing raw capture is separate
    from metadata audit; do not silently change its operator-configured behavior.
@@ -61,8 +71,10 @@ Hard stops:
 Each run starts fresh; unused budget does not accumulate:
 
 - Remediate open PR findings in coherent tested batches within the run budget.
-- At most **one new issue implementation** across the two repositories.
-- At most **one deliberate PR merge** per run, never a merge sweep.
+- At most **two new issue implementations** across the two repositories (operator
+  decision 2026-12-04).
+- At most **two deliberate PR merges** per run (operator decision 2026-12-15; was
+  one), each with its own gate walk and anchor, never a merge sweep.
 - At most **30 minutes of exploratory debugging/evaluation**; if more is needed,
   record the evidence and next scoped step. No speculative refactor/dependency churn.
 - No mandatory code output: a reproduced defect, rejected hypothesis, measured
@@ -110,13 +122,16 @@ A PR is **merge-ready** only when:
 
 A closing comment normally records change, evidence and next action; it is **not**
 a precondition for readiness. Record the waiting anchor explicitly. For this
-account the waiting window is **2 hours**, not 24. It starts after the last
-outstanding review is answered; with no findings, at the later of completed
-current-head review and green checks. Never before the latest push. Any new
+account the waiting window is the operator's live setting — read it from
+`~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md` at merge time; it was 2 hours until
+2026-12-08 and is **15 minutes** globally since then. A number written here never
+overrides that setting. It starts after the last outstanding review is answered;
+with no findings, at the later of completed current-head review and green checks.
+Never before the latest push. Any new
 activity needing a reply/fix/decision must be handled first and restarts the
 clock. Quiet/old PRs without completed review never qualify by age.
 
-Before the one deliberate merge:
+Before each deliberate merge:
 
 1. Refresh against the current base. If refreshing creates a new head, request and
    finish its review and recalculate the anchor. **Then pin the candidate SHA before
