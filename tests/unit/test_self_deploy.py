@@ -1048,6 +1048,25 @@ def test_a_noprefix_diff_config_cannot_break_delta_restore(tmp_path, capsys):
     assert record["rollback"]["patch_applied"] is True
 
 
+@pytest.mark.parametrize("whitespace", ["fix", "error"])
+def test_configured_apply_whitespace_cannot_alter_or_reject_the_delta(
+    tmp_path, capsys, whitespace
+):
+    """The captured bytes must be restored exactly, not fixed up by git apply."""
+    spaced_delta = CONFIG_BASE + "note: value   \n"
+    deployment = make_deployment(tmp_path, delta_text=spaced_delta)
+    config = deployment.work / "config" / "global.settings.yaml"
+    git(deployment.work, "config", "apply.whitespace", whitespace)
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    assert config.read_bytes() == spaced_delta.encode()
+    record = load_state(deployment)["runs"][-1]
+    assert record["rollback"]["patch_applied"] is True
+
+
 def test_a_gate_failure_does_not_reset_over_an_edit_staged_during_the_gate(tmp_path, capsys):
     """The captured snapshot covers only the unstaged delta, never a later index."""
     deployment = make_deployment(tmp_path)

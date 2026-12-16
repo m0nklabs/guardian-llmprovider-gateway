@@ -1708,7 +1708,9 @@ def rollback(
         and patch_path.is_file()
         and patch_path.stat().st_size > 0
     ):
-        applied = git.exec("apply", "--binary", str(patch_path))
+        applied = git.exec(
+            "apply", "--binary", "--whitespace=nowarn", str(patch_path)
+        )
         patch_applied = applied.returncode == 0
         if not patch_applied:
             detail_parts.append(
