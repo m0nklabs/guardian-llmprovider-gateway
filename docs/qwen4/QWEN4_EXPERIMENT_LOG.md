@@ -1373,3 +1373,75 @@ holds the cards.
 autotuning, one of those numbers is wrong by an order of magnitude; (c) the idle-release churn was
 measured at 2.66 % of run wall time on one night (118 s of replacement against 4 439.6 s), so an
 engine-hold is not justified on that evidence yet.
+
+## S22 — Strata: a manual layer split (K=18) fills the 3060 and lifts prefill 9.7 %, decode flat
+
+**Question (operator, 2026-12-15):** let Strata use as much of the VRAM as possible, the way
+`--moe-cache-mib 15500` did for llama (S20); expect the same boost. Measured in the maintenance
+window of 2026-12-15 20:25–20:38Z on the upgraded engine (**0.1.81**, control 0.1.82 / v0.2.32),
+model `qwen4-35b-a3b` (UD-Q4_K_XL GGUF, 262 144 context).
+
+**Where the VRAM actually stood** (production profile, `layer_split: auto` → K=15): the auto split
+runs layers 0-14 on the 3060 and 15-39 on the 5060 Ti. The 3060 holds all 3 840 expert pairs of its
+layers (6.80 GiB), the 5060 Ti 5 139-5 144 of its 6 400 (10.54 GiB) — **88 % of the experts
+resident**, decode hit rate 97.9-99.5 %. Yet 2 989 MiB on the 3060 and 758 MiB on the 5060 Ti were
+free after load. Two knobs look like they could spend that: `--expert-cache N`, which on the 3060
+already sits on its 3 840-pair ceiling, and `--vram-reserve-mib 512`; the per-card expert caches
+(`--expert-cache-device1..3`) and `--peer-device` are rejected beside `--layer-split` (engine 0.1.81
+help: *"Not with --layer-split"*). The only real lever is a **manual split**: `layer_split` is the
+first layer of the later card, so `"18"` gives the 3060 layers 0-17 (4 608 pairs) and the 5060 Ti
+18-39 (5 632 pairs) — more of the 3060's idle memory turns into resident experts.
+
+**Method.** Test port 11461, one fresh load per arm with the production args unchanged except the
+one knob (`--expert-cache auto --prefill 4096 --vram-reserve-mib 512 --kv int8 --mtp …
+--spec 3 --spec-min-p 0.5 --max-context 262144 --kv-resident 16384`). Per arm: expert slots and
+free VRAM from the engine's own start lines, VRAM per card after load, 3 × 400-token decode (one
+short warm-up first), one 24 535-token prefill (`max_tokens: 1`), then stop and verify the VRAM was
+released (1/2 MiB between arms). Pass 1 ran `auto → k18 → k19 → reserve256`; because the host load
+average fell from ~10 to ~7 during that pass, the two leading arms were repeated alternating
+(`auto → k18 → auto → k18`) — three independent loads each, ranges below.
+
+| arm | split / resident | slots CUDA0 / CUDA1 | VRAM after load (3060 / 5060 Ti) | free after load | decode 3×400 warm, tok/s | prefill 24 535 tok |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| **auto** (3 loads) | auto → K=15 · 88 % | 3 840 / 5 139-5 144 | 8 941 / 15 152 MiB | 2 989 / 758 | 103.2, 117.3, 119.2 · 93.9, 105.5, 113.1 · 106.9, 117.4, 109.6 | 8.090 / 7.888 / 8.017 s → **3 032.9 / 3 110.4 / 3 060.2** |
+| **k18** (3 loads) | "18" (0-17 / 18-39) · **96 %** | 4 608 / 5 172-5 210 | **10 683** / 15 152 MiB | 1 247 / 758 | 111.3, 115.8, 113.3 · 113.9, 116.3, 113.8 · 113.2, 113.7, 114.7 | 7.222 / 7.412 / 7.247 s → **3 397.2 / 3 310.0 / 3 385.6** |
+| k19 (1 load) | "19" (0-18 / 19-39) · 98 % | 4 846 / 5 214 | 11 229 / 15 152 MiB | 701 / 758 | 110.2, 112.5, 111.7 | 7.509 s → 3 267.2 |
+| reserve256 (1 load) | auto → K=16 · 92 % | 4 096 / 5 294 | 9 527 / 15 408 MiB | 2 403 / 502 (CUDA1 **LOW**) | 106.5, 115.2, 112.8 | 7.500 s → 3 271.2 |
+
+**Verdict — the llama-sized boost does not exist here.**
+
+- **decode is flat**: warm runs 2-3, auto 113.7 vs k18 114.6 tok/s = +0.8 %, inside the noise. Auto's
+  first run after a fresh load is the unstable one (93.9-106.9); k18 is steady at 113-116. Auto's
+  K=15 was already right for decode.
+- **prefill wins +9.7 %** for k18: 3 067.8 → 3 364.3 tok/s mean over three loads each, with
+  non-overlapping ranges. k19 (+6.5 %) and reserve256 (+6.6 %) trail it, and reserve256 also makes
+  auto pick K=16 and leaves CUDA1 at 502 MiB — the engine logs a LOW warning ("a full card can stall
+  a request").
+- **k18 is the only candidate that won**: 96 % of the experts resident (from 88 %), the 3060 at
+  10 683 / 12 288 MiB (from 8 941), 1 247 MiB still free, 5060 Ti unchanged, no LOW warning.
+
+**Change (operator approved 2026-12-15):** `layer_split: auto → '18'` in the `qwen4-35b-a3b` strata
+entry of caretaker's `models.local.settings.yaml` (backup
+`models.local.settings.yaml.bak-pre-layersplit-20261215T215531Z`); `qwen4-35b-a3b-loop` stays on
+auto (not measured). Verified live: profile `layer_split "18"`, argv `--layer-split 18
+--conversation-cache-mib 23552`, engine log `CUDA0 runs layers 0-17`, `CUDA1 runs layers 18-39,
+expert cache 5210 slots`, `96% of the experts resident`, VRAM 10 683 / 15 152 MiB, `/v1/models`
+200 with `max_model_len 262144`.
+
+**Finding on the way in (caretaker#81).** After the edit, `POST /strata/release` +
+`POST /strata/ensure` returned 200 in 35 s but regenerated the **old** profile (`auto`, K=15,
+8 941/15 152 MiB): `caretaker/strata.py` `_resolve_target → _variant_for → _catalog()` reads
+`manager.models`, and `_maybe_reload_config` is only called from the llama paths and `/status`. A
+`GET /status` first, then release + ensure, produced the `'18'` profile. Filed by Loopwarden as
+[caretaker#81](https://github.com/m0nklabs/caretaker/issues/81).
+
+**What this does not prove.** One host, one model, one engine version (0.1.81); prefill is one
+prompt per fresh load; decode runs were noisy and the repeat was prompted by a falling load
+average. A manual split is fixed: auto would re-place the layers when a future engine, context or
+model change moves the optimum, whereas `'18'` will not. No completion tok/s was measured on k18
+after the change — the bench's llama campaign took the GPU at 21:58:12Z right after the argv
+verification.
+
+**Follow-ups.** (a) one real completion on k18 in a GPU gap; (b) caretaker#81 (make `/strata/ensure`
+re-read the catalog); (c) measure `qwen4-35b-a3b-loop` separately if it ever becomes a production
+target (it carries a loop adapter and different spec args).
