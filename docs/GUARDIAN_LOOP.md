@@ -48,11 +48,13 @@ Hard stops:
 3. **Deploy and restart are the agent's job** (operator instruction 2026-12-03),
    never inline: restarting Guardian cuts this loop's own model traffic, so it goes
    through a detached, health-checked procedure that outlives the session
-   (`.scratch/self-deploy/`): run `scripts/pre_restart_check.py` in the tree being
-   deployed and require every gate to pass, fast-forward that checkout to the
-   verified main commit, hand the restart to a transient unit that polls health
-   and rolls back to the previous commit on failure, tell the operator what was
-   scheduled **before** it fires, and verify the outcome in the next run. The same
+   (`.scratch/self-deploy/`): fast-forward the deployment checkout to the verified
+   main commit **first** (refusing when the target commit touches an operator-owned
+   dirty path), then run `scripts/pre_restart_check.py` in that checkout and require
+   every gate to pass — a gate run before the checkout validates the old tree, not
+   the commit being deployed — then hand the restart to a transient unit that polls
+   health and rolls back to the previous commit on failure; tell the operator what
+   was scheduled **before** it fires, and verify the outcome in the next run. The same
    detached procedure may deploy caretaker (operator instruction 2026-12-15), only
    while the bench holds the queue or no campaign is running — its shutdown drains
    the engine it owns. Any **other** service or systemd unit still requires
