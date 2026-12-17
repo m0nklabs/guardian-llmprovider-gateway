@@ -1017,6 +1017,28 @@ def test_a_red_gate_restores_the_previous_commit_and_the_local_delta(tmp_path, c
     assert record["rollback"]["patch_applied"] is True
 
 
+def test_refuses_an_assume_unchanged_delta_before_capturing(tmp_path, capsys):
+    """A hidden tracked edit would be discarded without entering the patch."""
+    deployment = make_deployment(tmp_path)
+    config = deployment.work / "config" / "global.settings.yaml"
+    git(
+        deployment.work,
+        "update-index",
+        "--assume-unchanged",
+        "config/global.settings.yaml",
+    )
+    world = FakeWorld(deployment, gate_rc=1)
+
+    code = run_main(["run", "--repo", str(deployment.work)], world)
+
+    assert code == tool.EXIT_REFUSED
+    error = capsys.readouterr().err
+    assert "REFUSED [assume_unchanged_tracked]" in error
+    assert config.read_text() == CONFIG_DELTA
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.schedule_calls == []
+
+
 def test_a_crlf_delta_is_captured_and_restored_byte_for_byte(tmp_path, capsys):
     """A text-mode diff drops CR from the patch, so applying it loses CRLF."""
     crlf_delta = CONFIG_DELTA.replace("\n", "\r\n")
@@ -1468,6 +1490,54 @@ def test_worker_deploys_when_the_health_check_passes(tmp_path, capsys):
     assert "deployed:" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("mode", ["edit", "commit"])
+def test_worker_does_not_record_deployed_after_a_successful_probe_changed_code(
+    tmp_path, capsys, mode
+):
+    """The post-probe checkout must still be the gated tree."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    app = deployment.work / "app" / "main.py"
+
+    class ChangeDuringHealth(FakeWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.changed = False
+
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if (
+                not self.changed
+                and any(part.endswith("verify_post_restart.py") for part in parts[:2])
+            ):
+                self.changed = True
+                app.write_text("VALUE = 999\n")
+                if mode == "commit":
+                    git(deployment.work, "add", "app/main.py")
+                    git(deployment.work, "commit", "-m", "operator commit during health")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = ChangeDuringHealth(deployment, health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    assert app.read_text() == "VALUE = 999\n"
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "deployment_unverified"
+    assert record["execution"]["first_health"]["ok"] is True
+    assert record["execution"]["rollback"] is None
+    if mode == "edit":
+        assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+        assert record["execution"]["failed_stage"] == "post_health_dirty_deployment_code"
+    else:
+        assert git(deployment.work, "rev-parse", "HEAD") != deployment.target
+        assert record["execution"]["failed_stage"] == "post_health_head_changed"
+    assert f"deployed: {UNIT} restarted" not in capsys.readouterr().out
+
+
 def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_path, capsys):
     """With ``--delay 1`` the timer can fire before ``run`` released the lock."""
     deployment = make_deployment(tmp_path)
@@ -1768,6 +1838,34 @@ def test_worker_does_not_restart_after_a_failed_patch_application(tmp_path, caps
     assert record["execution"]["rollback_restart"] is None
     assert record["execution"]["rollback_health"] is None
     assert "not restarting" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_reset_over_an_assume_unchanged_delta(tmp_path, capsys):
+    """A hidden tracked edit is not in the snapshot, so reset must be refused."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    config = deployment.work / "config" / "global.settings.yaml"
+    git(
+        deployment.work,
+        "update-index",
+        "--assume-unchanged",
+        "config/global.settings.yaml",
+    )
+    world = FakeWorld(deployment, health_rcs=[1])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert config.read_text() == CONFIG_DELTA
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    rollback = record["execution"]["rollback"]
+    assert rollback["refused"] is True
+    assert "assume-unchanged" in rollback["detail"]
+    assert record["execution"]["rollback_restart"] is None
+    assert len(world.restart_calls) == 1
 
 
 def test_worker_does_not_report_an_incomplete_rollback_as_success(tmp_path, capsys):

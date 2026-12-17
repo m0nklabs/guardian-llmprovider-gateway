@@ -1487,8 +1487,40 @@ def run_gate(
     return GateResult(tuple(argv), result.returncode, log_path, output)
 
 
+def _hidden_index_paths(git: Git) -> tuple[tuple[str, ...] | None, str | None]:
+    """Tracked paths hidden by assume-unchanged or skip-worktree flags.
+
+    Both flags make ``git status`` and ``git diff`` ignore the working-tree
+    content.  A patch captured under either flag can be empty while a real
+    operator edit exists, and ``reset --hard`` would then discard that edit.
+    ``None`` is an unverifiable index, not an empty one.
+    """
+    probe = git.exec("ls-files", "-v")
+    if probe.returncode != 0:
+        detail = probe.stderr.strip() or f"exit {probe.returncode}"
+        return None, (
+            f"could not inspect assume-unchanged or skip-worktree entries ({detail})"
+        )
+    hidden: list[str] = []
+    for line in probe.stdout.splitlines():
+        if len(line) >= 3 and line[0] in ("h", "S"):
+            hidden.append(line[2:])
+    return tuple(hidden), None
+
+
 def _capture_local_delta(plan: DeployPlan, git: Git) -> tuple[int, str]:
     """Capture the delta and return its size plus the digest of the exact diff bytes."""
+    hidden, index_problem = _hidden_index_paths(git)
+    if index_problem:
+        raise SelfDeployError(
+            f"{index_problem}; refusing to capture a delta that may omit edits"
+        )
+    if hidden:
+        raise SelfDeployError(
+            "assume-unchanged or skip-worktree tracked path(s) hide changes: "
+            + ", ".join(hidden[:5])
+            + "; refusing to capture a delta that may omit them"
+        )
     # ``--no-textconv --no-ext-diff``: a configured converter can hide an edit
     # (or make the patch unrestorable); the capture must be the real tree delta.
     result = git.exec(
@@ -1632,6 +1664,16 @@ def _snapshot_reset_refusal(
         return head, (
             f"HEAD {head[:12]} is neither the previous commit {spec.previous[:12]} nor the "
             f"target {spec.target[:12]}; refusing to reset over an unexpected checkout"
+        )
+    hidden, index_problem = _hidden_index_paths(git)
+    if index_problem:
+        return head, f"{index_problem}; refusing destructive recovery"
+    if hidden:
+        shown = ", ".join(hidden[:5])
+        more = f" (+{len(hidden) - 5} more)" if len(hidden) > 5 else ""
+        return head, (
+            f"assume-unchanged or skip-worktree tracked path(s) hide changes from the "
+            f"captured snapshot: {shown}{more}; refusing destructive recovery"
         )
 
     index_probe = git.exec("diff", "--cached", "--name-only", "--no-renames")
@@ -2021,6 +2063,22 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
                 "the timer would launch a missing worker or verifier, so nothing was "
                 "fast-forwarded",
                 {"missing": target_missing, "target": plan.target},
+            )
+        hidden, index_problem = _hidden_index_paths(target_git)
+        if index_problem:
+            raise Refusal(
+                "hidden_index_unverifiable",
+                f"{index_problem}; the local delta cannot be captured or restored safely",
+            )
+        if hidden:
+            shown = ", ".join(hidden[:5])
+            more = f" (+{len(hidden) - 5} more)" if len(hidden) > 5 else ""
+            raise Refusal(
+                "assume_unchanged_tracked",
+                f"assume-unchanged or skip-worktree tracked path(s) hide local changes: "
+                f"{shown}{more}; clear the flags (git update-index --no-assume-unchanged) "
+                "before deploying",
+                {"paths": list(hidden[:20])},
             )
 
         print("Plan (nothing has changed yet):")
@@ -2682,6 +2740,72 @@ def cmd_execute(
 
         health = poll_health(spec, run, sleep=sleep)
         if health.ok:
+            head_probe = Git(repo, run).exec("rev-parse", "HEAD")
+            head_after = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
+            hidden_after, hidden_after_problem = _hidden_index_paths(Git(repo, run))
+            dirt_after = deployment_code_dirt(repo, run)
+            failure_stage: str | None = None
+            failure_detail = ""
+            failure_extra: dict = {}
+            if head_probe.returncode != 0:
+                failure_stage = "post_health_head_unverifiable"
+                failure_detail = (
+                    head_probe.stderr.strip() or f"exit {head_probe.returncode}"
+                )
+            elif head_after != spec.target:
+                failure_stage = "post_health_head_changed"
+                failure_detail = (
+                    f"HEAD changed from {spec.target[:12]} to "
+                    f"{head_after[:12] or 'unknown'} while health was proven"
+                )
+                failure_extra = {"head": head_after, "expected": spec.target}
+            elif hidden_after_problem:
+                failure_stage = "post_health_hidden_index_unverifiable"
+                failure_detail = hidden_after_problem
+            elif hidden_after:
+                failure_stage = "post_health_hidden_index"
+                failure_detail = (
+                    "assume-unchanged or skip-worktree tracked path(s) hide changes: "
+                    + ", ".join(hidden_after[:5])
+                )
+                failure_extra = {"paths": list(hidden_after[:20])}
+            elif dirt_after is None:
+                failure_stage = "post_health_cleanliness_unverifiable"
+                failure_detail = "git status failed after health was proven"
+            elif dirt_after:
+                failure_stage = "post_health_dirty_deployment_code"
+                failure_detail = (
+                    "deployment code changed after health was proven: "
+                    + ", ".join(dirt_after[:5])
+                )
+                failure_extra = {"paths": list(dirt_after[:20])}
+            if failure_stage is not None:
+                store.update(
+                    spec.run_id,
+                    status="deployment_unverified",
+                    finished_at=utc_now(),
+                    detail=failure_detail,
+                    execution={
+                        "started_at": (
+                            store.find(spec.run_id).get("execution") or {}
+                        ).get("started_at")
+                        or utc_now(),
+                        "finished_at": utc_now(),
+                        "failed_stage": failure_stage,
+                        "detail": failure_detail,
+                        "first_restart": _command_result_state(restart),
+                        "first_health": dataclasses.asdict(health),
+                        "rollback": None,
+                        "rollback_restart": None,
+                        "rollback_health": None,
+                        **failure_extra,
+                    },
+                )
+                print(
+                    f"not recording deployed: {failure_detail}; the service was restarted "
+                    "but the checkout is no longer the gated tree"
+                )
+                return EXIT_ERROR
             store.update(
                 spec.run_id,
                 status="deployed",
