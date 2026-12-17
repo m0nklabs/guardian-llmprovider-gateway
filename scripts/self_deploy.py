@@ -45,9 +45,12 @@ Hard rules encoded here:
   non-timeout failure whose timer and service are both proven absent and
   inactive rolls back; any other failure records ``schedule_uncertain`` and
   leaves the checkout on the target for the operator to inspect;
-* the worker re-checks ``HEAD`` and the deployment-code paths immediately before
-  restarting, so code changed after the gate is neither restarted nor reported
-  as deployed;
+* the worker re-checks ``HEAD``, assume-unchanged/skip-worktree entries and the
+  deployment-code paths immediately before restarting, so code changed after
+  the gate is neither restarted nor reported as deployed;
+* a timed-out ``systemctl restart`` does not cancel systemd's job: the worker
+  waits for that job to disappear before any destructive rollback, and records
+  ``restart_uncertain`` without resetting when completion cannot be proven;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  A rollback first
@@ -138,6 +141,8 @@ GATE_TIMEOUT_S = 3600.0
 HEALTH_TIMEOUT_S = 180.0
 SCHEDULE_TIMEOUT_S = 60.0
 RESTART_TIMEOUT_S = 300.0
+RESTART_SETTLE_TIMEOUT_S = 30.0
+RESTART_SETTLE_INTERVAL_S = 1.0
 
 #: The detached worker can fire while ``run`` still holds the state lock, e.g.
 #: ``--delay 1`` with a slow schedule/state write.  It waits this long for the
@@ -2499,6 +2504,54 @@ def _restart(spec: ExecutionSpec, run: CommandRunner) -> CommandResult:
     return run(build_restart_argv(spec.unit, spec.systemctl or None), timeout=RESTART_TIMEOUT_S)
 
 
+def _restart_job_settled(
+    spec: ExecutionSpec,
+    run: CommandRunner,
+    sleep: Callable[[float], None],
+) -> tuple[bool, str, dict]:
+    """Wait until systemd no longer lists a job for the restarted unit.
+
+    A timed-out ``systemctl`` client does not cancel the service manager's
+    restart job.  Resetting the checkout while that job is still starting the
+    target would expose startup to a changing tree.  Completion is proven only
+    by an empty job list for the unit; an unreadable list is also unproven.
+    """
+    unit_names = {spec.unit, f"{spec.unit}.service"}
+    deadline = time.monotonic() + RESTART_SETTLE_TIMEOUT_S
+    observations: list[dict] = []
+    while True:
+        result = run(
+            ["systemctl", "list-jobs", "--no-legend"],
+            timeout=SYSTEMCTL_TIMEOUT_S,
+        )
+        observations.append(
+            {
+                "returncode": result.returncode,
+                "stdout": result.stdout.strip()[:4000],
+                "stderr": result.stderr.strip()[:4000],
+            }
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            return False, (
+                f"could not inspect the outstanding restart job ({detail}); "
+                "destructive recovery would race systemd"
+            ), {"observations": observations}
+        pending = [
+            line
+            for line in result.stdout.splitlines()
+            if line.strip() and any(token in unit_names for token in line.split())
+        ]
+        if not pending:
+            return True, "", {"observations": observations}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, (
+                f"the restart job for {spec.unit} is still pending: {pending[0].strip()}"
+            ), {"observations": observations, "pending": pending[:10]}
+        sleep(min(RESTART_SETTLE_INTERVAL_S, remaining))
+
+
 def _recover(
     spec: ExecutionSpec,
     store: StateStore,
@@ -2599,7 +2652,9 @@ def _recover(
               f"delta restored: {delta_restored})")
     if rollback_result.patch_applied is False:
         print("the captured local delta could not be re-applied; restore it by hand")
-    return EXIT_OK if status == "rolled_back" else EXIT_ERROR
+    # A completed rollback restored the previous healthy deployment, but the
+    # requested deployment still failed: the exit contract says 1, not success.
+    return EXIT_REFUSED if status == "rolled_back" else EXIT_ERROR
 
 
 def cmd_execute(
@@ -2687,6 +2742,44 @@ def cmd_execute(
             status="executing",
             execution={"started_at": utc_now(), "target_head": head},
         )
+        hidden_before, hidden_before_problem = _hidden_index_paths(Git(repo, run))
+        if hidden_before_problem:
+            store.update(
+                spec.run_id,
+                base=base,
+                status="failed_before_restart",
+                finished_at=utc_now(),
+                execution={
+                    "started_at": utc_now(),
+                    "finished_at": utc_now(),
+                    "failed_stage": "hidden_index_unverifiable",
+                    "detail": hidden_before_problem,
+                },
+            )
+            print(f"refusing to restart: {hidden_before_problem}")
+            return EXIT_REFUSED
+        if hidden_before:
+            shown = ", ".join(hidden_before[:5])
+            more = f" (+{len(hidden_before) - 5} more)" if len(hidden_before) > 5 else ""
+            detail = (
+                "assume-unchanged or skip-worktree tracked path(s) hide changes that "
+                f"the gate did not grade: {shown}{more}"
+            )
+            store.update(
+                spec.run_id,
+                base=base,
+                status="failed_before_restart",
+                finished_at=utc_now(),
+                execution={
+                    "started_at": utc_now(),
+                    "finished_at": utc_now(),
+                    "failed_stage": "hidden_index",
+                    "paths": list(hidden_before[:20]),
+                    "detail": detail,
+                },
+            )
+            print(f"refusing to restart: {detail}")
+            return EXIT_REFUSED
         dirt = deployment_code_dirt(repo, run)
         if dirt is None:
             store.update(
@@ -2729,6 +2822,46 @@ def cmd_execute(
             return EXIT_REFUSED
         restart = _restart(spec, run)
         if restart.returncode != 0:
+            if restart.returncode == 124:
+                settled, settle_detail, settle_state = _restart_job_settled(
+                    spec, run, sleep
+                )
+                if not settled:
+                    store.update(
+                        spec.run_id,
+                        status="restart_uncertain",
+                        finished_at=utc_now(),
+                        detail=settle_detail,
+                        execution={
+                            "started_at": (
+                                store.find(spec.run_id).get("execution") or {}
+                            ).get("started_at")
+                            or utc_now(),
+                            "finished_at": utc_now(),
+                            "failed_stage": "restart_timed_out",
+                            "detail": settle_detail,
+                            "first_restart": _command_result_state(restart),
+                            "first_health": None,
+                            "restart_job": settle_state,
+                            "rollback": None,
+                            "rollback_restart": None,
+                            "rollback_health": None,
+                        },
+                    )
+                    print(
+                        f"restart outcome uncertain: {settle_detail}; "
+                        "no rollback was attempted"
+                    )
+                    return EXIT_ERROR
+                return _recover(
+                    spec,
+                    store,
+                    run,
+                    sleep,
+                    failed_stage="restart_timed_out",
+                    first_restart=restart,
+                    extra={"restart_job": settle_state},
+                )
             return _recover(
                 spec,
                 store,

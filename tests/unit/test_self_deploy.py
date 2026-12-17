@@ -1538,6 +1538,98 @@ def test_worker_does_not_record_deployed_after_a_successful_probe_changed_code(
     assert f"deployed: {UNIT} restarted" not in capsys.readouterr().out
 
 
+def test_worker_refuses_hidden_deployment_code_before_restart(tmp_path, capsys):
+    """An assume-unchanged edit after scheduling must not be restarted."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    app = deployment.work / "app" / "main.py"
+    git(deployment.work, "update-index", "--assume-unchanged", "app/main.py")
+    app.write_text("VALUE = 999\n")
+    world = FakeWorld(deployment, health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == []
+    assert app.read_text() == "VALUE = 999\n"
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "hidden_index"
+    assert "app/main.py" in record["execution"]["paths"]
+
+
+def test_worker_does_not_rollback_while_a_timed_out_restart_job_is_pending(
+    tmp_path, monkeypatch, capsys
+):
+    """A killed systemctl client does not cancel systemd's restart job."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    class PendingRestart(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if parts[:2] == ["systemctl", "list-jobs"]:
+                return tool.CommandResult(
+                    tuple(parts), 0, f"123 {UNIT}.service restart running\n", ""
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(tool, "RESTART_SETTLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(tool, "RESTART_SETTLE_INTERVAL_S", 0.02)
+    world = PendingRestart(deployment, restart_rcs=[124])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "restart_uncertain"
+    assert record["execution"]["failed_stage"] == "restart_timed_out"
+    assert record["execution"]["rollback"] is None
+    assert "no rollback was attempted" in capsys.readouterr().out
+
+
+def test_worker_waits_for_a_timed_out_restart_job_before_rolling_back(
+    tmp_path, monkeypatch, capsys
+):
+    """Once the job is gone recovery may proceed; it must not race startup."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    class SettlingRestart(FakeWorld):
+        job_queries = 0
+
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if parts[:2] == ["systemctl", "list-jobs"]:
+                type(self).job_queries += 1
+                if type(self).job_queries == 1:
+                    return tool.CommandResult(
+                        tuple(parts), 0, f"123 {UNIT}.service restart running\n", ""
+                    )
+                return tool.CommandResult(tuple(parts), 0, "", "")
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(tool, "RESTART_SETTLE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(tool, "RESTART_SETTLE_INTERVAL_S", 0.02)
+    world = SettlingRestart(deployment, restart_rcs=[124, 0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert len(world.restart_calls) == 2
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rolled_back"
+    assert record["execution"]["restart_job"]["observations"]
+    assert len(record["execution"]["restart_job"]["observations"]) >= 2
+    assert "rolled_back" in capsys.readouterr().out
+
+
 def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_path, capsys):
     """With ``--delay 1`` the timer can fire before ``run`` released the lock."""
     deployment = make_deployment(tmp_path)
@@ -1671,7 +1763,7 @@ def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_
 
     code = run_main(execute_argv, world)
 
-    assert code == tool.EXIT_OK
+    assert code == tool.EXIT_REFUSED
     assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
     assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
     assert len(world.restart_calls) == 2
@@ -1846,13 +1938,28 @@ def test_worker_refuses_to_reset_over_an_assume_unchanged_delta(tmp_path, capsys
     execute_argv = scheduled_execute_argv(deployment)
     execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
     config = deployment.work / "config" / "global.settings.yaml"
-    git(
-        deployment.work,
-        "update-index",
-        "--assume-unchanged",
-        "config/global.settings.yaml",
-    )
-    world = FakeWorld(deployment, health_rcs=[1])
+
+    class HideAfterRestart(FakeWorld):
+        hidden = False
+
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            result = super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+            if (
+                not self.hidden
+                and "restart" in parts
+                and any(pathlib.Path(part).name == "systemctl" for part in parts)
+            ):
+                self.hidden = True
+                git(
+                    deployment.work,
+                    "update-index",
+                    "--assume-unchanged",
+                    "config/global.settings.yaml",
+                )
+            return result
+
+    world = HideAfterRestart(deployment, health_rcs=[1])
 
     code = run_main(execute_argv, world)
 
