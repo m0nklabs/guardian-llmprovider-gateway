@@ -1491,6 +1491,73 @@ def test_worker_waits_for_the_scheduling_lock_instead_of_exiting_pending(tmp_pat
     assert record["status"] == "deployed"
 
 
+def test_a_second_state_file_cannot_mutate_the_same_checkout(tmp_path, capsys):
+    """The repository lock arbitrates runs even when --state-file differs."""
+    deployment = make_deployment(tmp_path)
+    other_state = tmp_path / "other" / "state.json"
+    lock_path = deployment.work / "data" / ".self-deploy-checkout.lock"
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        world = FakeWorld(deployment)
+        code = run_main(
+            [
+                "run",
+                "--repo",
+                str(deployment.work),
+                "--state-file",
+                str(other_state),
+            ],
+            world,
+        )
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+    assert code == tool.EXIT_PENDING
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+    assert world.gate_calls == [] and world.schedule_calls == []
+
+
+def test_worker_waits_for_the_repository_checkout_lock(tmp_path, capsys):
+    """The worker must serialize against run through the repository lock too."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    lock_path = deployment.work / "data" / ".self-deploy-checkout.lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    released = threading.Event()
+
+    class ObservingWorld(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if "restart" in parts and any(
+                pathlib.Path(part).name == "systemctl" for part in parts
+            ):
+                self.restart_after_release = released.is_set()
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    def release() -> None:
+        released.set()
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    timer = threading.Timer(0.5, release)
+    timer.start()
+    world = ObservingWorld(deployment, health_rcs=[0])
+    world.restart_after_release = False
+    try:
+        code = run_main(execute_argv, world)
+    finally:
+        timer.cancel()
+        timer.join()
+        os.close(descriptor)
+
+    assert code == tool.EXIT_OK
+    assert world.restart_after_release is True
+    assert len(world.restart_calls) == 1
+
+
 def test_worker_lock_wait_outlasts_the_scheduler_holding_the_lock():
     """``run`` holds the lock across submission and ambiguous reconciliation.
 

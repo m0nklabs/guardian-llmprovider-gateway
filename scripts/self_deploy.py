@@ -32,6 +32,10 @@ Hard rules encoded here:
   (a red gate, Ctrl-C during the gate, the re-fetch or the state write) restores
   the previous checkout and the captured delta, so a retry is not refused as
   ``already_at_target``;
+* checkout mutations are serialized by a repository-scoped lock shared by
+  ``run`` and the detached worker, independent of the selected ``--state-file``;
+  a second run against the same tree refuses instead of resetting a checkout
+  another run is about to schedule;
 * a restart is never executed in this process; ``systemd-run`` is the only
   path, and the unit is created with a short ``--on-active`` delay so the
   operator can see the plan before it fires.  Its worker waits longer for the
@@ -1358,6 +1362,41 @@ class StateStore:
             os.close(descriptor)
 
 
+@contextmanager
+def locked_checkout(repo: pathlib.Path, *, wait_s: float = 0.0) -> Iterator[None]:
+    """Serialize checkout mutations for one repository, independent of state path.
+
+    Two ``run`` invocations may legitimately use different ``--state-file``
+    values, but they still share one working tree.  The state lock cannot
+    arbitrate that because it follows the state path; this repository-scoped
+    lock is acquired by ``run`` and by the detached worker around every
+    checkout mutation, so a second deploy cannot reset a tree another run is
+    about to schedule.
+    """
+    path = pathlib.Path(repo) / "data" / ".self-deploy-checkout.lock"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.chmod(path, 0o600)
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Refusal(
+                        "checkout_locked",
+                        f"another self-deploy operation holds the checkout lock {path}; "
+                        "wait for it to finish",
+                    ) from exc
+                time.sleep(min(LOCK_RETRY_INTERVAL_S, remaining))
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def _fsync_directory(directory: pathlib.Path) -> None:
     """Best-effort directory fsync so an atomic rename survives a crash."""
     try:
@@ -1953,7 +1992,7 @@ def cmd_run(args: argparse.Namespace, run: CommandRunner = run_command) -> int:
         print_dry_run(plan)
         return EXIT_OK
 
-    with store.locked():
+    with locked_checkout(repo), store.locked():
         # Re-read inside the lock: the preview and the mutation must not be
         # separated by someone else's fetch, checkout or commit.
         _, plan = _prepare(args, run)
@@ -2545,7 +2584,9 @@ def cmd_execute(
         "execution": None,
     }
 
-    with store.locked(wait_s=EXECUTE_LOCK_WAIT_S):
+    with locked_checkout(repo, wait_s=EXECUTE_LOCK_WAIT_S), store.locked(
+        wait_s=EXECUTE_LOCK_WAIT_S
+    ):
         head_probe = Git(repo, run).exec("rev-parse", "HEAD")
         head = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
         if not spec.verifier.is_file():
@@ -2925,7 +2966,7 @@ def main(
             )
         return (
             EXIT_PENDING
-            if refusal.reason in ("state_locked", "deploy_pending")
+            if refusal.reason in ("state_locked", "checkout_locked", "deploy_pending")
             else EXIT_REFUSED
         )
     except SelfDeployError as exc:
