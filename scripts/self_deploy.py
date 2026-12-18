@@ -49,8 +49,9 @@ Hard rules encoded here:
   deployment-code paths immediately before restarting, so code changed after
   the gate is neither restarted nor reported as deployed;
 * a timed-out ``systemctl restart`` does not cancel systemd's job: the worker
-  waits for that job to disappear before any destructive rollback, and records
-  ``restart_uncertain`` without resetting when completion cannot be proven;
+  resolves the canonical unit id, waits for that job to disappear before any
+  destructive rollback, and records ``restart_uncertain`` without resetting
+  when completion cannot be proven;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  A rollback first
@@ -63,8 +64,10 @@ Hard rules encoded here:
   delta are restored; a capture the state records as non-empty must still exist
   and apply, or the outcome is ``rollback_failed``.  The service is restarted
   again only after a successful reset, a HEAD that equals the previous commit
-  and a restored delta; a partial recovery records ``rollback_failed`` and
-  leaves the repair to the operator instead of deploying the partial tree;
+  and a restored delta, and the recovered checkout is rechecked after the
+  recovery health probe before ``rolled_back`` is recorded; a partial or stale
+  recovery records ``rollback_failed`` and leaves the repair to the operator
+  instead of deploying the partial tree;
 * the state file, gate log and delta patch are created ``0600`` exclusively
   (and the state directory ``0700``) before any content is written, so a
   shared ``--state-file`` directory and a permissive umask cannot expose them.
@@ -1508,7 +1511,7 @@ def _hidden_index_paths(git: Git) -> tuple[tuple[str, ...] | None, str | None]:
         )
     hidden: list[str] = []
     for line in probe.stdout.splitlines():
-        if len(line) >= 3 and line[0] in ("h", "S"):
+        if len(line) >= 3 and line[0] in ("h", "s", "S"):
             hidden.append(line[2:])
     return tuple(hidden), None
 
@@ -2516,9 +2519,38 @@ def _restart_job_settled(
     target would expose startup to a changing tree.  Completion is proven only
     by an empty job list for the unit; an unreadable list is also unproven.
     """
-    unit_names = {spec.unit, f"{spec.unit}.service"}
-    deadline = time.monotonic() + RESTART_SETTLE_TIMEOUT_S
     observations: list[dict] = []
+    id_probe = run(
+        ["systemctl", "show", "-p", "Id", "--value", spec.unit],
+        timeout=SYSTEMCTL_TIMEOUT_S,
+    )
+    observations.append(
+        {
+            "query": "Id",
+            "returncode": id_probe.returncode,
+            "stdout": id_probe.stdout.strip()[:4000],
+            "stderr": id_probe.stderr.strip()[:4000],
+        }
+    )
+    if id_probe.returncode != 0:
+        detail = id_probe.stderr.strip() or f"exit {id_probe.returncode}"
+        return False, (
+            f"could not resolve the canonical unit id for {spec.unit} ({detail}); "
+            "destructive recovery would race an unidentifiable systemd job"
+        ), {"observations": observations}
+    canonical = id_probe.stdout.strip()
+    if not canonical:
+        return False, (
+            f"systemd returned no canonical unit id for {spec.unit}; "
+            "destructive recovery would race an unidentifiable systemd job"
+        ), {"observations": observations}
+    unit_names = {
+        spec.unit,
+        f"{spec.unit}.service",
+        canonical,
+        canonical if canonical.endswith(".service") else f"{canonical}.service",
+    }
+    deadline = time.monotonic() + RESTART_SETTLE_TIMEOUT_S
     while True:
         result = run(
             ["systemctl", "list-jobs", "--no-legend"],
@@ -2611,6 +2643,45 @@ def _recover(
         and restart.returncode == 0
         and bool(health and health.ok)
     )
+    recovery_recheck: str | None = None
+    recovery_state: dict | None = None
+    if healthy:
+        head_probe = Git(spec.repo, run).exec("rev-parse", "HEAD")
+        head_now = head_probe.stdout.strip() if head_probe.returncode == 0 else ""
+        hidden_now, hidden_now_problem = _hidden_index_paths(Git(spec.repo, run))
+        dirt_now = deployment_code_dirt(spec.repo, run)
+        if head_probe.returncode != 0:
+            recovery_recheck = (
+                "could not re-read HEAD after the recovery health probe: "
+                + (head_probe.stderr.strip() or f"exit {head_probe.returncode}")
+            )
+        elif head_now != spec.previous:
+            recovery_recheck = (
+                f"HEAD changed from {spec.previous[:12]} to "
+                f"{head_now[:12] or 'unknown'} during the recovery health probe"
+            )
+            recovery_state = {"head": head_now, "expected": spec.previous}
+        elif hidden_now_problem:
+            recovery_recheck = hidden_now_problem
+        elif hidden_now:
+            recovery_recheck = (
+                "assume-unchanged or skip-worktree tracked path(s) hide changes "
+                "during the recovery health probe: " + ", ".join(hidden_now[:5])
+            )
+            recovery_state = {"paths": list(hidden_now[:20])}
+        elif dirt_now is None:
+            recovery_recheck = (
+                "git status failed after the recovery health probe; cleanliness "
+                "cannot be proven"
+            )
+        elif dirt_now:
+            recovery_recheck = (
+                "deployment code changed during the recovery health probe: "
+                + ", ".join(dirt_now[:5])
+            )
+            recovery_state = {"paths": list(dirt_now[:20])}
+        if recovery_recheck is not None:
+            healthy = False
     status = "rolled_back" if healthy else "rollback_failed"
     execution = {
         "started_at": (existing.get("execution") or {}).get("started_at") or utc_now(),
@@ -2623,6 +2694,10 @@ def _recover(
         "rollback_health": dataclasses.asdict(health) if health else None,
         "delta_restored": delta_restored,
     }
+    if recovery_recheck is not None:
+        execution["recovery_recheck"] = recovery_recheck
+    if recovery_state is not None:
+        execution["recovery_state"] = recovery_state
     execution.update(dict(extra or {}))
     store.update(spec.run_id, status=status, finished_at=utc_now(), execution=execution)
     if rollback_result.refused:
@@ -2645,6 +2720,14 @@ def _recover(
             + "; not restarting the service, recovery is left to the operator"
         )
         print(f"rollback outcome: {status} (delta restored: {delta_restored})")
+    elif recovery_recheck is not None:
+        print(
+            f"recovery recheck failed: {recovery_recheck}; newer edits were left in place"
+        )
+        print(f"rollback outcome: {status} (head {rollback_result.head[:12]}, "
+              f"restart exit {restart.returncode}, "
+              f"health {'ok' if health and health.ok else 'failed'}, "
+              f"delta restored: {delta_restored})")
     else:
         print(f"rollback outcome: {status} (head {rollback_result.head[:12]}, "
               f"restart exit {restart.returncode}, "

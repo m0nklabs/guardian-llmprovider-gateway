@@ -220,6 +220,7 @@ class FakeWorld:
         self.show_calls.append((prop, name))
         if name == UNIT:
             return {
+                "Id": f"{UNIT}.service",
                 "LoadState": "loaded",
                 "WorkingDirectory": str(self.deployed_root),
                 "ActiveState": "active",
@@ -1559,6 +1560,28 @@ def test_worker_refuses_hidden_deployment_code_before_restart(tmp_path, capsys):
     assert "app/main.py" in record["execution"]["paths"]
 
 
+def test_worker_refuses_combined_hidden_flags_before_restart(tmp_path, capsys):
+    """skip-worktree plus assume-unchanged is reported by ls-files as lowercase s."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    app = deployment.work / "app" / "main.py"
+    git(deployment.work, "update-index", "--skip-worktree", "app/main.py")
+    git(deployment.work, "update-index", "--assume-unchanged", "app/main.py")
+    assert git(deployment.work, "ls-files", "-v", "app/main.py").startswith("s ")
+    app.write_text("VALUE = 999\n")
+    world = FakeWorld(deployment, health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_REFUSED
+    assert world.restart_calls == []
+    assert app.read_text() == "VALUE = 999\n"
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "failed_before_restart"
+    assert record["execution"]["failed_stage"] == "hidden_index"
+    assert "app/main.py" in record["execution"]["paths"]
+
+
 def test_worker_does_not_rollback_while_a_timed_out_restart_job_is_pending(
     tmp_path, monkeypatch, capsys
 ):
@@ -1588,6 +1611,75 @@ def test_worker_does_not_rollback_while_a_timed_out_restart_job_is_pending(
     record = load_state(deployment)["runs"][-1]
     assert record["status"] == "restart_uncertain"
     assert record["execution"]["failed_stage"] == "restart_timed_out"
+    assert record["execution"]["rollback"] is None
+    assert "no rollback was attempted" in capsys.readouterr().out
+
+
+def test_worker_resolves_a_unit_alias_before_matching_pending_jobs(
+    tmp_path, monkeypatch, capsys
+):
+    """list-jobs reports the canonical unit, not the alias passed to --unit."""
+    deployment = make_deployment(tmp_path)
+    alias = "guardian-llmprovider-gateway-alias"
+    canonical = f"{UNIT}.service"
+    execute_argv = scheduled_execute_argv(deployment) + ["--unit", alias]
+
+    class AliasRestart(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if parts[:3] == ["systemctl", "show", "-p"]:
+                prop = parts[parts.index("-p") + 1]
+                if prop == "Id" and parts[-1] == alias:
+                    return tool.CommandResult(tuple(parts), 0, canonical, "")
+            if parts[:2] == ["systemctl", "list-jobs"]:
+                return tool.CommandResult(
+                    tuple(parts), 0, f"123 {canonical} restart running\n", ""
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(tool, "RESTART_SETTLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(tool, "RESTART_SETTLE_INTERVAL_S", 0.02)
+    world = AliasRestart(deployment, restart_rcs=[124, 0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "restart_uncertain"
+    assert record["execution"]["rollback"] is None
+    assert "no rollback was attempted" in capsys.readouterr().out
+
+
+def test_worker_refuses_recovery_when_the_unit_id_cannot_be_resolved(
+    tmp_path, monkeypatch, capsys
+):
+    """An unreadable canonical Id leaves the outstanding job unidentifiable."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    class UnresolvableAlias(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if parts[:3] == ["systemctl", "show", "-p"]:
+                return tool.CommandResult(
+                    tuple(parts), 1, "", "unit id lookup failed"
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(tool, "RESTART_SETTLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(tool, "RESTART_SETTLE_INTERVAL_S", 0.02)
+    world = UnresolvableAlias(deployment, restart_rcs=[124, 0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "restart_uncertain"
     assert record["execution"]["rollback"] is None
     assert "no rollback was attempted" in capsys.readouterr().out
 
@@ -1775,6 +1867,62 @@ def test_worker_rolls_back_the_commit_and_the_local_delta_when_health_fails(tmp_
     assert record["execution"]["rollback"]["patch_applied"] is True
     assert record["execution"]["rollback_health"]["ok"] is True
     assert "rolled_back" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["edit", "commit"])
+def test_worker_does_not_record_rolled_back_when_recovery_health_changes_code(
+    tmp_path, capsys, mode
+):
+    """A change during the recovery probe invalidates the restored snapshot."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "1", "--health-interval", "0"]
+    app = deployment.work / "app" / "main.py"
+
+    class ChangeDuringRecoveryHealth(FakeWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.health_count = 0
+
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if any(part.endswith("verify_post_restart.py") for part in parts[:2]):
+                self.health_count += 1
+                if self.health_count == 2:
+                    app.write_text("VALUE = 999\n")
+                    if mode == "commit":
+                        git(deployment.work, "add", "app/main.py")
+                        git(
+                            deployment.work,
+                            "commit",
+                            "-m",
+                            "operator commit during recovery health",
+                        )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    world = ChangeDuringRecoveryHealth(
+        deployment, restart_rcs=[0, 0], health_rcs=[1, 0]
+    )
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 2
+    assert app.read_text() == "VALUE = 999\n"
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "rollback_failed"
+    assert record["execution"]["rollback"]["head"] == deployment.base
+    assert "recovery_recheck" in record["execution"]
+    if mode == "edit":
+        assert git(deployment.work, "rev-parse", "HEAD") == deployment.base
+        assert (
+            record["execution"]["recovery_state"]["paths"] == ["app/main.py"]
+        )
+    else:
+        assert git(deployment.work, "rev-parse", "HEAD") != deployment.base
+        assert record["execution"]["recovery_state"]["head"] != deployment.base
+    assert "rolled_back" not in capsys.readouterr().out
 
 
 def test_worker_refuses_to_restart_a_tree_that_is_not_on_the_gated_commit(tmp_path, capsys):
