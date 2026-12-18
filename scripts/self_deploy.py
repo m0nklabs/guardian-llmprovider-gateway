@@ -3141,7 +3141,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         return EXIT_OK
     print()
     _print_record(runs[-1], detail=True)
-    older = runs[:-1][-args.history :]
+    # ``[-0:]`` is ``[0:]``, so zero needs its own branch: it asks for no
+    # previous runs, not every retained one.
+    older = runs[:-1][-args.history :] if args.history > 0 else []
     if older:
         print("\nprevious runs (oldest first):")
         for record in older:

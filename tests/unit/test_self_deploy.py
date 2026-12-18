@@ -2428,6 +2428,25 @@ def test_status_without_state_is_not_an_error(tmp_path, capsys):
     assert "no deploy has been planned" in capsys.readouterr().out
 
 
+def test_status_history_zero_prints_no_older_runs(tmp_path, capsys):
+    deployment = make_deployment(tmp_path)
+    store = tool.StateStore(state_path(deployment))
+    for index in range(4):
+        store.append({"run_id": f"run-{index}", "status": "planned"})
+
+    code = run_main(
+        ["status", "--repo", str(deployment.work), "--history", "0"],
+        FakeWorld(deployment),
+    )
+
+    out = capsys.readouterr().out
+    assert code == tool.EXIT_OK
+    assert "run-3 — planned" in out
+    assert "previous runs" not in out
+    for index in range(3):
+        assert f"run-{index} —" not in out
+
+
 def test_state_history_is_bounded(tmp_path):
     deployment = make_deployment(tmp_path)
     store = tool.StateStore(state_path(deployment))
