@@ -41,25 +41,27 @@ until that evidence exists. Do not close merely to tidy the board.
 Hard stops:
 
 1. Never approve a PR, dismiss a review, or merge unreviewed work. Authentication,
-   secrets, migrations, deployment and dependency majors remain **human-gated**,
-   regardless of elapsed time or green checks.
+   secrets, migrations, deployment **outside the reviewed self-deploy path** and
+   dependency majors remain **human-gated**, regardless of elapsed time or green
+   checks.
 2. Never push to `main` or another long-lived branch, force-push, rewrite published
    history, delete branches, or overwrite another agent/operator's work.
 3. **Deploy and restart are the agent's job** (operator instruction 2026-12-03),
    never inline: restarting Guardian cuts this loop's own model traffic, so it goes
    through a detached, health-checked procedure that outlives the session
-   (`.scratch/self-deploy/`): fast-forward the deployment checkout to the verified
-   main commit **first** (refusing when the target commit touches an operator-owned
-   dirty path), then run `scripts/pre_restart_check.py` in that checkout and require
-   every gate to pass — a gate run before the checkout validates the old tree, not
-   the commit being deployed — then hand the restart to a transient unit that polls
-   health and rolls back to the previous commit on failure; tell the operator what
-   was scheduled **before** it fires, and verify the outcome in the next run. The same
-   detached procedure may deploy caretaker (operator instruction 2026-12-15), only
-   while the bench holds the queue or no campaign is running — its shutdown drains
-   the engine it owns. Any **other** service or systemd unit still requires
-   explicit operator instruction in the session. Never deploy a commit that has not
-   been reviewed and merged, and never force-push.
+   (`scripts/self_deploy.py`, documented in `docs/skills/operator-runbook.md`):
+   fast-forward the deployment checkout to the verified main commit **first**
+   (refusing when the target commit touches an operator-owned dirty path), then run
+   `scripts/pre_restart_check.py` in that checkout and require every gate to pass —
+   a gate run before the checkout validates the old tree, not the commit being
+   deployed — then hand the restart to a transient unit that polls health and rolls
+   back to the previous commit on failure; tell the operator what was scheduled
+   **before** it fires, and verify the outcome in the next run. The same detached
+   procedure may deploy caretaker (operator instruction 2026-12-15), only while the
+   bench holds the queue or no campaign is running — its shutdown drains the engine
+   it owns. Any **other** service or systemd unit still requires explicit operator
+   instruction in the session. Never deploy a commit that has not been reviewed and
+   merged, and never force-push.
 4. Never commit secrets, weaken TLS/credential isolation, print key maps, or expose
    private payloads in logs, reports or fixtures. Existing raw capture is separate
    from metadata audit; do not silently change its operator-configured behavior.

@@ -48,9 +48,13 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 - **Run the pre-restart gate before every restart.**
   `./venv/bin/python scripts/pre_restart_check.py` runs py_compile, pyflakes,
   signature validation, and the full pytest suite. Every gate must pass first.
+  The reviewed `scripts/self_deploy.py` path runs this gate in the deployed tree
+  and is the loop's only restart path.
 - **Restarting cuts the agent's own model traffic.** Validate first, notify the
-  operator that the session will drop, and have the operator restart outside the
-  session. A failed start is not self-healable; recover from outside Guardian.
+  operator that the session will drop, and keep the restart out of the agent
+  turn: the reviewed self-deploy path hands it to a detached transient unit,
+  and any other restart is the operator's, outside the session. A failed start
+  is not self-healable; recover from outside Guardian.
 - **TLS and secrets are strict boundaries.** `GUARDIAN_TLS_CERTFILE` and
   `GUARDIAN_TLS_KEYFILE` are an all-or-nothing pair; keep private keys `0600`
   and preserve the nginx stream multiplexer. Keep keys in `.env` or
@@ -127,8 +131,10 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   alone. Schedule identity/cadence live in `docs/GUARDIAN_LOOP_HANDOFF.md`;
   never change operator-owned timing implicitly. Scope: this repo plus
   `caretaker-llamacpp`. At most one new issue implementation and one deliberate
-  gated merge per run. Never approve PRs, push to `main`, force-push, deploy or
-  restart services; required restarts go into the operator batch.
+  gated merge per run. Never approve PRs, push to `main` or force-push. Deploy
+  only through the reviewed self-deploy procedure (`scripts/self_deploy.py`);
+  it hands the restart to a detached unit and never runs it in the turn. Any
+  other restart stays in the operator batch.
 - Reuse the organization-level self-hosted runner pool; never add a project
   runner. GPU jobs use `[self-hosted, Linux, gpu]` and
   `/home/flip/github-action-runners/bin/gpu-run.sh` so GPU work stays serial.
@@ -150,8 +156,9 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   checks), never before the latest push. Read all latest activity before merging;
   new activity needing an answer/fix/decision restarts the clock after handling.
   Refresh the base and rerun checks at merge time; a changed head needs fresh
-  review. Authentication, secrets, migrations, deployment and dependency majors
-  remain human-gated. Never auto-approve. See `docs/GUARDIAN_LOOP.md` for the
+  review. Authentication, secrets, migrations, deployment outside the reviewed
+  self-deploy path and dependency majors remain human-gated. Never auto-approve.
+  See `docs/GUARDIAN_LOOP.md` for the
   single-merge procedure and pinned-head squash guard.
 - Treat review findings as hypotheses. Verify before accepting or rejecting;
   use independent evidence for uncertain or high-impact conclusions. Preserve
