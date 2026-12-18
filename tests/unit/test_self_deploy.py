@@ -1615,6 +1615,39 @@ def test_worker_does_not_rollback_while_a_timed_out_restart_job_is_pending(
     assert "no rollback was attempted" in capsys.readouterr().out
 
 
+def test_worker_reconciles_a_non_timeout_restart_error_before_recovery(
+    tmp_path, monkeypatch, capsys
+):
+    """A lost bus connection can fail nonzero after systemd accepted the job."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+
+    class PendingAfterBusError(FakeWorld):
+        def __call__(self, argv, *, cwd=None, timeout=None, env=None):
+            parts = [str(part) for part in argv]
+            if parts[:2] == ["systemctl", "list-jobs"]:
+                return tool.CommandResult(
+                    tuple(parts), 0, f"123 {UNIT}.service restart running\n", ""
+                )
+            return super().__call__(argv, cwd=cwd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(tool, "RESTART_SETTLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(tool, "RESTART_SETTLE_INTERVAL_S", 0.02)
+    world = PendingAfterBusError(deployment, restart_rcs=[1, 0], health_rcs=[0])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_ERROR
+    assert len(world.restart_calls) == 1
+    assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
+    assert (deployment.work / "config" / "global.settings.yaml").read_text() == CONFIG_DELTA
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "restart_uncertain"
+    assert record["execution"]["failed_stage"] == "restart_failed"
+    assert record["execution"]["rollback"] is None
+    assert "no rollback was attempted" in capsys.readouterr().out
+
+
 def test_worker_resolves_a_unit_alias_before_matching_pending_jobs(
     tmp_path, monkeypatch, capsys
 ):

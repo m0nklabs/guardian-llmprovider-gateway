@@ -48,10 +48,11 @@ Hard rules encoded here:
 * the worker re-checks ``HEAD``, assume-unchanged/skip-worktree entries and the
   deployment-code paths immediately before restarting, so code changed after
   the gate is neither restarted nor reported as deployed;
-* a timed-out ``systemctl restart`` does not cancel systemd's job: the worker
-  resolves the canonical unit id, waits for that job to disappear before any
-  destructive rollback, and records ``restart_uncertain`` without resetting
-  when completion cannot be proven;
+* any failed ``systemctl restart``, including a timeout or a lost bus
+  connection after systemd accepted the job, is reconciled before recovery:
+  the worker resolves the canonical unit id, waits for any outstanding job to
+  disappear before destructive rollback, and records ``restart_uncertain``
+  without resetting when completion cannot be proven;
 * the previous commit and the local (gitignored) config delta are captured
   before the fast-forward, so a failed health check can return the checkout to
   the code that was running and restore the operator's delta.  A rollback first
@@ -2905,53 +2906,47 @@ def cmd_execute(
             return EXIT_REFUSED
         restart = _restart(spec, run)
         if restart.returncode != 0:
-            if restart.returncode == 124:
-                settled, settle_detail, settle_state = _restart_job_settled(
-                    spec, run, sleep
+            restart_failure = (
+                "restart_timed_out" if restart.returncode == 124 else "restart_failed"
+            )
+            settled, settle_detail, settle_state = _restart_job_settled(
+                spec, run, sleep
+            )
+            if not settled:
+                store.update(
+                    spec.run_id,
+                    status="restart_uncertain",
+                    finished_at=utc_now(),
+                    detail=settle_detail,
+                    execution={
+                        "started_at": (
+                            store.find(spec.run_id).get("execution") or {}
+                        ).get("started_at")
+                        or utc_now(),
+                        "finished_at": utc_now(),
+                        "failed_stage": restart_failure,
+                        "detail": settle_detail,
+                        "first_restart": _command_result_state(restart),
+                        "first_health": None,
+                        "restart_job": settle_state,
+                        "rollback": None,
+                        "rollback_restart": None,
+                        "rollback_health": None,
+                    },
                 )
-                if not settled:
-                    store.update(
-                        spec.run_id,
-                        status="restart_uncertain",
-                        finished_at=utc_now(),
-                        detail=settle_detail,
-                        execution={
-                            "started_at": (
-                                store.find(spec.run_id).get("execution") or {}
-                            ).get("started_at")
-                            or utc_now(),
-                            "finished_at": utc_now(),
-                            "failed_stage": "restart_timed_out",
-                            "detail": settle_detail,
-                            "first_restart": _command_result_state(restart),
-                            "first_health": None,
-                            "restart_job": settle_state,
-                            "rollback": None,
-                            "rollback_restart": None,
-                            "rollback_health": None,
-                        },
-                    )
-                    print(
-                        f"restart outcome uncertain: {settle_detail}; "
-                        "no rollback was attempted"
-                    )
-                    return EXIT_ERROR
-                return _recover(
-                    spec,
-                    store,
-                    run,
-                    sleep,
-                    failed_stage="restart_timed_out",
-                    first_restart=restart,
-                    extra={"restart_job": settle_state},
+                print(
+                    f"restart outcome uncertain: {settle_detail}; "
+                    "no rollback was attempted"
                 )
+                return EXIT_ERROR
             return _recover(
                 spec,
                 store,
                 run,
                 sleep,
-                failed_stage="restart_failed",
+                failed_stage=restart_failure,
                 first_restart=restart,
+                extra={"restart_job": settle_state},
             )
 
         health = poll_health(spec, run, sleep=sleep)
