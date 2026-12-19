@@ -864,3 +864,118 @@ async def test_h_adopted_engines_are_advertised_as_a_suffixed_model(
     assert f"{MODEL}@strata" in ids
     # The llama-only entry has no engine variants: no suffix is invented.
     assert f"{OTHER}@strata" not in ids
+
+
+# ── the re-bind poll: explicit engine suffix on the wire ──────────────
+
+
+def _rebind_poll_manager() -> SimpleNamespace:
+    """The manager surface ``ensure_backend`` touches during a restart window."""
+    return SimpleNamespace(
+        models={
+            MODEL: {"engines": {"llama": {}, "strata": {}}, "default_engine": "strata"}
+        },
+        is_switch_allowed=Mock(return_value=True),
+        resolve_model=Mock(side_effect=lambda name: name),
+        current_runtime_uses_mmproj=Mock(return_value=False),
+        current_model=None,
+        save_current_context=AsyncMock(),
+        restore_current_context=AsyncMock(),
+        mark_loaded_by_caretaker=Mock(),
+        adopt_daemon_state=Mock(),
+        backend_health_ok=AsyncMock(return_value=True),
+        backend_serves_model=AsyncMock(return_value=False),
+        _config_drifted=Mock(return_value=False),
+    )
+
+
+def _restart_window_client(
+    *, success_body: dict, fail_first: int = 3
+) -> tuple[CaretakerClient, list[tuple[str, dict]]]:
+    """A real ``CaretakerClient`` over ``MockTransport`` in a restart window.
+
+    The first two probes and the first poll attempt get a hard
+    connection-refused (the daemon's management port is momentarily closed);
+    the next poll attempt succeeds. Every request is recorded as
+    ``(path, json_body)`` so the test pins what the re-bind poll puts on the wire.
+    """
+    seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        if len(seen) <= fail_first:
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, json=success_body)
+
+    client = CaretakerClient(
+        management_url="http://caretaker.test:11441",
+        api_key="secret",
+        _transport=httpx.MockTransport(handler),
+    )
+    return client, seen
+
+
+async def test_rebind_poll_sends_the_explicit_engine_suffix(monkeypatch) -> None:
+    """(#238) The re-bind poll must carry ``<model>@<engine>`` for an explicit engine.
+
+    An explicit ``@llama`` request that hits a caretaker restart window reaches
+    the re-bind poll. Before the fix that poll called ``_remote_ensure`` without
+    ``engine_is_explicit``, so it sent the BARE id and caretaker resolved the
+    catalogue default (strata), refusing ``/ensure`` with ``409
+    model_engine_not_served`` instead of adopting the restarted daemon.
+    """
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client, seen = _restart_window_client(
+        success_body={"ok": True, "loaded_model": MODEL}
+    )
+    monkeypatch.setattr(crt, "_ever_reached_caretaker", True)
+    crt.init(model_manager=_rebind_poll_manager(), caretaker_client=client)
+    local_fallback = AsyncMock()
+
+    result = await crt.ensure_backend(
+        model=MODEL,
+        engine="llama",
+        engine_is_explicit=True,
+        local_fallback=local_fallback,
+    )
+
+    assert result == "remote"
+    local_fallback.assert_not_awaited()
+    # 2 probes + the failing first poll attempt + the successful poll attempt:
+    # every request in the window names the llama variant, including the poll.
+    assert len(seen) == 4
+    assert [path for path, _body in seen] == ["/ensure"] * 4
+    assert [body["model"] for _path, body in seen] == [f"{MODEL}@llama"] * 4
+
+
+async def test_rebind_poll_keeps_the_bare_id_for_a_catalogue_resolved_engine(
+    monkeypatch,
+) -> None:
+    """(#238, #208 contract) A catalogue-resolved engine keeps the bare id on the poll.
+
+    The suffix is only for an engine the CLIENT asked for with ``@engine``. A
+    bare request whose catalogue entry resolved llama (no explicit suffix) must
+    keep sending the bare id, so caretaker resolves the same default on its
+    side. The re-bind poll must not over-apply the suffix to every engine.
+    """
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client, seen = _restart_window_client(
+        success_body={"ok": True, "loaded_model": MODEL}
+    )
+    monkeypatch.setattr(crt, "_ever_reached_caretaker", True)
+    crt.init(model_manager=_rebind_poll_manager(), caretaker_client=client)
+    local_fallback = AsyncMock()
+
+    result = await crt.ensure_backend(
+        model=MODEL,
+        engine="llama",
+        local_fallback=local_fallback,
+    )
+
+    assert result == "remote"
+    local_fallback.assert_not_awaited()
+    assert len(seen) == 4
+    assert [path for path, _body in seen] == ["/ensure"] * 4
+    assert [body["model"] for _path, body in seen] == [MODEL] * 4

@@ -1611,6 +1611,7 @@ async def ensure_backend(
                             rechecked = await _remote_ensure(
                                 model,
                                 engine=engine,
+                                engine_is_explicit=engine_is_explicit,
                                 enable_vision=enable_vision,
                                 context_hint=context_hint,
                             )
