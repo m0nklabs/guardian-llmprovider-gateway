@@ -372,20 +372,49 @@ async def route_v1_post(path: str, request: Request, client_id: str):
             )
         except _engine_routing.EngineVariantNotServed:
             reject_unserved_inference_model(engine_requested_id)
+        engine_source = _engine_routing.ENGINE_SOURCE_SUFFIX
     else:
-        engine = _engine_routing.resolved_engine(model_entry, engine_urls)
+        engine_decision = _engine_routing.engine_resolution(model_entry, engine_urls)
+        engine = engine_decision.engine
+        engine_source = engine_decision.source
         if engine is not None and engine != _engine_routing.DEFAULT_ENGINE:
             engine_base_url = engine_urls.get(engine)
     if engine_base_url is not None:
         upstream_url = backend_v1_url(
             _engine_routing.engine_target_url(engine_base_url), path
         )
+
+    # The route line names the SOURCE of the engine decision, not only the
+    # engine: the historical llama default and a deliberate catalogue llama
+    # share a URL by design, so without the source a silent fallback and a
+    # chosen route log identically. The decision and the URL above are already
+    # final; nothing here may change them. Cloud routes are not engine-routed
+    # and keep their own logs.
+    if not _is_cloud_or_guardian_route(requested_model):
+        if engine_source != _engine_routing.ENGINE_SOURCE_FALLBACK:
+            _engine_routing.note_routed_engine(requested_model, engine)
         logger.info(
-            "🔀 Engine route '%s': model '%s' via engine '%s'",
+            "🔀 Engine route '%s': model '%s' via engine '%s' engine_source=%s",
             clean_log_value(engine_requested_id),
             clean_log_value(requested_model),
-            clean_log_value(engine),
+            clean_log_value(engine or _engine_routing.DEFAULT_ENGINE),
+            engine_source,
         )
+        if engine_source == _engine_routing.ENGINE_SOURCE_FALLBACK:
+            expected = _engine_routing.fallback_expected_engines(
+                requested_model, model_entry
+            )
+            if expected:
+                logger.warning(
+                    "⚠️ Engine route fallback: model '%s' fell back to engine '%s' "
+                    "(engine_source=%s); expected engines: %s",
+                    clean_log_value(requested_model),
+                    clean_log_value(_engine_routing.DEFAULT_ENGINE),
+                    engine_source,
+                    ", ".join(
+                        clean_log_value(name, limit=64) for name in expected
+                    ),
+                )
 
     def _engine_for_activation(target: str | None) -> str | None:
         """Engine the caretaker activation must target for ``target``.
