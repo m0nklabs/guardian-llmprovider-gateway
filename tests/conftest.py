@@ -31,6 +31,20 @@ def _isolate_model_manager_active_requests():
             pass
 
 
+@pytest.fixture(autouse=True)
+def _isolate_engine_route_history(monkeypatch):
+    """Keep the process-lifetime engine route history from crossing a test.
+
+    ``_routed_engines`` is deliberately process-global in production (a model
+    that routed to another engine earlier warns when it later falls back), so
+    every test starts with an empty history and cannot leak a route into the
+    next test's fallback-warning expectations.
+    """
+    from app.gateway import engine_routing
+
+    monkeypatch.setattr(engine_routing, "_routed_engines", {})
+
+
 # ── Test data ──────────────────────────────────────────────────────────
 
 SAMPLE_API_KEYS: dict[str, dict] = {

@@ -388,9 +388,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     # engine: the historical llama default and a deliberate catalogue llama
     # share a URL by design, so without the source a silent fallback and a
     # chosen route log identically. The decision and the URL above are already
-    # final; nothing here may change them. Cloud routes are not engine-routed
-    # and keep their own logs.
-    if not _is_cloud_or_guardian_route(requested_model):
+    # final; nothing here may change them. Only an installation with engine
+    # routing configured gets these lines (without ``engine_urls`` the feature
+    # is off and every request keeps its pre-existing, quiet llama route), and
+    # cloud routes are not engine-routed and keep their own logs.
+    if engine_urls and not _is_cloud_or_guardian_route(requested_model):
         if engine_source != _engine_routing.ENGINE_SOURCE_FALLBACK:
             _engine_routing.note_routed_engine(requested_model, engine)
         logger.info(

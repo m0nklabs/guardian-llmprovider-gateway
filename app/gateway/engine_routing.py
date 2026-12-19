@@ -35,10 +35,12 @@ Contract (operator decision, 2026-12-08):
 * the suffix is stripped before the upstream hop — an engine never sees it;
 * the route line reports where the engine decision came from —
   ``engine_source=suffix|catalogue|fallback`` — without changing the chosen
-  engine or URL. A fallback for a model that is not the historical flat llama
-  model (declared variants, or a route elsewhere earlier in this process) is a
-  warning naming the model and the expected engines; the historical flat llama
-  model's fallback stays quiet;
+  engine or URL, when ``engine_urls`` is configured (without it the feature is
+  off and no route line is emitted, exactly as before). A fallback for a model
+  that is not the historical flat llama model (declared variants, a
+  ``default_engine``/``kind`` expectation, or a route elsewhere earlier in this
+  process) is a warning naming the model and the expected engines; the
+  historical flat llama model's fallback stays quiet;
 * an ``engine_urls`` value must be a **real API base**, not merely a string
   that starts with ``http``: an ``http``/``https`` scheme, a non-empty host, a
   parseable port, and none of the parts that mean nothing in a base URL
@@ -321,10 +323,13 @@ def fallback_expected_engines(model_name: Any, model_entry: Any) -> tuple[str, .
     """Engines a fallback request should have routed to, in declaration order.
 
     A model that is not the historical flat llama model carries an expectation:
-    the variants its ``engines:`` block declares, a flat ``kind`` declaration, or
-    the engine it routed to earlier in this process's lifetime. The historical
-    flat llama model declares none and has no route history, so it returns an
-    empty tuple and no warning is emitted for it.
+    the variants its ``engines:`` block declares, its ``default_engine``, a flat
+    ``kind`` declaration, or the engine it routed to earlier in this process's
+    lifetime. A partial entry can carry ``default_engine`` without an
+    ``engines:`` block (the registry adopts engine fields independently), so
+    ``default_engine`` is read directly as well. The historical flat llama model
+    declares none and has no route history, so it returns an empty tuple and no
+    warning is emitted for it.
 
     The names are raw configuration values here; the logging caller is
     responsible for sanitizing them before they reach a log line.
@@ -333,11 +338,12 @@ def fallback_expected_engines(model_name: Any, model_entry: Any) -> tuple[str, .
     for name in declared_engines(model_entry):
         if name not in expected:
             expected.append(name)
-    if not expected and isinstance(model_entry, Mapping):
-        kind = model_entry.get("kind")
-        if isinstance(kind, str) and kind.strip():
-            name = kind.strip()
-            if name != DEFAULT_ENGINE and name not in expected:
+    if isinstance(model_entry, Mapping):
+        for value in (model_entry.get("default_engine"), model_entry.get("kind")):
+            if not isinstance(value, str):
+                continue
+            name = value.strip()
+            if name and name != DEFAULT_ENGINE and name not in expected:
                 expected.append(name)
     previous = routed_elsewhere(model_name)
     if previous is not None and previous not in expected:

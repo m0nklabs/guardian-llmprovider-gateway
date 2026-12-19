@@ -35,12 +35,6 @@ BASALT_URL = "http://127.0.0.1:11470/v1"
 _ROUTE_SOURCE = re.compile(r"via engine '([^']*)' engine_source=(\w+)")
 
 
-@pytest.fixture(autouse=True)
-def _fresh_route_history(monkeypatch):
-    """Process-lifetime route history starts clean for every test."""
-    monkeypatch.setattr(engine_routing, "_routed_engines", {})
-
-
 def _route_lines(caplog) -> list[str]:
     """The engine route lines captured from the Guardian logger."""
     return [
@@ -160,19 +154,29 @@ async def test_explicit_llama_suffix_keeps_its_engine_url_hop(monkeypatch, caplo
     assert _ROUTE_SOURCE.search(lines[0]).groups() == ("llama", "suffix")
 
 
-async def test_without_engine_urls_routing_is_unchanged_and_reported(monkeypatch, caplog):
-    """No ``engine_urls``: same ``base_url`` hop, reported as a fallback."""
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {},
+        {"engines": {"strata": {}}, "default_engine": "strata"},
+        {"default_engine": "strata"},
+    ],
+    ids=["flat", "declared-strata", "partial-default-engine"],
+)
+async def test_without_engine_urls_routing_is_unchanged_and_quiet(
+    monkeypatch, caplog, entry
+):
+    """No ``engine_urls``: same ``base_url`` hop, no route line and no warning."""
     _without_engine_urls(monkeypatch)
     caplog.set_level(logging.INFO, logger=GUARDIAN_LOGGER)
 
-    response = await _post(monkeypatch, MODEL, models={MODEL: {}})
+    response = await _post(monkeypatch, MODEL, models={MODEL: entry})
 
     assert response.status_code == 200
     url, _body = _single_call()
     assert url == f"{DEFAULT_URL}/v1/chat/completions"
-    lines = _route_lines(caplog)
-    assert len(lines) == 1, lines
-    assert _ROUTE_SOURCE.search(lines[0]).groups() == ("llama", "fallback")
+    assert _route_lines(caplog) == []
+    assert _fallback_warnings(caplog) == []
 
 
 async def test_fallback_with_declared_variants_warns_with_expected_engines(
@@ -300,6 +304,67 @@ async def test_fallback_with_unconfigured_flat_kind_warns_with_that_engine(
     assert "expected engines" in message
 
 
+async def test_fallback_with_partial_default_engine_warns_with_that_engine(
+    monkeypatch, caplog
+):
+    """A partial entry keeping ``default_engine`` without ``engines`` falls back loudly.
+
+    The registry adopts ``engines`` and ``default_engine`` independently, so a
+    catalogue entry can keep the default engine after losing its variants
+    block; the fallback still names the expected engine.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    caplog.set_level(logging.INFO, logger=GUARDIAN_LOGGER)
+
+    response = await _post(
+        monkeypatch, MODEL, models={MODEL: {"default_engine": "strata"}}
+    )
+
+    assert response.status_code == 200
+    url, _body = _single_call()
+    assert url == f"{DEFAULT_URL}/v1/chat/completions"
+    assert _ROUTE_SOURCE.search(_route_lines(caplog)[0]).groups() == (
+        "llama",
+        "fallback",
+    )
+    warnings = _fallback_warnings(caplog)
+    assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+    message = warnings[0].getMessage()
+    assert MODEL in message
+    assert "strata" in message
+    assert "expected engines" in message
+
+
+async def test_fallback_warns_for_a_default_engine_missing_from_the_variants(
+    monkeypatch, caplog
+):
+    """A default engine not listed in a present ``engines`` block is named too."""
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    caplog.set_level(logging.INFO, logger=GUARDIAN_LOGGER)
+
+    response = await _post(
+        monkeypatch,
+        MODEL,
+        models={
+            MODEL: {
+                "engines": {"strata": {}},
+                "default_engine": "basalt",
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    url, _body = _single_call()
+    assert url == f"{DEFAULT_URL}/v1/chat/completions"
+    warnings = _fallback_warnings(caplog)
+    assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+    message = warnings[0].getMessage()
+    assert MODEL in message
+    assert "strata" in message
+    assert "basalt" in message
+    assert "expected engines" in message
+
+
 async def test_the_fallback_warning_cannot_forge_a_log_line(monkeypatch, caplog):
     """The warning is log-safe: hostile model/engine names stay one safe line."""
     _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
@@ -350,31 +415,64 @@ def test_engine_resolution_names_each_source():
     ) == engine_routing.EngineResolution(None, "catalogue")
 
 
-def test_engine_resolution_keeps_resolved_engine_values_unchanged():
-    """Every existing resolution keeps the same engine value, only source is new."""
+def test_engine_resolution_keeps_existing_engine_values():
+    """Acceptance 3: literal engine pins for every existing resolution case."""
     urls = {"strata": STRATA_URL, "llama": LLAMA_URL}
     cases = [
-        ({}, urls, None),
-        ({"engines": {"strata": {}}}, urls, None),
-        ({"engines": {"strata": {}}, "default_engine": "strata"}, urls, None),
-        ({"engines": {"strata": {}}}, {}, None),
-        ({"engines": ["vllm"]}, urls, None),
+        ({}, urls, None, None, "fallback"),
+        ({"engines": {"strata": {}}}, urls, None, "strata", "catalogue"),
+        (
+            {"engines": {"strata": {}}, "default_engine": "strata"},
+            urls,
+            None,
+            "strata",
+            "catalogue",
+        ),
+        ({"engines": {"strata": {}}}, {}, None, None, "fallback"),
+        ({"engines": ["vllm"]}, urls, None, None, "fallback"),
         (
             {"engines": {"llama": {}, "strata": {}}, "default_engine": "strat"},
             urls,
             None,
+            None,
+            "fallback",
         ),
-        ({"kind": "strata"}, urls, None),
-        ({"kind": "strata"}, {"llama": LLAMA_URL}, None),
-        ({"engines": ["llama", "strata"], "default_engine": "strata"}, urls, "llama"),
+        ({"kind": "strata"}, urls, None, "strata", "catalogue"),
+        ({"kind": "strata"}, {"llama": LLAMA_URL}, None, None, "fallback"),
+        (
+            {"engines": ["llama", "strata"], "default_engine": "strata"},
+            urls,
+            "llama",
+            "llama",
+            "suffix",
+        ),
+        (
+            {"engines": {"llama": {}}, "default_engine": "llama"},
+            urls,
+            None,
+            "llama",
+            "catalogue",
+        ),
+        (
+            {"engines": {"llama": {}}, "default_engine": "llama"},
+            {"strata": STRATA_URL},
+            None,
+            None,
+            "catalogue",
+        ),
     ]
-    for entry, known, selected in cases:
+    for entry, known, selected, want_engine, want_source in cases:
         resolution = engine_routing.engine_resolution(
             entry, known, selected=selected
         )
-        assert resolution.engine == engine_routing.resolved_engine(
-            entry, known, selected=selected
-        )
+        assert resolution.engine == want_engine
         assert resolution.effective_engine == (
-            resolution.engine or engine_routing.DEFAULT_ENGINE
+            want_engine or engine_routing.DEFAULT_ENGINE
+        )
+        assert resolution.source == want_source
+        assert (
+            engine_routing.resolved_engine(
+                entry, known, selected=selected
+            )
+            == want_engine
         )
