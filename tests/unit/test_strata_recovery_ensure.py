@@ -11,18 +11,26 @@ the PR/issue note for the re-analysis of the 2026-12-13 production log):
 * ``ensure_backend(engine="strata", engine_is_explicit=True)`` and the surrounding
   ``reload_backend_after_connect_error(..., engine="strata")`` post ONLY
   ``POST /strata/ensure`` — never llama's ``/ensure`` — and never start llama-server;
+* the routed engine flows from the proxy connect-error call site
+  (``routing.py`` → ``reload_backend_after_connect_error``) into recovery: a request
+  routed to strata that fails once with a connect error posts ``/strata/ensure``
+  (never ``/ensure``) and its retry succeeds;
 * the explicit id travels as ``<model>@strata`` in the body (guardian#208);
 * a strata ensure that fails — a mapped 503, a 409 refusal, a transport failure, or a
   start conflict answered by the bounded swap — never falls back to llama; the swap
   releases and re-ensures strata only;
 * the llama health probe (``backend_health_ok``) is not consulted for a strata engine
-  (guardian#218), success or failure.
+  (guardian#218), success or failure;
+* forbidden llama entry points are plain spies asserted untouched *after* the call, so
+  a swallowed exception inside a recovery ``try/except`` cannot hide a llama start or
+  probe.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -32,9 +40,11 @@ from fastapi import HTTPException
 from app import config_loader
 from app.engine.manager import ModelLoadError
 from app.gateway import caretaker_runtime as crt
+from app.gateway import routing as gw_routing
 from app.gateway.caretaker_client import CaretakerClient
 from app.local_inference import models as models_mod
 from app.paths import local_models_file
+from app.proxy import server
 from tests.unit._strata_fixtures import STRATA_MODEL, make_strata_manager
 
 LOCAL_PROVIDER = local_models_file().name.removesuffix(".settings.yaml")
@@ -88,6 +98,20 @@ def _paths(seen: list[httpx.Request]) -> list[str]:
     return [request.url.path for request in seen]
 
 
+def _assert_no_llama_activity(manager) -> None:
+    """Every forbidden llama lifecycle/probe entry point must remain untouched.
+
+    The spies are plain ``AsyncMock``/``Mock`` objects (no raising side effect): the
+    assertion runs AFTER the call, so a recovery ``try/except`` that maps an exception
+    to a typed error cannot swallow the evidence of a llama start or probe.
+    """
+    manager.load.assert_not_awaited()
+    manager.switch_model.assert_not_awaited()
+    manager._start_server.assert_not_awaited()
+    manager.backend_health_ok.assert_not_awaited()
+    manager.backend_serves_model.assert_not_awaited()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_runtime(tmp_path, monkeypatch):
     """Keep manager state files in tmp and reset the runtime globals per test."""
@@ -119,13 +143,14 @@ class _FakeManager:
         self.resolve_model = Mock(side_effect=lambda name: name)
         self.adopt_daemon_state = Mock()
         self.mark_loaded_by_caretaker = Mock()
-        self.load = AsyncMock(side_effect=AssertionError("llama local fallback must not run"))
-        self.switch_model = AsyncMock(
-            side_effect=AssertionError("llama local switch must not run")
-        )
-        self.backend_health_ok = AsyncMock(
-            side_effect=AssertionError("llama health probe must not run for strata")
-        )
+        # Forbidden llama entry points are plain spies, asserted untouched AFTER the
+        # call (see _assert_no_llama_activity) — never via a raising
+        # side effect that a recovery try/except could swallow.
+        self.load = AsyncMock()
+        self.switch_model = AsyncMock()
+        self._start_server = AsyncMock()
+        self.backend_health_ok = AsyncMock(return_value=True)
+        self.backend_serves_model = AsyncMock(return_value=False)
 
     async def get_current_model(self):
         return STRATA_MODEL
@@ -137,19 +162,11 @@ class _FakeManager:
 def _make_manager(tmp_path):
     """A real strata manager whose llama lifecycle entry points are spies."""
     manager = make_strata_manager(tmp_path)
-    manager.load = AsyncMock(side_effect=AssertionError("llama local load must not run"))
-    manager.switch_model = AsyncMock(
-        side_effect=AssertionError("llama local switch must not run")
-    )
-    manager._start_server = AsyncMock(
-        side_effect=AssertionError("llama-server must not be started")
-    )
-    manager.backend_health_ok = AsyncMock(
-        side_effect=AssertionError("llama health probe must not run for strata")
-    )
-    manager.backend_serves_model = AsyncMock(
-        side_effect=AssertionError("llama identity probe must not run for strata")
-    )
+    manager.load = AsyncMock()
+    manager.switch_model = AsyncMock()
+    manager._start_server = AsyncMock()
+    manager.backend_health_ok = AsyncMock(return_value=True)
+    manager.backend_serves_model = AsyncMock(return_value=False)
     return manager
 
 
@@ -190,8 +207,7 @@ async def test_explicit_strata_ensure_posts_only_the_strata_route(tmp_path):
     assert _paths(seen) == [STRATA_ROUTE]
     assert json.loads(seen[0].content)["model"] == f"{STRATA_MODEL}@strata"
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_ensure_503_failure_maps_to_typed_error_and_never_touches_llama(tmp_path):
@@ -215,8 +231,7 @@ async def test_strata_ensure_503_failure_maps_to_typed_error_and_never_touches_l
 
     assert _paths(seen) == [STRATA_ROUTE]
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_ensure_409_refusal_never_touches_llama(tmp_path):
@@ -247,8 +262,7 @@ async def test_strata_ensure_409_refusal_never_touches_llama(tmp_path):
     assert "409" in str(excinfo.value)
     assert _paths(seen) == [STRATA_ROUTE]
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_ensure_transport_failure_reprobes_only_strata(tmp_path):
@@ -276,9 +290,7 @@ async def test_strata_ensure_transport_failure_reprobes_only_strata(tmp_path):
     # One transport re-probe (the documented once-only retry), all strata.
     assert _paths(seen) == [STRATA_ROUTE, STRATA_ROUTE]
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
-    manager.backend_health_ok.assert_not_called()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_start_conflict_swaps_only_strata(tmp_path):
@@ -318,8 +330,7 @@ async def test_strata_start_conflict_swaps_only_strata(tmp_path):
         else:
             assert json.loads(request.content) == {}
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_swap_release_failure_stays_typed_and_never_touches_llama(tmp_path):
@@ -352,8 +363,7 @@ async def test_strata_swap_release_failure_stays_typed_and_never_touches_llama(t
     assert excinfo.value.stage == "release"
     assert _paths(seen) == [STRATA_ROUTE, STRATA_RELEASE_ROUTE]
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_strata_ensure_reporting_another_model_fails_closed_without_llama(tmp_path):
@@ -375,8 +385,7 @@ async def test_strata_ensure_reporting_another_model_fails_closed_without_llama(
 
     assert _paths(seen) == [STRATA_ROUTE]
     local_fallback.assert_not_awaited()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 # ── reload_backend_after_connect_error: the recovery call site ───────
@@ -394,9 +403,7 @@ async def test_reload_after_connect_error_for_strata_ensures_strata_not_llama(mo
 
     assert _paths(seen) == [STRATA_ROUTE]
     assert json.loads(seen[0].content)["model"] == f"{STRATA_MODEL}@strata"
-    manager.backend_health_ok.assert_not_called()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_reload_after_connect_error_for_strata_503_never_starts_llama(monkeypatch):
@@ -418,9 +425,7 @@ async def test_reload_after_connect_error_for_strata_503_never_starts_llama(monk
 
     assert excinfo.value.status_code == 503
     assert _paths(seen) == [STRATA_ROUTE]
-    manager.backend_health_ok.assert_not_called()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
 
 
 async def test_reload_after_connect_error_for_strata_transport_failure_never_starts_llama(
@@ -442,6 +447,172 @@ async def test_reload_after_connect_error_for_strata_transport_failure_never_sta
 
     assert excinfo.value.status_code == 503
     assert _paths(seen) == [STRATA_ROUTE, STRATA_ROUTE]
-    manager.backend_health_ok.assert_not_called()
-    manager.load.assert_not_awaited()
-    manager.switch_model.assert_not_awaited()
+    _assert_no_llama_activity(manager)
+
+
+# ── the proxy call site: the routed engine flows into recovery ───────
+
+
+class _FakeUpstreamResponse:
+    status_code = 200
+    content = b'{"ok": true, "usage": {}}'
+    headers = {"content-type": "application/json"}
+
+    def json(self):
+        return {"ok": True, "usage": {}}
+
+
+class _ConnectErrorOnceTransport:
+    """The first upstream hop raises a connect error; the retry answers 200."""
+
+    calls: list[tuple[str, bytes]] = []
+    failures_remaining = 1
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+    async def post(self, url, content=None, headers=None):
+        type(self).calls.append((str(url), content))
+        if type(self).failures_remaining:
+            type(self).failures_remaining -= 1
+            raise httpx.ConnectError("All connection attempts failed")
+        return _FakeUpstreamResponse()
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeRequest:
+    def __init__(self, route: str, payload: dict) -> None:
+        self.headers = {"Content-Type": "application/json"}
+        self.state = SimpleNamespace(
+            auth_context={"key_fingerprint": "strata-recovery-test"}
+        )
+        self.url = SimpleNamespace(path=f"/v1/{route}")
+        self.method = "POST"
+        self.payload = payload
+
+    async def body(self) -> bytes:
+        return json.dumps(self.payload).encode("utf-8")
+
+
+def _route_handoff_stack(monkeypatch, *, current: str, models: dict):
+    """Wire the local request hotpath + recovery call site to in-memory fakes.
+
+    No queue, no sockets, no files: ``_begin_queued_request`` is stubbed, the
+    upstream hop is ``_ConnectErrorOnceTransport`` and the caretaker client is a
+    recording ``CaretakerClient`` over ``MockTransport``.
+    """
+    def resolve(name: str) -> str:
+        if name in models:
+            return name
+        raise ValueError(f"Model '{name}' not found")
+
+    manager = server.model_manager
+    monkeypatch.setattr(manager, "models", models)
+    monkeypatch.setattr(manager, "resolve_model", resolve)
+    monkeypatch.setattr(manager, "get_current_model", AsyncMock(return_value=current))
+    monkeypatch.setattr(manager, "is_unloaded", False)
+    monkeypatch.setattr(manager, "is_switch_allowed", Mock(return_value=True))
+    monkeypatch.setattr(manager, "current_runtime_uses_mmproj", lambda *a, **k: False)
+    monkeypatch.setattr(manager, "save_current_context", AsyncMock())
+    monkeypatch.setattr(manager, "restore_current_context", AsyncMock())
+    monkeypatch.setattr(manager, "mark_loaded_by_caretaker", Mock())
+    monkeypatch.setattr(manager, "adopt_daemon_state", Mock())
+    monkeypatch.setattr(
+        manager, "resolve_reload_target", lambda requested=None: requested or current
+    )
+    # Forbidden llama entry points: plain spies, asserted untouched AFTER the call.
+    monkeypatch.setattr(manager, "load", AsyncMock())
+    monkeypatch.setattr(manager, "switch_model", AsyncMock())
+    monkeypatch.setattr(manager, "_start_server", AsyncMock())
+    monkeypatch.setattr(manager, "backend_health_ok", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "backend_serves_model", AsyncMock(return_value=False))
+    monkeypatch.setattr(manager, "_config_drifted", Mock(return_value=False))
+
+    monkeypatch.setattr(gw_routing, "_desired_runtime_vision_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(gw_routing, "_set_request_usage_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(
+        gw_routing,
+        "_begin_queued_request",
+        AsyncMock(return_value=("req-strata-recovery", None)),
+    )
+    monkeypatch.setattr(gw_routing, "_reset_startup_check_status", lambda **kwargs: 1)
+
+    async def _run_operation(**kwargs):
+        return await kwargs["operation"]()
+
+    monkeypatch.setattr(gw_routing, "_run_guardian_operation", _run_operation)
+    monkeypatch.setattr(models_mod, "_model_manager", manager)
+    monkeypatch.setattr(models_mod, "_model_switch_lock", asyncio.Lock())
+    monkeypatch.setattr(models_mod, "_reset_startup_check_status", lambda **kwargs: 1)
+    monkeypatch.setattr(models_mod, "_run_guardian_operation", _run_operation)
+    monkeypatch.setattr(models_mod, "_ModelLoadError", ModelLoadError)
+    return manager
+
+
+@pytest.mark.parametrize(
+    ("model_id", "models"),
+    [
+        (
+            STRATA_MODEL,
+            {STRATA_MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}},
+        ),
+        # Default is llama: if the route's resolved engine were dropped before the
+        # recovery call, ensure_backend would resolve llama and post `/ensure`.
+        (
+            f"{STRATA_MODEL}@strata",
+            {
+                STRATA_MODEL: {
+                    "engines": {"llama": {}, "strata": {}},
+                    "default_engine": "llama",
+                }
+            },
+        ),
+    ],
+    ids=["bare-default-strata", "explicit-strata-over-llama-default"],
+)
+async def test_proxy_connect_error_recovery_posts_strata_ensure(
+    monkeypatch, model_id, models
+):
+    """The routed engine flows from the proxy connect-error call site into recovery.
+
+    Exercises the call site itself (``routing.py`` connect-error handler →
+    ``reload_backend_after_connect_error(path, error, engine=engine)``) instead of
+    passing ``engine="strata"`` to the recovery directly: a request routed to strata
+    whose first upstream hop fails with a connect error must post ``/strata/ensure``
+    (never llama's ``/ensure``), and the retried request must return 200.
+    """
+    manager = _route_handoff_stack(monkeypatch, current=STRATA_MODEL, models=models)
+    client, seen = _recording_client(
+        lambda req: httpx.Response(200, json=_strata_ensure_body())
+    )
+    crt.init(model_manager=manager, caretaker_client=client)
+    _ConnectErrorOnceTransport.calls = []
+    _ConnectErrorOnceTransport.failures_remaining = 1
+    monkeypatch.setattr(
+        gw_routing.httpx, "AsyncClient", _ConnectErrorOnceTransport
+    )
+    request = _FakeRequest(
+        "chat/completions",
+        {"model": model_id, "stream": False, "messages": []},
+    )
+
+    response = await server.proxy_v1_post(
+        "chat/completions", request, client_id="strata-recovery-test"
+    )
+
+    assert response.status_code == 200
+    assert [url for url, _body in _ConnectErrorOnceTransport.calls] == [
+        f"{STRATA_URL}/chat/completions",
+        f"{STRATA_URL}/chat/completions",
+    ]
+    assert _paths(seen) == [STRATA_ROUTE]
+    assert json.loads(seen[0].content)["model"] == f"{STRATA_MODEL}@strata"
+    _assert_no_llama_activity(manager)
