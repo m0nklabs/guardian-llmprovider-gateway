@@ -328,6 +328,12 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     requested_model, engine = _engine_routing.split_engine_suffix(
         requested_model, engine_urls
     )
+    # Whether the CLIENT asked for an engine with `@engine` — distinct from
+    # the engine the catalogue resolves for a bare name below. Only the
+    # suffix-derived engine travels as `<model>@<engine>` to caretaker (#208);
+    # a catalogue-resolved engine keeps the bare id because caretaker
+    # resolves the same default on its side.
+    explicit_engine = engine
 
     # Client may request a smaller context window than configured. Header is
     # preferred (no OpenAI-spec clash); body field is a fallback for clients
@@ -688,7 +694,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
                                 engine=engine or _engine_for_activation(reload_model),
-                                engine_is_explicit=bool(engine),
+                                engine_is_explicit=explicit_engine is not None,
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
@@ -781,7 +787,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
                                                 engine=engine or _engine_for_activation(desired_model),
-                                                engine_is_explicit=bool(engine),
+                                                engine_is_explicit=explicit_engine is not None,
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 pre_switch_save=True,
@@ -798,7 +804,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
                                                 engine=engine or _engine_for_activation(desired_model),
-                                                engine_is_explicit=bool(engine),
+                                                engine_is_explicit=explicit_engine is not None,
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
                                                 local_fallback=lambda: _model_manager.load(

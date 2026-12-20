@@ -406,6 +406,9 @@ def _request_stack(
     current=OTHER,
     before_activation=None,
     mark_loaded_by_caretaker=None,
+    is_unloaded=False,
+    current_vision=False,
+    auto_reload_model=None,
 ):
     """Wire the local path to in-memory fakes (no queue, no sockets, no files)."""
     monkeypatch.setattr(server.model_manager, "models", models)
@@ -413,10 +416,12 @@ def _request_stack(
     monkeypatch.setattr(
         server.model_manager, "get_current_model", AsyncMock(return_value=current)
     )
-    monkeypatch.setattr(server.model_manager, "is_unloaded", False)
+    monkeypatch.setattr(server.model_manager, "is_unloaded", is_unloaded)
     monkeypatch.setattr(server.model_manager, "is_switch_allowed", Mock(return_value=True))
     monkeypatch.setattr(
-        server.model_manager, "current_runtime_uses_mmproj", lambda *a, **k: False
+        server.model_manager,
+        "current_runtime_uses_mmproj",
+        lambda *a, **k: current_vision,
     )
     monkeypatch.setattr(server.model_manager, "save_current_context", AsyncMock())
     monkeypatch.setattr(server.model_manager, "restore_current_context", AsyncMock())
@@ -451,6 +456,12 @@ def _request_stack(
         "_reset_startup_check_status",
         lambda **kwargs: 1,
     )
+    if auto_reload_model is not None:
+        monkeypatch.setattr(
+            gw_routing,
+            "_resolve_auto_reload_model",
+            lambda requested=None: auto_reload_model,
+        )
 
     # The runtime resolves a caller-omitted engine through ITS model manager;
     # bind it here so a routing test exercises the real lookup (and so the
@@ -474,6 +485,9 @@ async def _post(
     current=OTHER,
     before_activation=None,
     mark_loaded_by_caretaker=None,
+    is_unloaded=False,
+    current_vision=False,
+    auto_reload_model=None,
 ):
     _request_stack(
         monkeypatch,
@@ -481,6 +495,9 @@ async def _post(
         current=current,
         before_activation=before_activation,
         mark_loaded_by_caretaker=mark_loaded_by_caretaker,
+        is_unloaded=is_unloaded,
+        current_vision=current_vision,
+        auto_reload_model=auto_reload_model,
     )
     request = _FakeRequest(
         "chat/completions",
@@ -659,6 +676,59 @@ async def test_g_a_llama_default_keeps_base_url_and_the_plain_route(monkeypatch)
     url, _body = _single_call()
     assert url == f"{DEFAULT_URL}/v1/chat/completions"
     assert client.ensure.await_args.kwargs["engine"] == "llama"
+
+
+# ── #241: the explicit-engine flag on the three hotpath activation sites ──
+
+
+@pytest.mark.parametrize(
+    ("activation_site", "stack_kwargs"),
+    [
+        ("auto_switch", {"current": OTHER}),
+        ("runtime_reload", {"current": MODEL, "current_vision": True}),
+        ("auto_reload", {"current": MODEL, "is_unloaded": True, "auto_reload_model": MODEL}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("requested_id", "expected_wire_model"),
+    [
+        (MODEL, MODEL),
+        (f"{MODEL}@strata", f"{MODEL}@strata"),
+    ],
+    ids=["bare-catalogue-resolved", "explicit-strata-suffix"],
+)
+async def test_hotpath_activation_wire_body_follows_the_208_contract(
+    monkeypatch, activation_site, stack_kwargs, requested_id, expected_wire_model
+) -> None:
+    """(#241) Only a client ``@engine`` suffix travels as ``<model>@<engine>``.
+
+    PR #208's contract distinguishes the CLIENT's explicit ``@engine`` suffix
+    (send ``<model>@<engine>``) from an engine resolved from the catalogue
+    (send the bare id; caretaker resolves the same default). All three hotpath
+    activation call sites passed ``engine_is_explicit=bool(engine)``, which
+    marks a catalogue-resolved engine explicit too: a bare request whose
+    ``default_engine`` is strata reached ``/strata/ensure`` as
+    ``<model>@strata`` instead of the bare id.
+
+    Each call site (auto-switch, same-model runtime reload, auto-reload while
+    unloaded) is exercised with both request shapes and the wire body is
+    recorded by a real ``CaretakerClient`` over ``MockTransport``.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    client, seen = _recording_client(body=_strata_ensure_body())
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+    models = {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}}
+
+    response = await _post(
+        monkeypatch,
+        requested_id,
+        models=models,
+        **stack_kwargs,
+    )
+
+    assert response.status_code == 200, activation_site
+    assert [request.url.path for request in seen] == ["/strata/ensure"], activation_site
+    assert json.loads(seen[0].content)["model"] == expected_wire_model, activation_site
 
 
 # ── the request hotpath: a strata switch never enters the llama path ──
