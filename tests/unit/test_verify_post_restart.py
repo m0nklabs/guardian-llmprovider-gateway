@@ -141,6 +141,7 @@ def make_ctx(**overrides) -> "verify.Context":
         systemctl=lambda unit, props, unix: {},
         journal=lambda since, lines: [],
         read_proc_cwd=lambda pid: None,
+        read_proc_environ=lambda pid: {},
         config=json.loads(json.dumps(BASE_CONFIG)),
         admin_key=key_choice("admin"),
         client_key=key_choice("client"),
@@ -1796,3 +1797,267 @@ def test_a_malformed_keys_file_never_puts_a_token_in_the_output(tmp_path):
         assert "deadbeef" not in text
     assert "could not be loaded" in detail
     assert ctx.keys_file_missing is False
+
+
+# -- issue #242: probe target derived from the deployed listener ---------
+
+
+def test_derive_probe_target_defaults_to_plain_http_on_11434():
+    assert verify.derive_probe_target({}) == verify.ProbeTarget("http", "127.0.0.1", 11434)
+
+
+def test_derive_probe_target_plain_http_env_maps_wildcard_host_to_loopback():
+    target = verify.derive_probe_target(
+        {"GUARDIAN_PROXY_HOST": "0.0.0.0", "GUARDIAN_PROXY_PORT": "11434"}
+    )
+    assert target == verify.ProbeTarget("http", "127.0.0.1", 11434)
+
+
+def test_derive_probe_target_plain_http_non_default_host_and_port():
+    local = verify.derive_probe_target(
+        {"GUARDIAN_PROXY_HOST": "127.0.0.1", "GUARDIAN_PROXY_PORT": "18199"}
+    )
+    assert local == verify.ProbeTarget("http", "127.0.0.1", 18199)
+    lan = verify.derive_probe_target(
+        {"GUARDIAN_PROXY_HOST": "192.168.1.50", "GUARDIAN_PROXY_PORT": "18443"}
+    )
+    assert lan == verify.ProbeTarget("http", "192.168.1.50", 18443)
+
+
+def test_derive_probe_target_tls_env_uses_https_and_tls_port():
+    target = verify.derive_probe_target(
+        {
+            "GUARDIAN_TLS_CERTFILE": "/tls/guardian.crt",
+            "GUARDIAN_TLS_KEYFILE": "/tls/guardian.key",
+            "GUARDIAN_TLS_HOST": "0.0.0.0",
+            "GUARDIAN_TLS_PORT": "11435",
+        }
+    )
+    assert target == verify.ProbeTarget("https", "127.0.0.1", 11435)
+
+
+def test_derive_probe_target_tls_ignores_plain_overrides_like_app_main():
+    """TLS takes precedence; plain overrides must not leak into a TLS listener."""
+    target = verify.derive_probe_target(
+        {
+            "GUARDIAN_TLS_CERTFILE": "/tls/guardian.crt",
+            "GUARDIAN_TLS_KEYFILE": "/tls/guardian.key",
+            "GUARDIAN_TLS_HOST": "127.0.0.1",
+            "GUARDIAN_PROXY_HOST": "",
+            "GUARDIAN_PROXY_PORT": "not-a-port",
+        }
+    )
+    assert target == verify.ProbeTarget("https", "127.0.0.1", 11434)
+
+
+def test_derive_probe_target_rejects_a_partial_tls_pair_and_bad_ports():
+    with pytest.raises(verify.ProbeError, match="set together"):
+        verify.derive_probe_target({"GUARDIAN_TLS_CERTFILE": "/tls/guardian.crt"})
+    with pytest.raises(verify.ProbeError, match="GUARDIAN_PROXY_PORT"):
+        verify.derive_probe_target({"GUARDIAN_PROXY_PORT": "not-a-port"})
+    with pytest.raises(verify.ProbeError, match="GUARDIAN_TLS_PORT"):
+        verify.derive_probe_target(
+            {
+                "GUARDIAN_TLS_CERTFILE": "/tls/guardian.crt",
+                "GUARDIAN_TLS_KEYFILE": "/tls/guardian.key",
+                "GUARDIAN_TLS_PORT": "70000",
+            }
+        )
+
+
+def test_read_proc_environ_parses_the_process_environment(monkeypatch, tmp_path):
+    (tmp_path / "4242").mkdir()
+    (tmp_path / "4242" / "environ").write_bytes(
+        b"GUARDIAN_PROXY_HOST=0.0.0.0\0GUARDIAN_PROXY_PORT=11434\0MALFORMED\0"
+    )
+    monkeypatch.setattr(verify, "PROC_ROOT", tmp_path)
+    assert verify.read_proc_environ(4242) == {
+        "GUARDIAN_PROXY_HOST": "0.0.0.0",
+        "GUARDIAN_PROXY_PORT": "11434",
+    }
+    with pytest.raises(verify.ProbeError, match="cannot read .*9999/environ"):
+        verify.read_proc_environ(9999)
+
+
+def test_build_context_fails_loudly_when_process_environ_is_unreadable(monkeypatch, tmp_path):
+    """An unreadable environ must not silently derive the plain-HTTP default."""
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='11434'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "PROC_ROOT", tmp_path)  # no 4242/environ there
+    with pytest.raises(verify.ProbeError, match="4242/environ") as raised:
+        verify.build_context(verify.build_parser().parse_args([]))
+    assert "--url" in str(raised.value)
+
+
+def test_deployed_listener_env_overlays_process_env_over_dotenv(tmp_path):
+    """A systemd TLS drop-in (process env) wins over a plain-HTTP `.env`."""
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='11434'\n", encoding="utf-8"
+    )
+    env, source = verify.deployed_listener_env(
+        verify.Deployment(root=root, main_pid=4242),
+        tmp_path,
+        lambda pid: {
+            "GUARDIAN_TLS_CERTFILE": "/tls/guardian.crt",
+            "GUARDIAN_TLS_KEYFILE": "/tls/guardian.key",
+            "GUARDIAN_TLS_HOST": "127.0.0.1",
+            "GUARDIAN_TLS_PORT": "11435",
+        },
+    )
+    assert "/proc/4242/environ" in source
+    assert str(root / ".env") in source
+    assert verify.derive_probe_target(env) == verify.ProbeTarget("https", "127.0.0.1", 11435)
+
+
+def test_build_context_derives_plain_http_target_from_deployed_env(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='18199'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    args = verify.build_parser().parse_args([])
+    assert args.url is None
+    ctx = verify.build_context(args)
+    assert (ctx.scheme, ctx.host, ctx.port) == ("http", "127.0.0.1", 18199)
+    assert ctx.ca_file is None
+    assert ctx.deployment is not None and ctx.deployment.root == root
+    assert ctx.probe_source.endswith(str(root / ".env"))
+
+
+def test_build_context_derives_https_target_and_keeps_tls_verification(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    cert = tmp_path / "guardian.crt"
+    key = tmp_path / "guardian.key"
+    cert.write_text("cert", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    (root / ".env").write_text(
+        f"GUARDIAN_TLS_CERTFILE='{cert}'\n"
+        f"GUARDIAN_TLS_KEYFILE='{key}'\n"
+        "GUARDIAN_TLS_HOST='0.0.0.0'\n"
+        "GUARDIAN_TLS_PORT='11435'\n"
+        "GUARDIAN_PROXY_PORT='18199'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    monkeypatch.setattr(verify, "discover_ca", lambda pattern=verify.DEFAULT_CA_GLOB: None)
+    ctx = verify.build_context(verify.build_parser().parse_args([]))
+    assert (ctx.scheme, ctx.host, ctx.port) == ("https", "127.0.0.1", 11435)
+    assert ctx.ca_file == str(cert)
+    assert ctx.insecure is False
+
+
+def test_build_context_resolves_a_relative_tls_certificate_against_the_deployed_root(
+    monkeypatch, tmp_path
+):
+    root = tmp_path / "deploy"
+    (root / "tls").mkdir(parents=True)
+    cert = root / "tls" / "guardian.crt"
+    key = root / "tls" / "guardian.key"
+    cert.write_text("cert", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    (root / ".env").write_text(
+        "GUARDIAN_TLS_CERTFILE='tls/guardian.crt'\n"
+        "GUARDIAN_TLS_KEYFILE='tls/guardian.key'\n"
+        "GUARDIAN_TLS_HOST='127.0.0.1'\n"
+        "GUARDIAN_TLS_PORT='11435'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    monkeypatch.setattr(verify, "discover_ca", lambda pattern=verify.DEFAULT_CA_GLOB: None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)  # the verifier cwd has no tls/ directory
+    ctx = verify.build_context(verify.build_parser().parse_args([]))
+    assert (ctx.scheme, ctx.host, ctx.port) == ("https", "127.0.0.1", 11435)
+    assert ctx.ca_file == str(root / "tls" / "guardian.crt")
+
+
+def test_build_context_prefers_the_discovered_ca_for_a_derived_https_target(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    cert = tmp_path / "guardian.crt"
+    key = tmp_path / "guardian.key"
+    cert.write_text("cert", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    (root / ".env").write_text(
+        f"GUARDIAN_TLS_CERTFILE='{cert}'\nGUARDIAN_TLS_KEYFILE='{key}'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    monkeypatch.setattr(verify, "discover_ca", lambda: "/etc/ssl/guardian-ca.crt")
+    ctx = verify.build_context(verify.build_parser().parse_args([]))
+    assert ctx.scheme == "https"
+    assert ctx.ca_file == "/etc/ssl/guardian-ca.crt"
+    assert ctx.insecure is False
+
+
+def test_explicit_url_and_ca_override_the_derived_target(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='11434'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    args = verify.build_parser().parse_args(
+        ["--url", "https://127.0.0.1:11435", "--ca", "/tmp/custom-ca.pem"]
+    )
+    ctx = verify.build_context(args)
+    assert (ctx.scheme, ctx.host, ctx.port) == ("https", "127.0.0.1", 11435)
+    assert ctx.ca_file == "/tmp/custom-ca.pem"
+    assert ctx.probe_source == "--url"
+    assert ctx.deployment is None
+
+
+def test_explicit_url_overrides_a_derived_tls_target(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    cert = tmp_path / "guardian.crt"
+    key = tmp_path / "guardian.key"
+    cert.write_text("cert", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    (root / ".env").write_text(
+        f"GUARDIAN_TLS_CERTFILE='{cert}'\nGUARDIAN_TLS_KEYFILE='{key}'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    ctx = verify.build_context(verify.build_parser().parse_args(["--url", "http://127.0.0.1:11436"]))
+    assert (ctx.scheme, ctx.host, ctx.port) == ("http", "127.0.0.1", 11436)
+    assert ctx.ca_file is None
+
+
+def test_service_identity_probes_the_derived_plain_http_listener(monkeypatch, tmp_path):
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='11434'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    ctx = verify.build_context(verify.build_parser().parse_args([]))
+    ctx.service = dict(SERVICE_FACTS)
+    seen: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        verify, "listener_pids", lambda host, port: (seen.append((host, port)) or [4242], "ss")
+    )
+    result = verify.check_service_identity(ctx)
+    assert result.status == verify.PASS
+    assert seen == [("127.0.0.1", 11434)]
+
+
+def test_proc_address_match_accepts_a_wildcard_bind_for_a_loopback_probe():
+    assert verify._proc_address_matches("00000000", "127.0.0.1") is True
+    assert verify._proc_address_matches("00000000000000000000000000000000", "127.0.0.1") is True
+    assert verify._proc_address_matches("0100007F", "127.0.0.1") is True
+    assert verify._proc_address_matches("0100007F", "127.0.0.2") is False

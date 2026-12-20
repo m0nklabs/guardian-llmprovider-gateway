@@ -98,12 +98,24 @@ foreign-tree run, or a tree without git metadata — the line is ``SKIP`` with t
 reason instead of an invented sha.
 
 **How the probe reaches the process.**  The checks talk to the ``MainPID``
-itself on ``https://127.0.0.1:11435`` (the TLS listener the unit binds), not to
-nginx on ``:11434``: a proxy hop would let a dead Guardian look healthy.  The
-certificate's SAN is ``DNS:localhost``, so the connection verifies against the
-operator's CA with SNI ``localhost``; override with ``--url``/``--ca``/
-``--tls-server-name`` for another layout.  ``--insecure`` skips verification and
-prints a warning line — never silently.
+itself, not through nginx: a proxy hop would let a dead Guardian look healthy.
+The default probe target is derived from the deployed listener configuration
+with the same rules ``app/main.py`` uses: the running process's environment
+(``/proc/<MainPID>/environ``, i.e. systemd's ``Environment=`` and
+``EnvironmentFile=``) over the deployed ``.env`` (the process wins, matching
+``load_dotenv(override=False)``).  A ``GUARDIAN_TLS_CERTFILE``/
+``GUARDIAN_TLS_KEYFILE`` pair selects ``https://`` on ``GUARDIAN_TLS_HOST``:
+``GUARDIAN_TLS_PORT`` (default 11434); without the pair the target is plain
+``http://`` on ``GUARDIAN_PROXY_HOST``:``GUARDIAN_PROXY_PORT`` (default 11434).
+A wildcard bind (``0.0.0.0``) is probed over loopback ``127.0.0.1``.  A TLS
+target verifies the certificate against ``--ca``, the host's discovered
+Guardian CA, or the configured ``GUARDIAN_TLS_CERTFILE``, with SNI
+``--tls-server-name`` (default ``localhost``); a relative ``GUARDIAN_TLS_CERTFILE``
+is resolved against the deployed root (the service's cwd), not the verifier's
+cwd.  An unreadable ``/proc/<MainPID>/environ`` fails the run instead of
+silently falling back to ``.env`` (systemd may carry the TLS pair outside it).
+Explicit ``--url``/``--ca`` override the derivation.  ``--insecure`` skips
+verification and prints a warning line — never silently.
 
 **How the log is found.**  Guardian runs under systemd and logs to journald, so
 the script reads ``journalctl -u <unit> --since <timestamp> --no-pager -o cat``
@@ -148,7 +160,7 @@ Usage::
 
     ./venv/bin/python scripts/verify_post_restart.py          # from the deployment
     ./venv/bin/python scripts/verify_post_restart.py --json | jq -r '.checks[] | ...'
-    ./venv/bin/python scripts/verify_post_restart.py --url http://127.0.0.1:11436
+    ./venv/bin/python scripts/verify_post_restart.py --url https://127.0.0.1:11435 --ca /path/to/guardian.crt
     ./venv/bin/python scripts/verify_post_restart.py --allow-foreign-tree   # review only
 """
 
@@ -181,7 +193,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_UNIT = "guardian-llmprovider-gateway"
-DEFAULT_URL = "https://127.0.0.1:11435"
+#: Listener defaults, matching ``app/main.py`` when no env override is set.
+DEFAULT_LISTEN_HOST = "0.0.0.0"
+DEFAULT_LISTEN_PORT = 11434
+#: Wildcard binds are reachable locally through the matching loopback address.
+_WILDCARD_TO_LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}
 DEFAULT_TLS_SERVER_NAME = "localhost"
 DEFAULT_CA_GLOB = "/usr/local/share/ca-certificates/*guardian*.crt"
 DEFAULT_TIMEOUT_S = 20.0
@@ -338,6 +354,7 @@ class Context:
     systemctl: Callable[[str, Sequence[str], bool], dict[str, str]]
     journal: Callable[[float, int], list[str]]
     read_proc_cwd: Callable[[int], str | None]
+    read_proc_environ: Callable[[int], Mapping[str, str]]
     # filled by `prepare`
     service: dict[str, Any] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
@@ -364,6 +381,8 @@ class Context:
     keys_file_empty: bool = False
     #: Why the store could not be loaded, when it could not (never a token).
     keys_load_error: str = ""
+    #: Where the default probe target came from (``--url`` or the deployed env).
+    probe_source: str = ""
 
     def require_service(self) -> None:
         """Fail the calling check unless the probe listener answered."""
@@ -756,6 +775,10 @@ def _proc_address_matches(hex_address: str, host: str) -> bool:
             decoded = decoded[len("::ffff:") :]
     else:
         return False
+    # A wildcard bind answers for every address on the host, including the
+    # loopback address the verifier probes.
+    if decoded in _WILDCARD_ADDRESSES:
+        return True
     return decoded == host
 
 
@@ -903,7 +926,8 @@ def build_tls_context(*, ca_file: str | None, insecure: bool) -> ssl.SSLContext:
     if not ca_file:
         raise ProbeError(
             "no Guardian CA certificate found (looked at "
-            f"{DEFAULT_CA_GLOB}); pass --ca <cert.pem> or --insecure"
+            f"{DEFAULT_CA_GLOB} and the configured GUARDIAN_TLS_CERTFILE); "
+            "pass --ca <cert.pem> or --insecure"
         )
     try:
         return ssl.create_default_context(cafile=ca_file)
@@ -1025,6 +1049,168 @@ def make_http(ctx: "Context") -> Callable[..., Response]:
                 pass
 
     return _request
+
+
+# ── The deployed listener target (issue #242) ──────────────────────────
+
+
+@dataclass(frozen=True)
+class ProbeTarget:
+    """The listener the deployed process serves, as the verifier probes it."""
+
+    scheme: str
+    host: str
+    port: int
+
+
+def read_proc_environ(pid: int) -> dict[str, str]:
+    """Return the environment the process started with.
+
+    An unreadable environ is an error, never ``{}``: systemd's ``Environment=``
+    may carry the TLS pair outside ``.env``, and treating that as an empty
+    environment would silently derive a plain-HTTP target.
+    """
+    path = PROC_ROOT / str(pid) / "environ"
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ProbeError(
+            f"cannot read {path}: {exc}; run the verifier as the service user or as root "
+            "so the process environment is readable, or pass --url to name the listener"
+        ) from exc
+    env: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        if b"=" not in entry:
+            continue
+        key, _, value = entry.partition(b"=")
+        env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    """Read a dotenv file without touching ``os.environ``."""
+    if not path.is_file():
+        return {}
+    from dotenv import dotenv_values
+
+    try:
+        values = dotenv_values(path)
+    except OSError as exc:
+        raise ProbeError(f"cannot read {path}: {exc}") from exc
+    return {str(key): str(value) for key, value in values.items() if value is not None}
+
+
+def probe_host_for(listen_host: str) -> str:
+    """Return the local address to connect to for a listener bound to *listen_host*."""
+    return _WILDCARD_TO_LOOPBACK.get(listen_host, listen_host)
+
+
+def _listener_port(raw: str | None, name: str, default: int) -> int:
+    """Validate a listener port with the same rules as ``app/main.py``."""
+    if raw is None:
+        return default
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ProbeError(f"{name} must be a valid TCP port") from exc
+    if not 1 <= port <= 65535:
+        raise ProbeError(f"{name} must be between 1 and 65535")
+    return port
+
+
+def derive_probe_target(env: Mapping[str, str]) -> ProbeTarget:
+    """Derive the probe target from the deployed listener environment.
+
+    Mirrors ``GuardianService.__init__`` in ``app/main.py``: a complete
+    ``GUARDIAN_TLS_CERTFILE``/``GUARDIAN_TLS_KEYFILE`` pair selects TLS on
+    ``GUARDIAN_TLS_HOST``:``GUARDIAN_TLS_PORT`` (default 11434; the plain
+    overrides are ignored); without the pair the listener is plain HTTP on
+    ``GUARDIAN_PROXY_HOST``:``GUARDIAN_PROXY_PORT`` (default 11434).
+    """
+    tls_certfile = env.get("GUARDIAN_TLS_CERTFILE")
+    tls_keyfile = env.get("GUARDIAN_TLS_KEYFILE")
+    if bool(tls_certfile) != bool(tls_keyfile):
+        raise ProbeError("GUARDIAN_TLS_CERTFILE and GUARDIAN_TLS_KEYFILE must be set together")
+    if tls_certfile and tls_keyfile:
+        listen_host = env.get("GUARDIAN_TLS_HOST", DEFAULT_LISTEN_HOST).strip()
+        if not listen_host:
+            raise ProbeError("GUARDIAN_TLS_HOST must not be empty when TLS is enabled")
+        port = _listener_port(
+            env.get("GUARDIAN_TLS_PORT"), "GUARDIAN_TLS_PORT", DEFAULT_LISTEN_PORT
+        )
+        return ProbeTarget("https", probe_host_for(listen_host), port)
+    listen_host = env.get("GUARDIAN_PROXY_HOST", DEFAULT_LISTEN_HOST).strip()
+    if not listen_host:
+        raise ProbeError("GUARDIAN_PROXY_HOST must not be empty")
+    port = _listener_port(
+        env.get("GUARDIAN_PROXY_PORT"), "GUARDIAN_PROXY_PORT", DEFAULT_LISTEN_PORT
+    )
+    return ProbeTarget("http", probe_host_for(listen_host), port)
+
+
+def deployed_listener_env(
+    deployment: Deployment | None,
+    script_root: Path,
+    read_environ: Callable[[int], Mapping[str, str]],
+) -> tuple[dict[str, str], str]:
+    """Effective listener environment of the deployment, and its source.
+
+    The running process's environment (``/proc/<MainPID>/environ``: systemd's
+    ``Environment=`` and ``EnvironmentFile=``) is authoritative; the deployed
+    ``.env`` fills in what the process did not receive, matching
+    ``load_dotenv(override=False)``.  When the deployed root is unknown (the
+    service is down) the script's own checkout is the fallback, and an absent
+    ``.env`` yields built-in defaults.
+    """
+    process_env: dict[str, str] = {}
+    root: Path | None = None
+    pid: int | None = None
+    if deployment is not None:
+        root = deployment.root
+        pid = deployment.main_pid
+        if pid:
+            process_env = dict(read_environ(pid))
+    file_root = root if root is not None else script_root
+    file_env = _read_env_file(file_root / ".env")
+    merged = dict(file_env)
+    merged.update(process_env)
+    sources: list[str] = []
+    if process_env:
+        sources.append(f"/proc/{pid}/environ")
+    if file_env:
+        sources.append(str(file_root / ".env"))
+    return merged, (" + ".join(sources) if sources else "built-in defaults")
+
+
+def select_ca(
+    explicit: str | None,
+    scheme: str,
+    insecure: bool,
+    env: Mapping[str, str],
+    deployed_root: Path,
+) -> str | None:
+    """Pick the TLS trust anchor; an explicit ``--ca`` always wins.
+
+    A derived ``https`` target keeps verification on: the host's discovered
+    Guardian CA first, then the deployed certificate itself
+    (``GUARDIAN_TLS_CERTFILE``, a self-signed CA for the default install).  A
+    relative cert path is resolved against *deployed_root*, the service's cwd.
+    """
+    if explicit:
+        return explicit
+    if scheme != "https" or insecure:
+        return None
+    discovered = discover_ca()
+    if discovered:
+        return discovered
+    certfile = env.get("GUARDIAN_TLS_CERTFILE")
+    if certfile:
+        path = Path(certfile)
+        if not path.is_absolute():
+            path = deployed_root / path
+        if path.is_file():
+            return str(path)
+    return None
 
 
 # ── Value hygiene ──────────────────────────────────────────────────────
@@ -2745,8 +2931,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", help="print one machine-readable document")
     parser.add_argument("--unit", default=DEFAULT_UNIT, help=f"systemd unit (default {DEFAULT_UNIT})")
-    parser.add_argument("--url", default=DEFAULT_URL, help=f"listener to probe (default {DEFAULT_URL})")
-    parser.add_argument("--ca", default=None, help="CA certificate for the TLS listener")
+    parser.add_argument(
+        "--url",
+        default=None,
+        help=(
+            "listener to probe (default: derived from the deployed listener configuration — "
+            "GUARDIAN_TLS_* when the TLS pair is set, else GUARDIAN_PROXY_*)"
+        ),
+    )
+    parser.add_argument(
+        "--ca",
+        default=None,
+        help=(
+            "CA certificate for the TLS listener (default: the host's discovered Guardian CA, "
+            "else the deployed GUARDIAN_TLS_CERTFILE)"
+        ),
+    )
     parser.add_argument(
         "--tls-server-name",
         default=DEFAULT_TLS_SERVER_NAME,
@@ -2787,18 +2987,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_context(args: argparse.Namespace) -> Context:
-    """Build the probe context from parsed arguments."""
-    parts = urlsplit(args.url)
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise SystemExit(f"--url must be an http(s) URL, got {args.url!r}")
-    ca_file = args.ca or (discover_ca() if parts.scheme == "https" and not args.insecure else None)
+    """Build the probe context from parsed arguments.
+
+    Without ``--url`` the probe target is derived from the deployed listener
+    configuration (issue #242); the live unit is resolved first so the
+    process's own environment and its deployed ``.env`` are the sources.
+    """
     ctx = Context(
         unit=args.unit,
-        scheme=parts.scheme,
-        host=parts.hostname,
-        port=parts.port or (443 if parts.scheme == "https" else 80),
+        scheme="http",
+        host="127.0.0.1",
+        port=DEFAULT_LISTEN_PORT,
         repo_root=REPO_ROOT,
-        ca_file=ca_file,
+        ca_file=None,
         insecure=bool(args.insecure),
         tls_server_name=args.tls_server_name,
         keys_file=args.keys_file,
@@ -2808,7 +3009,32 @@ def build_context(args: argparse.Namespace) -> Context:
         systemctl=systemctl_show,
         journal=lambda since, lines: read_journal(args.unit, since, lines),
         read_proc_cwd=read_proc_cwd,
+        read_proc_environ=read_proc_environ,
     )
+    env: Mapping[str, str] = {}
+    deployment: Deployment | None = None
+    if args.url is not None:
+        parts = urlsplit(args.url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise SystemExit(f"--url must be an http(s) URL, got {args.url!r}")
+        ctx.scheme = parts.scheme
+        ctx.host = parts.hostname
+        ctx.port = parts.port or (443 if parts.scheme == "https" else 80)
+        ctx.probe_source = "--url"
+    else:
+        deployment = resolve_deployment(ctx)
+        ctx.deployment = deployment
+        env, ctx.probe_source = deployed_listener_env(deployment, REPO_ROOT, read_proc_environ)
+        target = derive_probe_target(env)
+        ctx.scheme = target.scheme
+        ctx.host = target.host
+        ctx.port = target.port
+    deployed_root = (
+        deployment.root
+        if deployment is not None and deployment.root is not None
+        else REPO_ROOT
+    )
+    ctx.ca_file = select_ca(args.ca, ctx.scheme, bool(args.insecure), env, deployed_root)
     ctx.http = make_http(ctx)
     return ctx
 
@@ -2822,6 +3048,7 @@ def _refuse(ctx: Context, args: argparse.Namespace, text: str) -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "unit": ctx.unit,
             "base_url": f"{ctx.scheme}://{ctx.host}:{ctx.port}",
+            "probe_source": ctx.probe_source,
             "refused": True,
             "reason": (deployment.reason if deployment is not None else ""),
             "deployed_root": str(deployment.root) if deployment is not None and deployment.known else None,
@@ -2849,7 +3076,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[{FAIL}] could not start: {_clean(exc)}")
         return EXIT_FAIL
     # Issue #84: never grade a tree that is not the running deployment.
-    deployment = resolve_deployment(ctx)
+    deployment = ctx.deployment if ctx.deployment is not None else resolve_deployment(ctx)
     ctx.deployment = deployment
     ctx.allow_foreign_tree = bool(args.allow_foreign_tree)
     if tree_matches(deployment, ctx.repo_root) is not True:
@@ -2879,6 +3106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "unit": ctx.unit,
             "base_url": f"{ctx.scheme}://{ctx.host}:{ctx.port}",
+            "probe_source": ctx.probe_source,
             "tls_verified": not ctx.insecure and ctx.scheme == "https",
             "service_reachable": ctx.service_reachable,
             "deployed_root": str(ctx.deployed_root) if ctx.deployed_root is not None else None,
