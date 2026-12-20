@@ -33,6 +33,14 @@ Contract (operator decision, 2026-12-08):
 * without ``engine_urls`` nothing changes: no suffix ids are advertised and
   every request is routed exactly as before;
 * the suffix is stripped before the upstream hop — an engine never sees it;
+* the route line reports where the engine decision came from —
+  ``engine_source=suffix|catalogue|fallback`` — without changing the chosen
+  engine or URL, when ``engine_urls`` is configured (without it the feature is
+  off and no route line is emitted, exactly as before). A fallback for a model
+  that is not the historical flat llama model (declared variants, a
+  ``default_engine``/``kind`` expectation, or a route elsewhere earlier in this
+  process) is a warning naming the model and the expected engines; the
+  historical flat llama model's fallback stays quiet;
 * an ``engine_urls`` value must be a **real API base**, not merely a string
   that starts with ``http``: an ``http``/``https`` scheme, a non-empty host, a
   parseable port, and none of the parts that mean nothing in a base URL
@@ -52,6 +60,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -66,6 +75,17 @@ SUFFIX_SEPARATOR = "@"
 #: historical flat llama model, and the engine its plain ``POST /ensure`` drives
 #: (caretaker #53: exactly one control route per engine).
 DEFAULT_ENGINE = "llama"
+
+#: Where a request's engine decision came from, as reported by the route line.
+ENGINE_SOURCE_SUFFIX = "suffix"
+ENGINE_SOURCE_CATALOGUE = "catalogue"
+ENGINE_SOURCE_FALLBACK = "fallback"
+
+#: Last non-default engine each model routed to in this process lifetime.
+#: Only a non-default engine is recorded: the fallback warning exists for a
+#: model that routed elsewhere earlier and now lands on the default engine,
+#: never for the historical flat llama model that has always been on it.
+_routed_engines: dict[str, str] = {}
 
 #: Provider documents are ``config/providers/<name>.settings.yaml``.
 _PROVIDER_DOCUMENT_SUFFIX = ".settings.yaml"
@@ -277,6 +297,60 @@ def model_engines(models: Any, model_name: str | None) -> tuple[str, ...]:
     return declared_engines(models.get(model_name))
 
 
+def note_routed_engine(model_name: Any, engine: Any) -> None:
+    """Remember that ``model_name`` routed to a non-default engine.
+
+    Process-lifetime only: the fallback warning distinguishes a model that
+    routed elsewhere earlier from one that was always the historical flat llama
+    model. A default-engine route is not recorded, because falling back to
+    ``DEFAULT_ENGINE`` is not "elsewhere".
+    """
+    if not isinstance(model_name, str) or not model_name:
+        return
+    if not isinstance(engine, str) or not engine or engine == DEFAULT_ENGINE:
+        return
+    _routed_engines[model_name] = engine
+
+
+def routed_elsewhere(model_name: Any) -> str | None:
+    """The non-default engine ``model_name`` last routed to, or ``None``."""
+    if not isinstance(model_name, str) or not model_name:
+        return None
+    return _routed_engines.get(model_name)
+
+
+def fallback_expected_engines(model_name: Any, model_entry: Any) -> tuple[str, ...]:
+    """Engines a fallback request should have routed to, in declaration order.
+
+    A model that is not the historical flat llama model carries an expectation:
+    the variants its ``engines:`` block declares, its ``default_engine``, a flat
+    ``kind`` declaration, or the engine it routed to earlier in this process's
+    lifetime. A partial entry can carry ``default_engine`` without an
+    ``engines:`` block (the registry adopts engine fields independently), so
+    ``default_engine`` is read directly as well. The historical flat llama model
+    declares none and has no route history, so it returns an empty tuple and no
+    warning is emitted for it.
+
+    The names are raw configuration values here; the logging caller is
+    responsible for sanitizing them before they reach a log line.
+    """
+    expected: list[str] = []
+    for name in declared_engines(model_entry):
+        if name not in expected:
+            expected.append(name)
+    if isinstance(model_entry, Mapping):
+        for value in (model_entry.get("default_engine"), model_entry.get("kind")):
+            if not isinstance(value, str):
+                continue
+            name = value.strip()
+            if name and name != DEFAULT_ENGINE and name not in expected:
+                expected.append(name)
+    previous = routed_elsewhere(model_name)
+    if previous is not None and previous not in expected:
+        expected.append(previous)
+    return tuple(expected)
+
+
 def catalog_entry(manager: Any, model_name: str | None) -> Any:
     """The catalogue entry of ``model_name``, safe for missing/opaque managers.
 
@@ -353,13 +427,35 @@ def engine_target_url(engine_base_url: str) -> str:
 # ── the engine a request / activation targets ────────────────────────
 
 
-def resolved_engine(
+@dataclass(frozen=True)
+class EngineResolution:
+    """The engine a request targets and where that choice came from.
+
+    ``engine`` keeps :func:`resolved_engine`'s meaning: a configured engine
+    name, or ``None`` for the historical llama default (the plain ``base_url``
+    hop). ``source`` names the decision for the route line:
+    :data:`ENGINE_SOURCE_SUFFIX` (explicit ``@<engine>``),
+    :data:`ENGINE_SOURCE_CATALOGUE` (the model entry chose, including a
+    deliberate ``llama``), or :data:`ENGINE_SOURCE_FALLBACK` (the entry named
+    no usable configured engine, so the default serves it).
+    """
+
+    engine: str | None
+    source: str
+
+    @property
+    def effective_engine(self) -> str:
+        """The engine name to report (``llama`` for the ``None`` default)."""
+        return self.engine or DEFAULT_ENGINE
+
+
+def engine_resolution(
     model_entry: Any,
     known_engines: Collection[str],
     *,
     selected: str | None = None,
-) -> str | None:
-    """The engine that serves a request, from ONE resolution.
+) -> EngineResolution:
+    """The engine that serves a request and where that decision came from.
 
     ``selected`` is the variant an ``@<engine>`` suffix already picked
     (:func:`split_engine_suffix` — the id is parsed exactly once). Without a
@@ -381,11 +477,17 @@ def resolved_engine(
     configuration that never adopted engine routing keeps exactly today's
     behaviour. A value that is not a plain engine id is ignored as well — the
     name reaches a caretaker control **path**, so it is validated here, once.
+
+    ``source`` is reporting only: ``engine`` is exactly what
+    :func:`resolved_engine` returned before the source existed, so the routing
+    decision and the URL chosen stay unchanged. A deliberate catalogue
+    ``llama`` is ``ENGINE_SOURCE_CATALOGUE`` even when ``llama`` is not listed
+    in ``engine_urls``; the default hop is what the catalogue asked for.
     """
     if selected:
-        return selected
+        return EngineResolution(engine=selected, source=ENGINE_SOURCE_SUFFIX)
     if not isinstance(model_entry, Mapping):
-        return None
+        return EngineResolution(engine=None, source=ENGINE_SOURCE_FALLBACK)
     declared = declared_engines(model_entry)
     candidate: str | None = None
     if declared:
@@ -399,8 +501,29 @@ def resolved_engine(
         if isinstance(kind, str) and kind.strip():
             candidate = kind.strip()
     if not candidate or not _ENGINE_NAME_PATTERN.match(candidate):
-        return None
-    return candidate if candidate in known_engines else None
+        return EngineResolution(engine=None, source=ENGINE_SOURCE_FALLBACK)
+    if candidate == DEFAULT_ENGINE:
+        return EngineResolution(
+            engine=candidate if candidate in known_engines else None,
+            source=ENGINE_SOURCE_CATALOGUE,
+        )
+    if candidate in known_engines:
+        return EngineResolution(engine=candidate, source=ENGINE_SOURCE_CATALOGUE)
+    return EngineResolution(engine=None, source=ENGINE_SOURCE_FALLBACK)
+
+
+def resolved_engine(
+    model_entry: Any,
+    known_engines: Collection[str],
+    *,
+    selected: str | None = None,
+) -> str | None:
+    """The engine that serves a request, from ONE resolution.
+
+    Wrapper around :func:`engine_resolution` for callers that only need the
+    engine name; see there for the resolution rule and the source names.
+    """
+    return engine_resolution(model_entry, known_engines, selected=selected).engine
 
 
 def caretaker_ensure_path(engine: str | None) -> str:
