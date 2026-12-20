@@ -1875,7 +1875,22 @@ def test_read_proc_environ_parses_the_process_environment(monkeypatch, tmp_path)
         "GUARDIAN_PROXY_HOST": "0.0.0.0",
         "GUARDIAN_PROXY_PORT": "11434",
     }
-    assert verify.read_proc_environ(9999) == {}
+    with pytest.raises(verify.ProbeError, match="cannot read .*9999/environ"):
+        verify.read_proc_environ(9999)
+
+
+def test_build_context_fails_loudly_when_process_environ_is_unreadable(monkeypatch, tmp_path):
+    """An unreadable environ must not silently derive the plain-HTTP default."""
+    root = tmp_path / "deploy"
+    root.mkdir()
+    (root / ".env").write_text(
+        "GUARDIAN_PROXY_HOST='0.0.0.0'\nGUARDIAN_PROXY_PORT='11434'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "PROC_ROOT", tmp_path)  # no 4242/environ there
+    with pytest.raises(verify.ProbeError, match="4242/environ") as raised:
+        verify.build_context(verify.build_parser().parse_args([]))
+    assert "--url" in str(raised.value)
 
 
 def test_deployed_listener_env_overlays_process_env_over_dotenv(tmp_path):
@@ -1939,6 +1954,33 @@ def test_build_context_derives_https_target_and_keeps_tls_verification(monkeypat
     assert (ctx.scheme, ctx.host, ctx.port) == ("https", "127.0.0.1", 11435)
     assert ctx.ca_file == str(cert)
     assert ctx.insecure is False
+
+
+def test_build_context_resolves_a_relative_tls_certificate_against_the_deployed_root(
+    monkeypatch, tmp_path
+):
+    root = tmp_path / "deploy"
+    (root / "tls").mkdir(parents=True)
+    cert = root / "tls" / "guardian.crt"
+    key = root / "tls" / "guardian.key"
+    cert.write_text("cert", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    (root / ".env").write_text(
+        "GUARDIAN_TLS_CERTFILE='tls/guardian.crt'\n"
+        "GUARDIAN_TLS_KEYFILE='tls/guardian.key'\n"
+        "GUARDIAN_TLS_HOST='127.0.0.1'\n"
+        "GUARDIAN_TLS_PORT='11435'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verify, "resolve_deployment", lambda ctx: verify.Deployment(root=root, main_pid=4242))
+    monkeypatch.setattr(verify, "read_proc_environ", lambda pid: {})
+    monkeypatch.setattr(verify, "discover_ca", lambda pattern=verify.DEFAULT_CA_GLOB: None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)  # the verifier cwd has no tls/ directory
+    ctx = verify.build_context(verify.build_parser().parse_args([]))
+    assert (ctx.scheme, ctx.host, ctx.port) == ("https", "127.0.0.1", 11435)
+    assert ctx.ca_file == str(root / "tls" / "guardian.crt")
 
 
 def test_build_context_prefers_the_discovered_ca_for_a_derived_https_target(monkeypatch, tmp_path):

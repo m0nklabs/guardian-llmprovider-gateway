@@ -110,9 +110,12 @@ with the same rules ``app/main.py`` uses: the running process's environment
 A wildcard bind (``0.0.0.0``) is probed over loopback ``127.0.0.1``.  A TLS
 target verifies the certificate against ``--ca``, the host's discovered
 Guardian CA, or the configured ``GUARDIAN_TLS_CERTFILE``, with SNI
-``--tls-server-name`` (default ``localhost``); explicit ``--url``/``--ca``
-override the derivation.  ``--insecure`` skips verification and prints a
-warning line — never silently.
+``--tls-server-name`` (default ``localhost``); a relative ``GUARDIAN_TLS_CERTFILE``
+is resolved against the deployed root (the service's cwd), not the verifier's
+cwd.  An unreadable ``/proc/<MainPID>/environ`` fails the run instead of
+silently falling back to ``.env`` (systemd may carry the TLS pair outside it).
+Explicit ``--url``/``--ca`` override the derivation.  ``--insecure`` skips
+verification and prints a warning line — never silently.
 
 **How the log is found.**  Guardian runs under systemd and logs to journald, so
 the script reads ``journalctl -u <unit> --since <timestamp> --no-pager -o cat``
@@ -1061,11 +1064,20 @@ class ProbeTarget:
 
 
 def read_proc_environ(pid: int) -> dict[str, str]:
-    """Return the environment the process started with, or ``{}`` when unreadable."""
+    """Return the environment the process started with.
+
+    An unreadable environ is an error, never ``{}``: systemd's ``Environment=``
+    may carry the TLS pair outside ``.env``, and treating that as an empty
+    environment would silently derive a plain-HTTP target.
+    """
+    path = PROC_ROOT / str(pid) / "environ"
     try:
-        raw = (PROC_ROOT / str(pid) / "environ").read_bytes()
-    except OSError:
-        return {}
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ProbeError(
+            f"cannot read {path}: {exc}; run the verifier as the service user or as root "
+            "so the process environment is readable, or pass --url to name the listener"
+        ) from exc
     env: dict[str, str] = {}
     for entry in raw.split(b"\0"):
         if b"=" not in entry:
@@ -1175,12 +1187,14 @@ def select_ca(
     scheme: str,
     insecure: bool,
     env: Mapping[str, str],
+    deployed_root: Path,
 ) -> str | None:
     """Pick the TLS trust anchor; an explicit ``--ca`` always wins.
 
     A derived ``https`` target keeps verification on: the host's discovered
     Guardian CA first, then the deployed certificate itself
-    (``GUARDIAN_TLS_CERTFILE``, a self-signed CA for the default install).
+    (``GUARDIAN_TLS_CERTFILE``, a self-signed CA for the default install).  A
+    relative cert path is resolved against *deployed_root*, the service's cwd.
     """
     if explicit:
         return explicit
@@ -1190,8 +1204,12 @@ def select_ca(
     if discovered:
         return discovered
     certfile = env.get("GUARDIAN_TLS_CERTFILE")
-    if certfile and Path(certfile).is_file():
-        return certfile
+    if certfile:
+        path = Path(certfile)
+        if not path.is_absolute():
+            path = deployed_root / path
+        if path.is_file():
+            return str(path)
     return None
 
 
@@ -2994,6 +3012,7 @@ def build_context(args: argparse.Namespace) -> Context:
         read_proc_environ=read_proc_environ,
     )
     env: Mapping[str, str] = {}
+    deployment: Deployment | None = None
     if args.url is not None:
         parts = urlsplit(args.url)
         if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -3010,7 +3029,12 @@ def build_context(args: argparse.Namespace) -> Context:
         ctx.scheme = target.scheme
         ctx.host = target.host
         ctx.port = target.port
-    ctx.ca_file = select_ca(args.ca, ctx.scheme, bool(args.insecure), env)
+    deployed_root = (
+        deployment.root
+        if deployment is not None and deployment.root is not None
+        else REPO_ROOT
+    )
+    ctx.ca_file = select_ca(args.ca, ctx.scheme, bool(args.insecure), env, deployed_root)
     ctx.http = make_http(ctx)
     return ctx
 
