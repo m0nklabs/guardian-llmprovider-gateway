@@ -389,6 +389,14 @@ def test_health_command_uses_the_post_restart_verifier_not_a_parallel_check(tmp_
     ]
 
 
+def test_health_command_leaves_the_probe_target_to_the_verifier(tmp_path):
+    """#242: the verifier derives the listener from the deployed configuration."""
+    deployment = make_deployment(tmp_path)
+    argv = tool.build_health_argv(deployment.work, "/deployed/venv/bin/python", UNIT)
+    assert "--url" not in argv
+    assert "--ca" not in argv
+
+
 def test_restart_command_is_non_interactive_sudo_not_an_inline_shell(tmp_path):
     argv = tool.build_restart_argv(UNIT)
     assert argv == ["sudo", "-n", SYSTEMCTL, "restart", UNIT]
