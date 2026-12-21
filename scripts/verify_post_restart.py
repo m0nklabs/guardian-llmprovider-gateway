@@ -1882,7 +1882,9 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
     unscoped key must be denied a privileged read-only route with ``403
     insufficient_scope`` while the key entry still declares no
     ``metadata.scopes``; that is a positive PASS, and an unexpectedly allowed
-    legacy key is a FAIL.
+    legacy key is a FAIL.  A 2xx after the window reports "unexpectedly
+    allowed"; any other status fails with the actual status, because a 401 or
+    5xx cannot prove the legacy key is client-only.
     """
     title = "privilege scopes: legacy grace, key stays client-only"
     ctx.require_service()
@@ -1910,8 +1912,8 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
         "grace_deadline": deadline,
         "grace_window_closed": grace_closed,
     }
-    if response.status == 403:
-        if grace_closed:
+    if grace_closed:
+        if response.status == 403:
             if not _is_insufficient_scope(response):
                 return Result(
                     "privilege_scope_grace",
@@ -1941,6 +1943,26 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
                 "stays client-only",
                 observed,
             )
+        if 200 <= response.status < 300:
+            return Result(
+                "privilege_scope_grace",
+                title,
+                FAIL,
+                f"grace window closed at {deadline}: GET {route} with the legacy key was "
+                f"unexpectedly allowed (HTTP {response.status}); an unscoped key must be "
+                "client-only after the window",
+                observed,
+            )
+        return Result(
+            "privilege_scope_grace",
+            title,
+            FAIL,
+            f"grace window closed at {deadline}: GET {route} with the legacy key returned "
+            f"HTTP {response.status} instead of a 403 insufficient_scope denial — cannot "
+            f"prove the legacy key is client-only: {_clean(response.text(), 120)}",
+            observed,
+        )
+    if response.status == 403:
         return Result(
             "privilege_scope_grace",
             title,
@@ -1964,15 +1986,6 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
             title,
             FAIL,
             f"key {key.name!r} declares {list(key.declared_scopes)} — that is a grant, not grace",
-            observed,
-        )
-    if grace_closed:
-        return Result(
-            "privilege_scope_grace",
-            title,
-            FAIL,
-            f"grace window closed at {deadline}: GET {route} with the legacy key was "
-            "unexpectedly allowed; an unscoped key must be client-only after the window",
             observed,
         )
     lines = _journal_wait(ctx, window_start, lambda entries: _grace_lines(entries, route))

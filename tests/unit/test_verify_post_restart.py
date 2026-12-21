@@ -600,14 +600,32 @@ def test_scope_grace_passes_when_denied_after_the_window_closed(monkeypatch):
     assert result.observed["declared_scopes"] is None
 
 
-def test_scope_grace_fails_when_the_legacy_key_is_allowed_after_the_window_closed(monkeypatch):
+@pytest.mark.parametrize("status", [200, 204])
+def test_scope_grace_fails_when_the_legacy_key_is_allowed_after_the_window_closed(
+    monkeypatch, status
+):
     monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
     ctx = make_ctx(
-        http=FakeHTTP({("GET", "/api/status"): response(200, {"backend_state": "alive"})})
+        http=FakeHTTP({("GET", "/api/status"): response(status, {"backend_state": "alive"})})
     )
     result = verify.check_privilege_scope_grace(ctx)
     assert result.status == verify.FAIL
     assert "unexpectedly allowed" in result.detail
+    assert f"HTTP {status}" in result.detail
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_scope_grace_fails_on_another_status_after_the_window_closed(monkeypatch, status):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(status, {"detail": "unexpected"})})
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert f"HTTP {status}" in result.detail
+    assert "instead of a 403 insufficient_scope denial" in result.detail
+    assert "cannot prove the legacy key is client-only" in result.detail
+    assert "unexpectedly allowed" not in result.detail
 
 
 def test_scope_grace_fails_when_a_closed_window_denial_is_not_insufficient_scope(monkeypatch):
