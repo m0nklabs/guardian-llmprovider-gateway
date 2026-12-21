@@ -1589,6 +1589,68 @@ def test_health_summary_accepts_exit_two_and_records_cleaned_skip_reasons():
     assert tool._health_summary(output, 3)["ok"] is False
 
 
+def test_health_summary_rejects_exit_two_without_a_skip_document():
+    no_skip = json.dumps({"checks": [{"check": "service_identity", "status": "PASS"}]})
+    for output in ("", "not-json", '{"checks": "not-a-list"}', no_skip):
+        summary = tool._health_summary(output, 2)
+        assert summary["ok"] is False, output
+
+
+def test_poll_health_rejects_exit_two_with_non_json_stdout(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+
+    def run(argv, *, cwd=None, timeout=None):
+        return tool.CommandResult(
+            tuple(str(part) for part in argv),
+            2,
+            "usage: verify_post_restart.py: error: unrecognized arguments\n",
+            "",
+        )
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    assert [attempt["ok"] for attempt in result.attempts] == [False, False]
+    assert all("skipped" not in attempt for attempt in result.attempts)
+
+
+def test_poll_health_rejects_exit_two_whose_document_has_a_fail(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+    output = json.dumps(
+        {
+            "checks": [
+                {"check": "service_identity", "status": "PASS", "detail": "ok"},
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed",
+                },
+                {"check": "capture_modes", "status": "FAIL", "detail": "wrong mode"},
+            ]
+        }
+    )
+
+    def run(argv, *, cwd=None, timeout=None):
+        return tool.CommandResult(tuple(str(part) for part in argv), 2, output, "")
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    last = result.last()
+    assert last["ok"] is False
+    assert last["failed"] == ["capture_modes"]
+    assert [item["name"] for item in last["skipped"]] == ["privilege_scope_grace"]
+    assert tool._health_summary(output, 2)["ok"] is False
+
+
 def test_poll_health_treats_a_skip_only_exit_two_as_healthy(tmp_path):
     deployment = make_deployment(tmp_path)
     spec = tool._execution_spec(
