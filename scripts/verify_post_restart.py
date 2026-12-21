@@ -37,7 +37,9 @@ check                              source          what it reads
 3  ``capture_modes``               deployed-file   Live ``GET /api/capture/status`` modes plus the
                                                    real modes of ``<capture_root>/media`` (``0750``)
                                                    and of the media files written since the restart
-                                                   (``0640``).  Read-only: nothing is chmod-ed.
+                                                   (``0640``).  A fresh restart with no media file
+                                                   yet is polled briefly before SKIP.  Read-only:
+                                                   nothing is chmod-ed.
 4  ``dead_code_removed``           deployed-code   The module the process loaded
                                                    (``/proc/<MainPID>/cwd/app/proxy/server.py``,
                                                    accepted only when neither its mtime nor its
@@ -45,10 +47,13 @@ check                              source          what it reads
                                                    define ``get_version``, and the process must not
                                                    serve a ``/api/version`` route (404).
 5  ``privilege_scope_grace``       journal         An unscoped *legacy* key calls a privileged route
-                                                   (``/api/status``); the journal must carry a
-                                                   ``scope-grace`` line for that route, and the key
-                                                   entry must still declare no extra scope.  See
-                                                   "How the log is found" below.
+                                                   (``/api/status``).  Inside the grace window the
+                                                   journal must carry a ``scope-grace`` line for
+                                                   that route; once the window has closed the check
+                                                   positively proves the legacy key is denied with
+                                                   ``403 insufficient_scope`` and still declares no
+                                                   ``metadata.scopes``.  See "How the log is found"
+                                                   below.
 6  ``metrics_gate``                live-api        ``GET /metrics``: ``401`` without a key, ``200``
                                                    with a ``client`` key.
 7  ``destination_allowlist``       live-api        ``GET /api/status`` → ``policy``: the policy the
@@ -142,7 +147,11 @@ never pretends to have verified something it could not.
 For item 5, "the key itself stays ``client``-only" means the *declaration* is
 unchanged: the entry still carries no ``metadata.scopes``, so privilege came
 from the grace window and not from a grant, and after
-``auth.scopes_enforced_after`` the same key is a plain client key.
+``auth.scopes_enforced_after`` the same key is a plain client key.  Once that
+deadline is in the past (issue #245) the check stops skipping and instead
+passes on the positive proof — the unscoped key gets a ``403
+insufficient_scope`` on the privileged route and the entry still declares no
+``metadata.scopes`` — and fails if the legacy key is unexpectedly allowed.
 
 **Read-only.**  No mutating endpoint is called: no ``POST /api/config/reload``,
 no catalog refresh, no queue cancel, no capture rotation.  The body-bound probe
@@ -203,6 +212,11 @@ DEFAULT_CA_GLOB = "/usr/local/share/ca-certificates/*guardian*.crt"
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_JOURNAL_LINES = 20000
 JOURNAL_SETTLE_TIMEOUT_S = 4.0
+#: ``capture_modes`` polls briefly for a media file written since the restart
+#: before SKIPping (issue #245).  Kept small on purpose: six deploy health
+#: attempts must stay inside the self-deploy budget.
+CAPTURE_MEDIA_WAIT_S = 3.0
+CAPTURE_MEDIA_POLL_S = 0.25
 #: Seconds allowed for the local ``git`` query that names the deployed commit.
 GIT_TIMEOUT_S = 10.0
 
@@ -383,6 +397,9 @@ class Context:
     keys_load_error: str = ""
     #: Where the default probe target came from (``--url`` or the deployed env).
     probe_source: str = ""
+    #: Injectable clock/sleep for bounded polling checks (tests never sleep).
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
 
     def require_service(self) -> None:
         """Fail the calling check unless the probe listener answered."""
@@ -1646,6 +1663,20 @@ def check_capture_modes(ctx: Context) -> Result:
         )
 
     recent, legacy = _media_files(media_dir, ctx.service_start)
+    if not recent:
+        # A fresh restart may simply not have written a media file yet.  Poll a
+        # bounded few seconds (issue #245) so a file that appears is still
+        # checked for its mode instead of skipping on the first look.
+        deadline = ctx.monotonic() + CAPTURE_MEDIA_WAIT_S
+        polls = 0
+        while not recent:
+            remaining = deadline - ctx.monotonic()
+            if remaining <= 0:
+                break
+            ctx.sleep(min(CAPTURE_MEDIA_POLL_S, remaining))
+            polls += 1
+            recent, legacy = _media_files(media_dir, ctx.service_start)
+        observed["media_polls"] = polls
     observed["files_since_restart"] = len(recent)
     observed["legacy_files_out_of_scope"] = legacy
     wrong = [item for item in recent if item[1] != expected_file]
@@ -1664,9 +1695,10 @@ def check_capture_modes(ctx: Context) -> Result:
             "capture_modes",
             title,
             SKIP,
-            f"{media_dir} is {oct(expected_dir)}; no media file was written since the restart yet, "
-            f"so the {oct(expected_file)} file mode is unverified ({legacy} older file(s) are out of "
-            "scope — the service never re-modes captured data)",
+            f"{media_dir} is {oct(expected_dir)}; no media file was written since the restart "
+            f"during the {CAPTURE_MEDIA_WAIT_S:g}s wait, so the {oct(expected_file)} file mode is "
+            f"unverified ({legacy} older file(s) are out of scope — the service never re-modes "
+            "captured data)",
             observed,
         )
     return Result(
@@ -1835,8 +1867,23 @@ def _parse_deadline(value: str) -> datetime | None:
     return parse_enforced_after(value)
 
 
+def _is_insufficient_scope(response: Response) -> bool:
+    """Whether a 403 is the typed ``insufficient_scope`` denial."""
+    if "insufficient_scope" in response.text():
+        return True
+    return any("insufficient_scope" in str(value) for value in response.headers.values())
+
+
 def check_privilege_scope_grace(ctx: Context) -> Result:
-    """A legacy key reaches a privileged route through the grace window only."""
+    """A legacy key reaches a privileged route only inside the grace window.
+
+    Inside the window the call must succeed and be journaled as ``scope-grace``.
+    Once ``auth.scopes_enforced_after`` has passed (issue #245) the same
+    unscoped key must be denied a privileged read-only route with ``403
+    insufficient_scope`` while the key entry still declares no
+    ``metadata.scopes``; that is a positive PASS, and an unexpectedly allowed
+    legacy key is a FAIL.
+    """
     title = "privilege scopes: legacy grace, key stays client-only"
     ctx.require_service()
     key = ctx.legacy_key
@@ -1851,24 +1898,47 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
     route = "/api/status"
     window_start = time.time() - 2.0
     response = ctx.http("GET", route, key=key.token)
+    deadline = _grace_deadline()
+    parsed = _parse_deadline(deadline) if deadline else None
+    grace_closed = parsed is not None and parsed < datetime.now(timezone.utc)
     observed: dict[str, Any] = {
         "key_name": key.name,
         "key_mode": key.mode,
         "declared_scopes": list(key.declared_scopes) if key.declared_scopes is not None else None,
         "privileged_route": f"GET {route}",
         "status": response.status,
+        "grace_deadline": deadline,
+        "grace_window_closed": grace_closed,
     }
     if response.status == 403:
-        deadline = _grace_deadline()
-        observed["grace_deadline"] = deadline
-        parsed = _parse_deadline(deadline) if deadline else None
-        if parsed is not None and parsed < datetime.now(timezone.utc):
+        if grace_closed:
+            if not _is_insufficient_scope(response):
+                return Result(
+                    "privilege_scope_grace",
+                    title,
+                    FAIL,
+                    f"grace window closed at {deadline}: GET {route} with the legacy key is denied "
+                    f"but not with the typed insufficient_scope error: "
+                    f"{_clean(response.text(), 120)}",
+                    observed,
+                )
+            if key.declared_scopes is not None:
+                return Result(
+                    "privilege_scope_grace",
+                    title,
+                    FAIL,
+                    f"grace window closed at {deadline}, but key {key.name!r} declares "
+                    f"{list(key.declared_scopes)} — that is a grant, not a legacy client-only "
+                    "entry",
+                    observed,
+                )
             return Result(
                 "privilege_scope_grace",
                 title,
-                SKIP,
-                f"grace window closed at {deadline}: the legacy key is client-only now (403), "
-                "so no scope-grace line can be emitted",
+                PASS,
+                f"grace window closed at {deadline}: key {key.name!r} still declares no "
+                f"metadata.scopes and GET {route} is denied (403 insufficient_scope), so it "
+                "stays client-only",
                 observed,
             )
         return Result(
@@ -1894,6 +1964,15 @@ def check_privilege_scope_grace(ctx: Context) -> Result:
             title,
             FAIL,
             f"key {key.name!r} declares {list(key.declared_scopes)} — that is a grant, not grace",
+            observed,
+        )
+    if grace_closed:
+        return Result(
+            "privilege_scope_grace",
+            title,
+            FAIL,
+            f"grace window closed at {deadline}: GET {route} with the legacy key was "
+            "unexpectedly allowed; an unscoped key must be client-only after the window",
             observed,
         )
     lines = _journal_wait(ctx, window_start, lambda entries: _grace_lines(entries, route))

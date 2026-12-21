@@ -28,6 +28,12 @@ Hard rules encoded here:
   with ``--expect-head``, before anything is scheduled; ``0`` is the gate's own
   "all blocking gates passed" verdict, and its WARN/SKIP lines stay visible in
   the saved log rather than being re-judged here;
+* the post-restart health probe accepts the verifier's exit ``0`` (every check
+  passed) and exit ``2`` (no check FAILED, some were SKIPPED) as healthy —
+  issue #245, Option A.  The skip names and cleaned, bounded reasons are
+  recorded in the state summary.  Exit ``1`` (at least one FAIL) and exit
+  ``3`` (refused) never prove health, and a failure observed in a later
+  attempt is not masked by an earlier skip-only attempt;
 * every interruption after the fast-forward but before the timer is submitted
   (a red gate, Ctrl-C during the gate, the re-fetch or the state write) restores
   the previous checkout and the captured delta, so a retry is not refused as
@@ -129,8 +135,11 @@ DEFAULT_TRANSIENT_UNIT = "guardian-self-deploy"
 #: enough for the operator to read the plan, short enough to stay unattended.
 DEFAULT_DELAY_S = 5
 
-#: Health probes after a restart.  Only exit ``0`` from the verifier counts;
-#: a ``SKIP`` (exit 2) is not proof that the deployment is healthy.
+#: Health probes after a restart.  The verifier's exit ``0`` (every check
+#: passed) and exit ``2`` (no FAIL, SKIP only) both count as healthy — issue
+#: #245, Option A: skips are tolerated, failures are not.  Exit ``1`` (a FAIL)
+#: and exit ``3`` (refused) fail, and a failure in a later attempt is never
+#: masked by an earlier skip.  The skip reasons land in the state summary.
 DEFAULT_HEALTH_ATTEMPTS = 6
 DEFAULT_HEALTH_INTERVAL_S = 5
 
@@ -170,8 +179,14 @@ EXIT_PENDING = 3
 #: A transient timer/service in one of these states is still doing something.
 ACTIVE_UNIT_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
 
-#: Health is proven only by a fully passing verifier run.
+#: Verifier verdicts: ``0`` all checks passed, ``2`` no FAIL with at least one
+#: SKIP, ``3`` refused (not the deployed tree).  ``HEALTHY`` is the set that
+#: proves the deployment healthy under issue #245 Option A: skips are
+#: tolerated, failures are not.
 VERIFIER_PASS = 0
+VERIFIER_SKIP = 2
+VERIFIER_REFUSED = 3
+VERIFIER_HEALTHY = frozenset({VERIFIER_PASS, VERIFIER_SKIP})
 
 
 class SelfDeployError(RuntimeError):
@@ -2461,9 +2476,23 @@ def _transient_unit_observation(
     return present, observed
 
 
+def _health_text(value: object, limit: int = 200) -> str:
+    """Collapse to one bounded line for the state file (never a whole document)."""
+    return " ".join(str(value or "").split())[:limit]
+
+
 def _health_summary(output: str, exit_code: int) -> dict:
-    """Keep the verdict, never the whole verifier document, in the state file."""
-    summary: dict = {"exit_code": exit_code, "ok": exit_code == VERIFIER_PASS}
+    """Keep the verdict and its skip reasons, never the whole verifier document.
+
+    Exit ``0`` and exit ``2`` (no FAIL, SKIP only) are healthy under issue #245
+    Option A; the skipped check names and their cleaned, truncated reasons are
+    carried alongside the passed/failed names so the state file explains what
+    was not verified.
+    """
+    summary: dict = {
+        "exit_code": exit_code,
+        "ok": exit_code in VERIFIER_HEALTHY,
+    }
     try:
         document = json.loads(output)
     except (json.JSONDecodeError, TypeError):
@@ -2478,7 +2507,15 @@ def _health_summary(output: str, exit_code: int) -> dict:
             for check in checks
             if isinstance(check, dict) and check.get("status") == "FAIL"
         ]
-        summary.update({"passed": passed, "failed": failed[:10]})
+        skipped = [
+            {
+                "name": str(check.get("name") or check.get("check") or "?"),
+                "reason": _health_text(check.get("detail") or check.get("reason")),
+            }
+            for check in checks
+            if isinstance(check, dict) and check.get("status") == "SKIP"
+        ]
+        summary.update({"passed": passed, "failed": failed[:10], "skipped": skipped[:20]})
     if isinstance(document.get("deployed_commit"), dict):
         summary["deployed_commit"] = document["deployed_commit"]
     return summary
@@ -2490,8 +2527,21 @@ def poll_health(
     *,
     sleep: Callable[[float], None] = time.sleep,
 ) -> HealthResult:
+    """Poll the post-restart verifier and decide whether the deployment is healthy.
+
+    Exit ``0`` (every check passed) is healthy immediately.  Exit ``2`` (no
+    FAIL, some checks skipped) is healthy only as the final verdict — issue
+    #245 Option A — so polling continues through a skip-only attempt: a real
+    failure in a later attempt is never masked by an earlier skip.  Exit ``1``
+    (a FAIL) and exit ``3`` (refused) never prove health; an attempt ending in
+    either still retries because a freshly started process can be catching up,
+    but a failure after a skip-only attempt disqualifies the skip as a verdict.
+    """
     argv = build_health_argv(spec.repo, spec.python, spec.unit)
     attempts: list[dict] = []
+    saw_skip = False
+    failure_after_skip = False
+    saw_refusal = False
     for attempt in range(1, spec.health_attempts + 1):
         result = run(argv, cwd=spec.repo, timeout=HEALTH_TIMEOUT_S)
         summary = _health_summary(result.stdout, result.returncode)
@@ -2499,9 +2549,22 @@ def poll_health(
         attempts.append(summary)
         if result.returncode == VERIFIER_PASS:
             return HealthResult(True, tuple(attempts), result.returncode)
+        if result.returncode == VERIFIER_SKIP:
+            saw_skip = True
+        elif result.returncode == VERIFIER_REFUSED:
+            saw_refusal = True
+            if saw_skip:
+                failure_after_skip = True
+        elif saw_skip:
+            # Exit 1 (any FAIL) — or an unknown verdict — after an earlier skip.
+            failure_after_skip = True
         if attempt < spec.health_attempts:
             sleep(spec.health_interval_s)
-    return HealthResult(False, tuple(attempts), attempts[-1]["exit_code"] if attempts else None)
+    last_exit_code = attempts[-1]["exit_code"] if attempts else None
+    skip_only_healthy = (
+        last_exit_code == VERIFIER_SKIP and not failure_after_skip and not saw_refusal
+    )
+    return HealthResult(skip_only_healthy, tuple(attempts), last_exit_code)
 
 
 def _restart(spec: ExecutionSpec, run: CommandRunner) -> CommandResult:
@@ -3034,6 +3097,15 @@ def cmd_execute(
                 },
             )
             print(f"deployed: {spec.unit} restarted on {spec.target[:12]} and health passed")
+            skipped = health.last().get("skipped") or []
+            if skipped:
+                names = ", ".join(
+                    str(item.get("name", "?")) for item in skipped if isinstance(item, dict)
+                )
+                print(
+                    f"health accepted {len(skipped)} skipped check(s): {names}; "
+                    "reasons recorded in the state file"
+                )
             return EXIT_OK
 
         return _recover(
@@ -3102,6 +3174,11 @@ def _print_record(record: dict, *, detail: bool) -> None:
         if isinstance(health, dict) and health.get("attempts"):
             states = [str(item.get("exit_code")) for item in health["attempts"]]
             print(f"  health: {len(states)} attempt(s), exits {', '.join(states)}")
+            last_attempt = health["attempts"][-1]
+            skipped = last_attempt.get("skipped") if isinstance(last_attempt, dict) else None
+            for skip in skipped or []:
+                if isinstance(skip, dict):
+                    print(f"  skipped {skip.get('name', '?')}: {skip.get('reason', '')}")
             deployed_commit = health.get("deployed_commit")
             if isinstance(deployed_commit, dict):
                 print(
