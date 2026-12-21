@@ -1686,8 +1686,32 @@ def test_poll_health_keeps_exit_one_and_three_failing(tmp_path, verdict):
     assert [attempt["exit_code"] for attempt in result.attempts] == [verdict, verdict]
 
 
-@pytest.mark.parametrize("codes", ([2, 1], [2, 1, 2], [2, 3]))
-def test_poll_health_does_not_mask_a_later_failure_with_an_earlier_skip(tmp_path, codes):
+@pytest.mark.parametrize(
+    ("codes", "expected_ok"),
+    (
+        ([2, 1], False),
+        ([1, 2], True),
+        ([2, 1, 2], True),
+        ([2, 3], False),
+    ),
+)
+def test_poll_health_final_attempt_decides_after_earlier_verdicts(
+    tmp_path, codes, expected_ok
+):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=len(codes), health_interval_s=0)
+    )
+    run, _calls = _health_poll_runner(list(codes), target=deployment.target)
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is expected_ok
+    assert [attempt["exit_code"] for attempt in result.attempts] == list(codes)
+
+
+@pytest.mark.parametrize("codes", ([3], [2, 3]))
+def test_poll_health_fails_when_the_final_attempt_is_a_refusal(tmp_path, codes):
     deployment = make_deployment(tmp_path)
     spec = tool._execution_spec(
         make_plan(deployment, health_attempts=len(codes), health_interval_s=0)
@@ -1697,7 +1721,38 @@ def test_poll_health_does_not_mask_a_later_failure_with_an_earlier_skip(tmp_path
     result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
 
     assert result.ok is False
+    assert result.last_exit_code == 3
     assert [attempt["exit_code"] for attempt in result.attempts] == list(codes)
+
+
+def test_poll_health_final_malformed_exit_two_after_a_valid_skip_is_unhealthy(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+    skip_document = json.dumps(
+        {
+            "checks": [
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed",
+                }
+            ]
+        }
+    )
+    calls = {"count": 0}
+
+    def run(argv, *, cwd=None, timeout=None):
+        calls["count"] += 1
+        stdout = skip_document if calls["count"] == 1 else "usage: error: bad argument\n"
+        return tool.CommandResult(tuple(str(part) for part in argv), 2, stdout, "")
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    assert [attempt["ok"] for attempt in result.attempts] == [True, False]
 
 
 def test_worker_deploys_when_a_transient_fail_is_followed_by_skip_only_passes(

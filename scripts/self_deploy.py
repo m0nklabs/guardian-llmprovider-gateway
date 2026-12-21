@@ -33,9 +33,10 @@ Hard rules encoded here:
   issue #245, Option A — but exit ``2`` counts only when its parsed checks
   document confirms at least one SKIP and zero FAIL, never from the bare exit
   code.  The skip names and cleaned, bounded reasons are recorded in the state
-  summary.  Exit ``1`` (at least one FAIL) and exit ``3`` (refused) never
-  prove health, and a failure observed in a later attempt is not masked by an
-  earlier skip-only attempt;
+  summary.  Exit ``0`` is accepted at any attempt; otherwise the **final**
+  attempt decides: a validated skip-only exit ``2`` is healthy, while a final
+  exit ``1`` (a FAIL), exit ``3`` (refused), or malformed/FAIL-bearing exit
+  ``2`` is not;
 * every interruption after the fast-forward but before the timer is submitted
   (a red gate, Ctrl-C during the gate, the re-fetch or the state write) restores
   the previous checkout and the captured delta, so a retry is not refused as
@@ -140,10 +141,10 @@ DEFAULT_DELAY_S = 5
 #: Health probes after a restart.  The verifier's exit ``0`` (every check
 #: passed) and exit ``2`` (no FAIL, SKIP only, confirmed by the parsed checks
 #: document) both count as healthy — issue #245, Option A: skips are tolerated,
-#: failures are not.  Exit ``1`` (a FAIL) and exit ``3`` (refused) fail, a
-#: non-JSON exit ``2`` or one carrying a FAIL check fails, and a failure in a
-#: later attempt is never masked by an earlier skip.  The skip reasons land in
-#: the state summary.
+#: failures are not.  Exit ``0`` is healthy immediately; otherwise the final
+#: attempt decides, so a final exit ``1`` (a FAIL), exit ``3`` (refused), or a
+#: non-JSON / FAIL-bearing exit ``2`` fails.  The skip reasons land in the
+#: state summary.
 DEFAULT_HEALTH_ATTEMPTS = 6
 DEFAULT_HEALTH_INTERVAL_S = 5
 
@@ -189,7 +190,6 @@ ACTIVE_UNIT_STATES = frozenset({"active", "activating", "reloading", "deactivati
 #: document confirms at least one SKIP and zero FAIL (see ``_health_summary``).
 VERIFIER_PASS = 0
 VERIFIER_SKIP = 2
-VERIFIER_REFUSED = 3
 
 
 class SelfDeployError(RuntimeError):
@@ -2536,22 +2536,16 @@ def poll_health(
 ) -> HealthResult:
     """Poll the post-restart verifier and decide whether the deployment is healthy.
 
-    Exit ``0`` (every check passed) is healthy immediately.  Exit ``2`` (no
-    FAIL, some checks skipped) is healthy only as the final verdict — issue
-    #245 Option A — and only when its parsed checks document actually reports
-    at least one SKIP and zero FAIL: an exit 2 with non-JSON stdout or a FAIL
-    check is not healthy.  Polling continues through a skip-only attempt so a
-    real failure in a later attempt is never masked by an earlier skip.  Exit
-    ``1`` (a FAIL) and exit ``3`` (refused) never prove health; an attempt
-    ending in either still retries because a freshly started process can be
-    catching up, but a failure after a skip-only attempt disqualifies the skip
-    as a verdict.
+    Exit ``0`` (every check passed) is healthy immediately, after any earlier
+    attempt.  Otherwise the polling runs its attempts and the **final** attempt
+    decides — issue #245 Option A, reviewed in PR #246 inline 5006355178.  A
+    final exit ``2`` (no FAIL, some checks skipped) is healthy only when its
+    parsed checks document reports at least one SKIP and zero FAIL.  A final
+    exit ``1`` (a FAIL), exit ``3`` (refused), or malformed / FAIL-bearing exit
+    ``2`` is not healthy, regardless of what earlier attempts returned.
     """
     argv = build_health_argv(spec.repo, spec.python, spec.unit)
     attempts: list[dict] = []
-    saw_skip = False
-    failure_after_skip = False
-    saw_refusal = False
     for attempt in range(1, spec.health_attempts + 1):
         result = run(argv, cwd=spec.repo, timeout=HEALTH_TIMEOUT_S)
         summary = _health_summary(result.stdout, result.returncode)
@@ -2559,20 +2553,6 @@ def poll_health(
         attempts.append(summary)
         if result.returncode == VERIFIER_PASS:
             return HealthResult(True, tuple(attempts), result.returncode)
-        if result.returncode == VERIFIER_SKIP:
-            if summary.get("ok") is True:
-                saw_skip = True
-            elif saw_skip:
-                # A malformed or FAIL-bearing exit 2 after a valid skip is not
-                # allowed to hide behind that earlier skip.
-                failure_after_skip = True
-        elif result.returncode == VERIFIER_REFUSED:
-            saw_refusal = True
-            if saw_skip:
-                failure_after_skip = True
-        elif saw_skip:
-            # Exit 1 (any FAIL) — or an unknown verdict — after an earlier skip.
-            failure_after_skip = True
         if attempt < spec.health_attempts:
             sleep(spec.health_interval_s)
     last_attempt = attempts[-1] if attempts else {}
@@ -2580,8 +2560,6 @@ def poll_health(
     skip_only_healthy = (
         last_exit_code == VERIFIER_SKIP
         and last_attempt.get("ok") is True
-        and not failure_after_skip
-        and not saw_refusal
     )
     return HealthResult(skip_only_healthy, tuple(attempts), last_exit_code)
 
