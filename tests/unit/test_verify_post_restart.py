@@ -341,9 +341,88 @@ def test_capture_modes_skips_file_mode_without_a_new_file(tmp_path, monkeypatch)
     media = tmp_path / "media"
     seed_media(media, file_mode=0o600, directory_mode=0o750, mtime=1_600_000_000.0)
     monkeypatch.setattr(verify, "_capture_root", lambda ctx: (media, 0o750, 0o640))
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_WAIT_S", 0.0)
     result = verify.check_capture_modes(make_ctx(http=capture_status_http()))
     assert result.status == verify.SKIP
     assert "unverified" in result.detail
+
+
+def _capture_clock():
+    """A deterministic clock/sleep pair that never waits in real time."""
+    now = {"t": 0.0}
+
+    def sleep(delay: float) -> None:
+        now["t"] += delay
+
+    def monotonic() -> float:
+        return now["t"]
+
+    return now, sleep, monotonic
+
+
+def _write_new_media_file(media: Path, *, file_mode: int) -> None:
+    from app.capture.config import CaptureConfig
+    from app.capture.media import _write_media_file
+
+    config = CaptureConfig(file_mode=file_mode, directory_mode=0o750)
+    _write_media_file(media, "probe", 2, b"another-payload", "image/png", config)
+
+
+def test_capture_modes_polls_a_bounded_time_before_skipping(tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    seed_media(media, file_mode=0o640, directory_mode=0o750, write_file=False)
+    monkeypatch.setattr(verify, "_capture_root", lambda ctx: (media, 0o750, 0o640))
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_WAIT_S", 0.5)
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_POLL_S", 0.2)
+    now, sleep, monotonic = _capture_clock()
+    result = verify.check_capture_modes(
+        make_ctx(http=capture_status_http(), sleep=sleep, monotonic=monotonic)
+    )
+    assert result.status == verify.SKIP
+    assert "unverified" in result.detail
+    assert result.observed["media_polls"] == 3
+    assert now["t"] == pytest.approx(0.5)
+
+
+def test_capture_modes_checks_a_file_that_appears_during_the_poll(tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    seed_media(media, file_mode=0o640, directory_mode=0o750, write_file=False)
+    monkeypatch.setattr(verify, "_capture_root", lambda ctx: (media, 0o750, 0o640))
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_WAIT_S", 1.0)
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_POLL_S", 0.25)
+    now, sleep, monotonic = _capture_clock()
+
+    def sleep_then_write(delay: float) -> None:
+        sleep(delay)
+        if now["t"] == pytest.approx(0.25):
+            _write_new_media_file(media, file_mode=0o640)
+
+    result = verify.check_capture_modes(
+        make_ctx(http=capture_status_http(), sleep=sleep_then_write, monotonic=monotonic)
+    )
+    assert result.status == verify.PASS
+    assert result.observed["media_polls"] == 1
+    assert result.observed["files_since_restart"] == 1
+
+
+def test_capture_modes_fails_on_a_wrong_mode_file_found_during_the_poll(tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    seed_media(media, file_mode=0o640, directory_mode=0o750, write_file=False)
+    monkeypatch.setattr(verify, "_capture_root", lambda ctx: (media, 0o750, 0o640))
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_WAIT_S", 1.0)
+    monkeypatch.setattr(verify, "CAPTURE_MEDIA_POLL_S", 0.25)
+    now, sleep, monotonic = _capture_clock()
+
+    def sleep_then_write(delay: float) -> None:
+        sleep(delay)
+        if now["t"] == pytest.approx(0.25):
+            _write_new_media_file(media, file_mode=0o600)
+
+    result = verify.check_capture_modes(
+        make_ctx(http=capture_status_http(), sleep=sleep_then_write, monotonic=monotonic)
+    )
+    assert result.status == verify.FAIL
+    assert "0o600" in result.detail
 
 
 def test_capture_modes_fails_when_the_service_reports_wrong_modes(tmp_path, monkeypatch):
@@ -477,7 +556,7 @@ def test_dead_code_removed_skips_when_the_deployed_root_is_unknown():
 
 
 def test_scope_grace_passes_with_the_journal_line(monkeypatch):
-    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2099-01-01T00:00:00+00:00")
     line = (
         'WARNING ⏳ scope-grace {"event":"scope_grace","key":"legacy",'
         '"route":"GET /api/status","missing_scope":"admin"}'
@@ -492,7 +571,7 @@ def test_scope_grace_passes_with_the_journal_line(monkeypatch):
 
 
 def test_scope_grace_fails_without_the_journal_line(monkeypatch):
-    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2099-01-01T00:00:00+00:00")
     ctx = make_ctx(
         http=FakeHTTP({("GET", "/api/status"): response(200, {})}),
         journal=lambda since, lines: ["INFO unrelated line"],
@@ -508,18 +587,80 @@ def test_scope_grace_skips_without_a_legacy_key():
     assert "legacy" in result.detail
 
 
-def test_scope_grace_skips_after_the_window_closed(monkeypatch):
-    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2020-01-01T00:00:00+00:00")
+def test_scope_grace_passes_when_denied_after_the_window_closed(monkeypatch):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
     ctx = make_ctx(
         http=FakeHTTP({("GET", "/api/status"): response(403, {"detail": {"error": "insufficient_scope"}})})
     )
     result = verify.check_privilege_scope_grace(ctx)
-    assert result.status == verify.SKIP
+    assert result.status == verify.PASS
     assert "client-only" in result.detail
+    assert "insufficient_scope" in result.detail
+    assert result.observed["grace_window_closed"] is True
+    assert result.observed["declared_scopes"] is None
+
+
+@pytest.mark.parametrize("status", [200, 204])
+def test_scope_grace_fails_when_the_legacy_key_is_allowed_after_the_window_closed(
+    monkeypatch, status
+):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(status, {"backend_state": "alive"})})
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert "unexpectedly allowed" in result.detail
+    assert f"HTTP {status}" in result.detail
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_scope_grace_fails_on_another_status_after_the_window_closed(monkeypatch, status):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(status, {"detail": "unexpected"})})
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert f"HTTP {status}" in result.detail
+    assert "instead of a 403 insufficient_scope denial" in result.detail
+    assert "cannot prove the legacy key is client-only" in result.detail
+    assert "unexpectedly allowed" not in result.detail
+
+
+def test_scope_grace_fails_when_a_closed_window_denial_is_not_insufficient_scope(monkeypatch):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(403, {"detail": "forbidden"})})
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert "insufficient_scope" in result.detail
+
+
+def test_scope_grace_fails_when_the_legacy_key_declares_scopes_after_the_window_closed(monkeypatch):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(403, {"detail": {"error": "insufficient_scope"}})}),
+        legacy_key=key_choice("legacy", declared=("admin",), mode="explicit"),
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert "grant" in result.detail
+
+
+def test_scope_grace_fails_when_denied_before_the_window_closed(monkeypatch):
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2099-01-01T00:00:00+00:00")
+    ctx = make_ctx(
+        http=FakeHTTP({("GET", "/api/status"): response(403, {"detail": {"error": "insufficient_scope"}})})
+    )
+    result = verify.check_privilege_scope_grace(ctx)
+    assert result.status == verify.FAIL
+    assert "before the configured grace deadline" in result.detail
 
 
 def test_scope_grace_fails_when_the_key_declares_the_scope(monkeypatch):
-    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2026-11-11T00:00:00+00:00")
+    monkeypatch.setattr(verify, "_grace_deadline", lambda: "2099-01-01T00:00:00+00:00")
     ctx = make_ctx(
         http=FakeHTTP({("GET", "/api/status"): response(200, {})}),
         legacy_key=key_choice("legacy", declared=("admin",), mode="explicit"),

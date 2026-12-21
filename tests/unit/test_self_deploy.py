@@ -267,8 +267,29 @@ class FakeWorld:
         if any(part.endswith("verify_post_restart.py") for part in argv[:2]):
             self.health_calls.append(argv)
             code = self.health_rcs.pop(0) if self.health_rcs else 0
+            if code == 2:
+                checks = [
+                    {"check": "service_identity", "status": "PASS", "detail": "ok"},
+                    {
+                        "check": "privilege_scope_grace",
+                        "status": "SKIP",
+                        "detail": "grace window closed at 2026-11-11: the legacy key is "
+                        "client-only now (403), so no scope-grace line can be emitted",
+                    },
+                    {
+                        "check": "capture_modes",
+                        "status": "SKIP",
+                        "detail": "no media file was written since the restart during the 3s wait",
+                    },
+                ]
+            elif code == 3:
+                checks = []
+            elif code == 0:
+                checks = [{"check": "service_identity", "status": "PASS", "detail": "ok"}]
+            else:
+                checks = [{"check": "service_identity", "status": "FAIL", "detail": "failed"}]
             document = {
-                "checks": [{"name": "service", "status": "PASS" if code == 0 else "FAIL"}],
+                "checks": checks,
                 "deployed_commit": {"sha": self.deployment.target},
             }
             return tool.CommandResult(tuple(argv), code, json.dumps(document), "")
@@ -1497,6 +1518,274 @@ def test_worker_deploys_when_the_health_check_passes(tmp_path, capsys):
     assert record["execution"]["first_health"]["ok"] is True
     assert git(deployment.work, "rev-parse", "HEAD") == deployment.target
     assert "deployed:" in capsys.readouterr().out
+
+
+def _health_poll_runner(codes: list[int], *, target: str):
+    """A verifier stub returning *codes* in order, with skip-only JSON for exit 2."""
+    pending = list(codes)
+    calls: list[list[str]] = []
+
+    def run(argv, *, cwd=None, timeout=None):
+        argv = [str(part) for part in argv]
+        calls.append(argv)
+        code = pending.pop(0) if pending else codes[-1]
+        if code == 2:
+            checks = [
+                {"check": "service_identity", "status": "PASS", "detail": "ok"},
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed at 2026-11-11: the legacy key is "
+                    "client-only now (403)",
+                },
+                {
+                    "check": "capture_modes",
+                    "status": "SKIP",
+                    "detail": "no media file was written since the restart yet",
+                },
+            ]
+            document = {"checks": checks, "deployed_commit": {"sha": target}}
+            return tool.CommandResult(tuple(argv), code, json.dumps(document), "")
+        if code == 3:
+            return tool.CommandResult(tuple(argv), code, "", "refused: not the deployed tree")
+        status = "PASS" if code == 0 else "FAIL"
+        document = {"checks": [{"check": "service_identity", "status": status}], "deployed_commit": {"sha": target}}
+        return tool.CommandResult(tuple(argv), code, json.dumps(document), "")
+
+    return run, calls
+
+
+def test_health_summary_accepts_exit_two_and_records_cleaned_skip_reasons():
+    long_reason = "no media file was written\nsince the restart   " + "x" * 400
+    output = json.dumps(
+        {
+            "checks": [
+                {"check": "service_identity", "status": "PASS"},
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed:\n the legacy key is   client-only",
+                },
+                {"check": "capture_modes", "status": "SKIP", "detail": long_reason},
+            ],
+            "deployed_commit": {"sha": "abc"},
+        }
+    )
+
+    summary = tool._health_summary(output, 2)
+
+    assert summary["ok"] is True
+    assert summary["passed"] == 1
+    assert summary["failed"] == []
+    assert [item["name"] for item in summary["skipped"]] == [
+        "privilege_scope_grace",
+        "capture_modes",
+    ]
+    assert summary["skipped"][0]["reason"] == "grace window closed: the legacy key is client-only"
+    assert len(summary["skipped"][1]["reason"]) == 200
+    assert "\n" not in summary["skipped"][1]["reason"]
+    assert summary["deployed_commit"] == {"sha": "abc"}
+    assert tool._health_summary(output, 1)["ok"] is False
+    assert tool._health_summary(output, 3)["ok"] is False
+
+
+def test_health_summary_rejects_exit_two_without_a_skip_document():
+    no_skip = json.dumps({"checks": [{"check": "service_identity", "status": "PASS"}]})
+    for output in ("", "not-json", '{"checks": "not-a-list"}', no_skip):
+        summary = tool._health_summary(output, 2)
+        assert summary["ok"] is False, output
+
+
+def test_poll_health_rejects_exit_two_with_non_json_stdout(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+
+    def run(argv, *, cwd=None, timeout=None):
+        return tool.CommandResult(
+            tuple(str(part) for part in argv),
+            2,
+            "usage: verify_post_restart.py: error: unrecognized arguments\n",
+            "",
+        )
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    assert [attempt["ok"] for attempt in result.attempts] == [False, False]
+    assert all("skipped" not in attempt for attempt in result.attempts)
+
+
+def test_poll_health_rejects_exit_two_whose_document_has_a_fail(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+    output = json.dumps(
+        {
+            "checks": [
+                {"check": "service_identity", "status": "PASS", "detail": "ok"},
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed",
+                },
+                {"check": "capture_modes", "status": "FAIL", "detail": "wrong mode"},
+            ]
+        }
+    )
+
+    def run(argv, *, cwd=None, timeout=None):
+        return tool.CommandResult(tuple(str(part) for part in argv), 2, output, "")
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    last = result.last()
+    assert last["ok"] is False
+    assert last["failed"] == ["capture_modes"]
+    assert [item["name"] for item in last["skipped"]] == ["privilege_scope_grace"]
+    assert tool._health_summary(output, 2)["ok"] is False
+
+
+def test_poll_health_treats_a_skip_only_exit_two_as_healthy(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=3, health_interval_s=0)
+    )
+    run, calls = _health_poll_runner([2, 2, 2], target=deployment.target)
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is True
+    assert result.last_exit_code == tool.VERIFIER_SKIP
+    assert [attempt["exit_code"] for attempt in result.attempts] == [2, 2, 2]
+    assert all(attempt["ok"] is True for attempt in result.attempts)
+    assert [item["name"] for item in result.last()["skipped"]] == [
+        "privilege_scope_grace",
+        "capture_modes",
+    ]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("verdict", [1, 3])
+def test_poll_health_keeps_exit_one_and_three_failing(tmp_path, verdict):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+    run, _calls = _health_poll_runner([verdict, verdict], target=deployment.target)
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == verdict
+    assert [attempt["exit_code"] for attempt in result.attempts] == [verdict, verdict]
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected_ok"),
+    (
+        ([2, 1], False),
+        ([1, 2], True),
+        ([2, 1, 2], True),
+        ([2, 3], False),
+    ),
+)
+def test_poll_health_final_attempt_decides_after_earlier_verdicts(
+    tmp_path, codes, expected_ok
+):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=len(codes), health_interval_s=0)
+    )
+    run, _calls = _health_poll_runner(list(codes), target=deployment.target)
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is expected_ok
+    assert [attempt["exit_code"] for attempt in result.attempts] == list(codes)
+
+
+@pytest.mark.parametrize("codes", ([3], [2, 3]))
+def test_poll_health_fails_when_the_final_attempt_is_a_refusal(tmp_path, codes):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=len(codes), health_interval_s=0)
+    )
+    run, _calls = _health_poll_runner(list(codes), target=deployment.target)
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 3
+    assert [attempt["exit_code"] for attempt in result.attempts] == list(codes)
+
+
+def test_poll_health_final_malformed_exit_two_after_a_valid_skip_is_unhealthy(tmp_path):
+    deployment = make_deployment(tmp_path)
+    spec = tool._execution_spec(
+        make_plan(deployment, health_attempts=2, health_interval_s=0)
+    )
+    skip_document = json.dumps(
+        {
+            "checks": [
+                {
+                    "check": "privilege_scope_grace",
+                    "status": "SKIP",
+                    "detail": "grace window closed",
+                }
+            ]
+        }
+    )
+    calls = {"count": 0}
+
+    def run(argv, *, cwd=None, timeout=None):
+        calls["count"] += 1
+        stdout = skip_document if calls["count"] == 1 else "usage: error: bad argument\n"
+        return tool.CommandResult(tuple(str(part) for part in argv), 2, stdout, "")
+
+    result = tool.poll_health(spec, run=run, sleep=lambda seconds: None)
+
+    assert result.ok is False
+    assert result.last_exit_code == 2
+    assert [attempt["ok"] for attempt in result.attempts] == [True, False]
+
+
+def test_worker_deploys_when_a_transient_fail_is_followed_by_skip_only_passes(
+    tmp_path, capsys
+):
+    """Issue #245: a fresh restart's transient FAIL then exit 2 skips is healthy."""
+    deployment = make_deployment(tmp_path)
+    execute_argv = scheduled_execute_argv(deployment)
+    execute_argv = execute_argv + ["--health-attempts", "3", "--health-interval", "0"]
+    world = FakeWorld(deployment, restart_rcs=[0], health_rcs=[1, 2, 2])
+
+    code = run_main(execute_argv, world)
+
+    assert code == tool.EXIT_OK
+    assert len(world.restart_calls) == 1
+    record = load_state(deployment)["runs"][-1]
+    assert record["status"] == "deployed"
+    health = record["execution"]["first_health"]
+    assert health["ok"] is True
+    assert health["last_exit_code"] == 2
+    assert [attempt["exit_code"] for attempt in health["attempts"]] == [1, 2, 2]
+    skipped = health["attempts"][-1]["skipped"]
+    assert [item["name"] for item in skipped] == ["privilege_scope_grace", "capture_modes"]
+    assert "client-only" in skipped[0]["reason"]
+    output = capsys.readouterr().out
+    assert "deployed:" in output
+    assert "health accepted 2 skipped check(s)" in output
+    assert "privilege_scope_grace" in output
+
+    assert run_main(["status", "--repo", str(deployment.work)], FakeWorld(deployment)) == tool.EXIT_OK
+    status_output = capsys.readouterr().out
+    assert "skipped privilege_scope_grace:" in status_output
+    assert "client-only" in status_output
 
 
 @pytest.mark.parametrize("mode", ["edit", "commit"])
