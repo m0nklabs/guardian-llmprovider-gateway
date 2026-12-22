@@ -13,9 +13,9 @@ These tests pin the guard in ``ModelManager._save_context`` /
    the same way;
 4. identity requires the sidecar: a sidecar-less state (or one with a
    null/missing fingerprint) is skipped; a missing state file skips the
-   restore POST entirely (info log, no exception); model files that cannot
-   be stat-ed stay non-blocking; an HTTP restore failure is still tolerated
-   by the hotpath callers.
+   restore POST entirely (info log, no exception); model files that cannot be
+   stat-ed skip when a sidecar exists and stay non-blocking without one; an
+   HTTP restore failure is still tolerated by the hotpath callers.
 5. unsafe slot names (empty, dot segments, separators, NUL/control chars,
    or a symlink escaping the slots directory) never build a filesystem path,
    never read the sidecar and never POST save/restore.
@@ -333,6 +333,62 @@ def test_save_without_stattable_model_files_writes_no_sidecar(
     # current_fingerprint is None -> stay non-blocking, let llama-server decide.
     asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_sidecar_with_unverifiable_model_files_is_skipped(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A recorded sidecar must still be consulted when the current model
+    files cannot be stat-ed (missing model entry, relative path, permission
+    or mount difference): do not restore past a recorded identity."""
+    mgr = _make_manager(tmp_path)
+    # _make_manager's GLM path points at /models/... which does not exist.
+    assert not Path(mgr.models[MODEL]["path"]).exists()
+    (slots_dir / f"auto_save_{MODEL}").write_bytes(b"saved-slot-state")
+    (slots_dir / f"auto_save_{MODEL}.meta.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "model": MODEL,
+                "fingerprint": "recorded-for-a-changed-model-layout",
+                "files": [
+                    {
+                        "path": str(mgr.models[MODEL]["path"]),
+                        "size": 1,
+                        "mtime_ns": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == []
+    assert "model files cannot be verified" in caplog.text
+
+
+def test_no_sidecar_with_unverifiable_model_files_restores(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Without a sidecar and without stat-able model files, keep the
+    deliberate non-blocking short-circuit (llama-server decides)."""
+    mgr = _make_manager(tmp_path)
+    assert not Path(mgr.models[MODEL]["path"]).exists()
+    (slots_dir / f"auto_save_{MODEL}").write_bytes(b"saved-slot-state")
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+    assert "model files cannot be verified" not in caplog.text
 
 
 def test_missing_state_file_skips_restore_without_http_call(

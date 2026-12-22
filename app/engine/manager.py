@@ -1466,9 +1466,10 @@ class ModelManager:
     # restore request entirely (info log, no exception).  Identity requires
     # the sidecar: an auto_save_* state whose model fingerprint is absent or
     # does not match the current model files is skipped.  A model whose
-    # files are not on disk cannot be verified, so that short-circuit stays
-    # non-blocking; an HTTP restore failure still raises and callers tolerate
-    # it.
+    # files are not on disk cannot be verified: a recorded sidecar still
+    # skips (do not restore past a recorded identity), while without one the
+    # short-circuit stays non-blocking; an HTTP restore failure still raises
+    # and callers tolerate it.
 
     @staticmethod
     def _auto_save_model_name(filename: str) -> str | None:
@@ -1676,15 +1677,20 @@ class ModelManager:
         if not state_path.exists():
             # Nothing saved: no restore request should be sent at all.
             return True, "no saved state"
-        current_fingerprint, _ = self._model_files_fingerprint(model_name)
-        if current_fingerprint is None:
-            # Model files are not stat-able (unmounted / test fixture), so
-            # identity cannot be verified; stay non-blocking and let
-            # llama-server decide.
-            return False, ""
         meta_path = self._auto_save_meta_path(filename)
         if meta_path is None:
             return True, "unsafe slot filename"
+        current_fingerprint, _ = self._model_files_fingerprint(model_name)
+        if current_fingerprint is None:
+            # Model files are not stat-able (model token missing from the
+            # registry, relative path, permission or mount difference).  A
+            # recorded sidecar still proves an identity existed and may no
+            # longer match, so skip rather than restore past it.  Without a
+            # sidecar there is nothing to compare: stay non-blocking and let
+            # llama-server decide.
+            if meta_path.exists():
+                return True, "model files cannot be verified"
+            return False, ""
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
