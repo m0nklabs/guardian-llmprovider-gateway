@@ -427,6 +427,23 @@ def test_mark_loaded_by_caretaker_fresh_load_false_clears_and_skips_restore(
     assert "no metadata for saved state" in caplog.text
 
 
+def test_mark_loaded_by_caretaker_default_fresh_load_does_not_capture(
+    tmp_path: Path, slots_dir: Path
+):
+    """The fresh_load default is the safe False: omitting it never captures."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=True)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    assert mgr._loaded_model_fingerprint is not None
+
+    mgr.mark_loaded_by_caretaker(MODEL, enable_vision=False, llama_launch=True)
+
+    assert mgr._loaded_model_fingerprint is None
+
+
 def test_mark_loaded_by_caretaker_non_llama_clears_capture(
     tmp_path: Path, slots_dir: Path
 ):

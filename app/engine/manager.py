@@ -1043,7 +1043,7 @@ class ModelManager:
         context_hint: int | None = None,
         *,
         llama_launch: bool = True,
-        fresh_load: bool = True,
+        fresh_load: bool = False,
     ) -> None:
         """F5: the caretaker daemon confirmed (``POST /ensure`` 200) that
         ``model_name`` is loaded and healthy on the backend.
@@ -1068,7 +1068,9 @@ class ModelManager:
         llama-server model (``/ensure`` ``fresh_load: true``).  Only a fresh
         launch captures the loaded model-file fingerprint; a repeat ensure,
         already-active response or adopt path (``fresh_load`` false) clears
-        it so no sidecar is written from unverified on-disk files.
+        it so no sidecar is written from unverified on-disk files.  The
+        default is False so a caller that does not know whether this was a
+        fresh launch takes the safe path (no capture).
         """
         self._refresh_model_registry()
         # Accept client-facing aliases the way the hotpath resolves them
@@ -1682,8 +1684,14 @@ class ModelManager:
     def _capture_loaded_model_fingerprint(self, model_name: str) -> None:
         """Snapshot the model files as llama-server loaded them (issue #223).
 
-        Called at every activation point (local load/switch, caretaker
-        ensure, startup adoption/verification), next to the launch signature.
+        Called only at an actual launch: local ``load`` / ``switch_model``,
+        and ``mark_loaded_by_caretaker`` when ``fresh_load=True`` (caretaker
+        ``/ensure`` confirmed a llama launch).  It is NOT called by
+        ``startup_check``, its adopt branch, or a non-fresh caretaker
+        confirmation — those clear ``_loaded_model_fingerprint`` instead, so
+        an already-running backend cannot be fingerprinted from on-disk files
+        that may have changed since it loaded.
+
         ``_write_auto_save_meta`` records this snapshot instead of re-hashing
         the disk at save time: a shard replaced while the server runs would
         otherwise make the old-layout state look current.  A missing
