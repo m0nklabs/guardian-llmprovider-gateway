@@ -58,7 +58,18 @@ flip_0123456789abcdef0123456789abcdef:
   name: dashboard
   metadata:
     scopes: [admin]
+  cloud_gateway_access: true
+  # allowed_models: [openrouter/z-ai/glm-5.3-flash]
 ```
+
+Key-entry shape: `name`, `created_at`, `cloud_gateway_access` and the optional
+`allowed_models` allowlist sit at the **top level** of the entry; `metadata`
+holds descriptive fields (and the `scopes` list read by the privilege-scope
+layer). `allowed_models` is read only from the top level, never from
+`metadata`; a list placed under `metadata` leaves the key unrestricted. Mint
+restricted keys with `scripts/generate_key.py --allowed-models` (or include
+`allowed_models` in its metadata JSON and it is lifted out); see
+[KEY_MODEL_ALLOWLIST.md](KEY_MODEL_ALLOWLIST.md).
 
 ## Common Queue Behavior
 

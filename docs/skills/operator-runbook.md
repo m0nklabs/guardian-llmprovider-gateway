@@ -42,11 +42,16 @@ journalctl -u llama-server.service --since "5 min ago" --no-pager | tail -20
 ## API keys
 
 ```bash
-# Mint a new Guardian API key
-./venv/bin/python scripts/generate_key.py
+# Mint a new Guardian API key (prefix derived from the name unless --prefix)
+./venv/bin/python scripts/generate_key.py my-app --prefix my-app
 
-# List keys (structure, masked)
-./venv/bin/python -c "import yaml; [print(k) for k in yaml.safe_load(open('config/guardian.keys.yaml'))]"
+# Mint a key restricted to exact public model IDs (top-level allowed_models)
+./venv/bin/python scripts/generate_key.py my-app --prefix my-app \
+  --allowed-models openrouter/z-ai/glm-5.3-flash
+
+# List keys with the effective allowlist auth enforces; flags any
+# metadata.allowed_models that auth ignores
+./venv/bin/python scripts/generate_key.py --list
 
 # Named keys exist for: goose, oelala, hydroponics, and others.
 ```
