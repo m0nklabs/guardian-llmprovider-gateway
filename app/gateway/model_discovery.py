@@ -26,6 +26,7 @@ from app.local_inference.models import (
     reject_unserved_inference_model,
     strip_namespaced_local_address,
 )
+from app.log_safety import clean_log_value
 from app.paths import local_models_file
 
 logger = logging.getLogger("Guardian")
@@ -439,7 +440,31 @@ async def model_metadata(model_id: str, request: Request, client_id: str) -> dic
                 stripped if stripped is not None else lookup_id
             )
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            # The resolver's message is not relayed: the 404 is the stable
+            # model_not_served body shared with inference, and the cause is
+            # logged with the requesting key and the requested path (#176).
+            logger.warning(
+                "Model metadata lookup rejected unknown model for client=%s "
+                "path=/v1/models/%s: %s",
+                clean_log_value(str(client_id)),
+                clean_log_value(model_id),
+                clean_log_value(str(exc)),
+            )
+            reject_unserved_inference_model(model_id)
+        except Exception as exc:  # noqa: BLE001 — an internal lookup failure is still ours
+            logger.exception(
+                "Model metadata lookup failed for client=%s path=/v1/models/%s: %s",
+                clean_log_value(str(client_id)),
+                clean_log_value(model_id),
+                clean_log_value(str(exc)),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "model_lookup_failed",
+                    "message": "Model metadata lookup failed; see the server log for the cause",
+                },
+            ) from exc
     if engine is not None:
         try:
             engine_routing.served_engine_url(
@@ -490,7 +515,28 @@ async def show_model(request: Request, client_id: str) -> dict[str, Any]:
                 stripped if stripped is not None else model_name
             )
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            logger.warning(
+                "Show model lookup rejected unknown model for client=%s "
+                "path=/api/show model=%s: %s",
+                clean_log_value(str(client_id)),
+                clean_log_value(model_name),
+                clean_log_value(str(exc)),
+            )
+            reject_unserved_inference_model(model_name)
+        except Exception as exc:  # noqa: BLE001 — an internal lookup failure is still ours
+            logger.exception(
+                "Show model lookup failed for client=%s path=/api/show model=%s: %s",
+                clean_log_value(str(client_id)),
+                clean_log_value(model_name),
+                clean_log_value(str(exc)),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "model_lookup_failed",
+                    "message": "Model metadata lookup failed; see the server log for the cause",
+                },
+            ) from exc
 
     context_window = await resolve_context_window(
         model_name,

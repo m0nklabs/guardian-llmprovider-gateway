@@ -87,6 +87,7 @@ from app.local_inference import models as _local_models
 
 # ── Local inference (Phase 5 extraction) ─────────────────────────────
 from app.local_inference import ollama as _local_ollama
+from app.log_safety import clean_log_value
 from app.paths import LLAMA_SLOTS_DIR
 
 # ── Proxy lifespan (Phase 5 extraction) ──────────────────────────────
@@ -1393,30 +1394,58 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
                 # fail with 503 instead of claiming success (review: possible
                 # bug).
                 logger.error(
-                    "/admin/unload caretaker unavailable and local state says unloaded; cannot confirm VRAM freed: %s", e
+                    "/admin/unload failed for client=%s path=/admin/unload: caretaker "
+                    "unavailable and local state says unloaded; cannot confirm VRAM freed: %s",
+                    clean_log_value(str(client_id)),
+                    e,
                 )
                 raise HTTPException(
                     status_code=503,
-                    detail=f"caretaker unreachable and local state says unloaded: {e}",
+                    detail="unload_failed: caretaker unreachable and local state says unloaded",
                 ) from e
-            logger.warning("/admin/unload caretaker unavailable; falling back to local unload: %s", e)
+            logger.warning(
+                "/admin/unload caretaker unavailable for client=%s; falling back to local unload: %s",
+                clean_log_value(str(client_id)),
+                e,
+            )
             try:
                 await model_manager.unload()
             except Exception as exc:
                 # Wrap the fallback: a failing local unload must surface as a
                 # clear 503 (with cause), not escape the handler as a raw 500.
-                logger.exception("/admin/unload local fallback unload failed")
-                raise HTTPException(status_code=503, detail=f"local fallback unload failed: {exc}") from exc
+                logger.exception(
+                    "/admin/unload local fallback unload failed for client=%s path=/admin/unload: %s",
+                    clean_log_value(str(client_id)),
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="unload_failed: local fallback unload failed",
+                ) from exc
         else:
-            logger.error(f"/admin/unload caretaker call failed: {e}")
-            raise HTTPException(status_code=503, detail=str(e)) from e
+            logger.error(
+                "/admin/unload failed for client=%s path=/admin/unload: caretaker call failed: %s",
+                clean_log_value(str(client_id)),
+                e,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="unload_failed: caretaker unreachable and backend state changed",
+            ) from e
     except CaretakerError as e:
         # Expected: remote refusal — the caretaker never stopped the backend.
         # Roll back the optimistic mark; a concurrent reload is left untouched
         # because rollback_unload_if_unchanged refuses to clobber fresh state.
         model_manager.rollback_unload_if_unchanged(prev_state)
-        logger.error(f"/admin/unload caretaker call failed: {e}")
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        logger.error(
+            "/admin/unload failed for client=%s path=/admin/unload: caretaker call failed: %s",
+            clean_log_value(str(client_id)),
+            e,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="unload_failed: caretaker refused the unload",
+        ) from e
     # 200 is always a success; the optimistic mark already reconciled the
     # manager.  A repeat /admin/unload reports already_unloaded via the guard
     # above; the hotpath auto-reload fires on the next request.

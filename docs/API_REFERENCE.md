@@ -507,6 +507,12 @@ full contract lives in `@docs/OPENROUTER_PARITY.md`; the essentials:
   `override`, `reference:<name>`, `local` or `derived`. A section absent from
   the map came from the route's own upstream advertisement, so an operator can
   always tell an upstream fact from a cross-provider gap fill.
+- Unknown-model lookups on `GET /v1/models/{model_id}` and `POST /api/show`
+  return `404 model_not_served` with the same structured `detail` as inference
+  (`error`, `reason`, `message`, `requested_model`, `hint`). The resolver's
+  exception text is logged server-side with the requesting key and path and is
+  never returned to the client (issue #176). A local lookup failure that is not
+  an unknown model returns `500 model_lookup_failed` with a fixed message.
 - **`supported_parameters`** is passed through verbatim when the upstream
   advertises it and filled from the reference catalog when it does not. For
   locally served models it lists only what Guardian's local path genuinely
@@ -1464,7 +1470,9 @@ Rules:
   - `tensor_split`
 - `tensor_split` must be exactly two finite non-negative comma-separated values
 - invalid override contracts return `400`
-- load failures return `503`
+- load failures return `503` with `detail.error == "model_load_failed"` and a
+  fixed, non-informative message; the exception text and traceback stay in the
+  server log with the requesting key and `/admin/load` (issue #176)
 
 Representative success response:
 
@@ -1496,6 +1504,15 @@ Representative response when already unloaded:
   "message": "llama-server is already stopped"
 }
 ```
+
+Failure responses are `503` with a fixed `detail` string that starts with the
+stable code `unload_failed:` and a non-informative reason
+(`caretaker unreachable and local state says unloaded`,
+`local fallback unload failed`,
+`caretaker unreachable and backend state changed`, or
+`caretaker refused the unload`). The caretaker/exception text (which can name
+the management URL or internal paths) is logged server-side with the
+requesting key and `/admin/unload`, never returned (issue #176).
 
 ### Scaler endpoints
 
@@ -1609,6 +1626,14 @@ Representative response:
 ```
 
 Current implementation scans `~/llama_slots` for `*.bin` files.
+
+Failure responses carry a structured `detail` object with a stable `error`
+code (`session_save_failed`, `session_load_failed`, or `session_list_failed`),
+a `reason` (`internal_error`, or `backend_error` for a non-200 llama-server
+reply), and a fixed `message`. Neither the Python exception text nor
+llama-server's response body is returned to the client; both are logged
+server-side with the requesting key and the relevant path. A non-200
+llama-server reply keeps its upstream HTTP status (issue #176).
 
 ## Grammar-Constrained Decoding (GCD)
 
