@@ -1396,6 +1396,12 @@ class ModelManager:
         logger.info(f"✅ Model '{target}' loaded and ready")
 
     async def _save_context(self, filename: str):
+        if self._auto_save_state_path(filename) is None:
+            logger.warning(
+                "Refusing auto-save for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
         try:
             async with guarded_async_client(purpose="local-backend") as client:
                 resp = await client.post(
@@ -1410,7 +1416,13 @@ class ModelManager:
             logger.warning(f"Failed to auto-save context: {e}")
 
     async def _load_context(self, filename: str):
-        state_path = Path(LLAMA_SLOTS_DIR) / filename
+        state_path = self._auto_save_state_path(filename)
+        if state_path is None:
+            logger.warning(
+                "Refusing auto-restore for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
         if not state_path.exists():
             # No saved state (cold start, or the operator removed a stale
             # file): never send a restore request that llama-server could
@@ -1465,6 +1477,53 @@ class ModelManager:
             return None
         model_name = filename[len(prefix):]
         return model_name or None
+
+    @staticmethod
+    def _auto_save_slot_name_is_safe(name: str) -> bool:
+        """True only for one plain path component in the slots directory."""
+        if not isinstance(name, str) or not name or name in {".", ".."}:
+            return False
+        if "/" in name or "\\" in name or "\x00" in name:
+            return False
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            return False
+        return os.path.basename(name) == name
+
+    @staticmethod
+    def _contained_slots_path(name: str) -> Path | None:
+        """Return the normalised, contained slots path for ``name`` or None.
+
+        Uses the same barrier shape as ``app/gateway/sessions.py`` (G1-05):
+        basename whitelist, then ``os.path.realpath`` normalisation of both
+        the slots directory and the candidate followed by a ``startswith``
+        containment check — the normalisation + safe-access-check pair
+        CodeQL's ``py/path-injection`` model recognises.  The returned path
+        is the realpath inside the slots directory and is the only value the
+        call sites touch; an unsafe name never builds a filesystem path.
+        """
+        if not ModelManager._auto_save_slot_name_is_safe(name):
+            return None
+        slots_dir = os.path.realpath(str(LLAMA_SLOTS_DIR))
+        candidate = os.path.realpath(os.path.join(slots_dir, name))
+        if not candidate.startswith(slots_dir + os.sep):
+            return None
+        return Path(candidate)
+
+    @staticmethod
+    def _auto_save_state_path(filename: str) -> Path | None:
+        return ModelManager._contained_slots_path(filename)
+
+    @staticmethod
+    def _auto_save_meta_path(filename: str) -> Path | None:
+        if not ModelManager._auto_save_slot_name_is_safe(filename):
+            return None
+        return ModelManager._contained_slots_path(f"{filename}.meta.json")
+
+    @staticmethod
+    def _auto_save_meta_tmp_path(filename: str) -> Path | None:
+        if not ModelManager._auto_save_slot_name_is_safe(filename):
+            return None
+        return ModelManager._contained_slots_path(f"{filename}.meta.json.tmp")
 
     @staticmethod
     def _expand_model_shards(path: Path) -> list[Path]:
@@ -1556,8 +1615,15 @@ class ModelManager:
         model_name = self._auto_save_model_name(filename)
         if model_name is None:
             return
+        meta_path = self._auto_save_meta_path(filename)
+        tmp_path = self._auto_save_meta_tmp_path(filename)
+        if meta_path is None or tmp_path is None:
+            logger.warning(
+                "Refusing auto-save state metadata for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
         fingerprint, files = self._model_files_fingerprint(model_name)
-        meta_path = Path(LLAMA_SLOTS_DIR) / f"{filename}.meta.json"
         if fingerprint is None:
             # Never write a null fingerprint: it would make the state look
             # authoritative without any identity to compare.  Drop any
@@ -1584,7 +1650,6 @@ class ModelManager:
             "files": files,
             "recorded_at": datetime.now(UTC).isoformat(),
         }
-        tmp_path = meta_path.with_name(meta_path.name + ".tmp")
         try:
             meta_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
@@ -1605,7 +1670,9 @@ class ModelManager:
         model_name = self._auto_save_model_name(filename)
         if model_name is None:
             return False, ""
-        state_path = Path(LLAMA_SLOTS_DIR) / filename
+        state_path = self._auto_save_state_path(filename)
+        if state_path is None:
+            return True, "unsafe slot filename"
         if not state_path.exists():
             # Nothing saved: no restore request should be sent at all.
             return True, "no saved state"
@@ -1615,7 +1682,9 @@ class ModelManager:
             # identity cannot be verified; stay non-blocking and let
             # llama-server decide.
             return False, ""
-        meta_path = Path(LLAMA_SLOTS_DIR) / f"{filename}.meta.json"
+        meta_path = self._auto_save_meta_path(filename)
+        if meta_path is None:
+            return True, "unsafe slot filename"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except FileNotFoundError:

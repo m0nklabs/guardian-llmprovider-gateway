@@ -16,6 +16,9 @@ These tests pin the guard in ``ModelManager._save_context`` /
    restore POST entirely (info log, no exception); model files that cannot
    be stat-ed stay non-blocking; an HTTP restore failure is still tolerated
    by the hotpath callers.
+5. unsafe slot names (empty, dot segments, separators, NUL/control chars,
+   or a symlink escaping the slots directory) never build a filesystem path,
+   never read the sidecar and never POST save/restore.
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -383,3 +386,73 @@ def test_restore_http_failure_is_tolerated_by_recovery_path(
         asyncio.run(mgr.restore_current_context())
     assert client.restore_filenames == [f"auto_save_{MODEL}", f"auto_save_{MODEL}"]
     assert "Context restore failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        ".",
+        "..",
+        "auto_save_../../etc/passwd",
+        "auto_save_/../../etc/passwd",
+        "auto_save_a/b",
+        "auto_save_a\\b",
+        "auto_save_a\x00b",
+        "auto_save_a\nb",
+        "auto_save_a\x7fb",
+    ],
+)
+def test_unsafe_slot_filename_builds_no_path(tmp_path: Path, slots_dir: Path, bad_name: str):
+    mgr = _make_manager(tmp_path)
+    assert mgr._auto_save_state_path(bad_name) is None
+    assert mgr._auto_save_meta_path(bad_name) is None
+    assert mgr._auto_save_meta_tmp_path(bad_name) is None
+
+
+def test_unsafe_filename_sends_no_http_and_reads_no_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    bad_name = "auto_save_/../../etc/passwd"
+    # A file the unguarded raw join could have reached from the slots dir.
+    escape_target = tmp_path / "etc" / "passwd"
+    escape_target.parent.mkdir(parents=True)
+    escape_target.write_bytes(b"untouched")
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(bad_name))
+        asyncio.run(mgr._save_context(bad_name))
+        mgr._write_auto_save_meta(bad_name)
+        stale, reason = mgr._auto_save_is_stale(bad_name)
+
+    assert stale is True
+    assert reason == "unsafe slot filename"
+    assert client.restore_filenames == []
+    assert client.save_filenames == []
+    assert "Refusing auto-restore for unsafe slot filename" in caplog.text
+    assert "Refusing auto-save for unsafe slot filename" in caplog.text
+    assert "Refusing auto-save state metadata for unsafe slot filename" in caplog.text
+    assert escape_target.read_bytes() == b"untouched"
+
+
+def test_symlinked_state_escaping_slots_is_rejected(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    outside = tmp_path / "outside_state"
+    outside.write_bytes(b"outside")
+    (slots_dir / f"auto_save_{MODEL}").symlink_to(outside)
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == []
+    assert "Refusing auto-restore for unsafe slot filename" in caplog.text
+    assert outside.read_bytes() == b"outside"
