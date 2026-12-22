@@ -1,0 +1,301 @@
+"""Issue #223 — stale auto-saved slot state must never cancel a task.
+
+A saved sequence state describes the model's layer layout.  Replacing a GGUF
+shard invalidates it, and llama-server answers the restore with
+``Unable to restore slot: No available slot state`` and cancels the task.
+These tests pin the guard in ``ModelManager._save_context`` /
+``ModelManager._load_context``:
+
+1. a saved state whose recorded fingerprint predates a changed model shard is
+   NOT restored (no ``/slots/0?action=restore`` call, warning logged);
+2. a fresh state (fingerprint matches) IS restored as before;
+3. the remote-ensure recovery path (``restore_current_context``) is guarded
+   the same way;
+4. a missing sidecar falls back to the saved state file's mtime, and a missing
+   state file keeps the pre-existing restore-and-tolerate behaviour.
+
+Every test uses a tmp slots directory and a fake HTTP client; the live
+``/home/flip/llama_slots`` directory is never touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from tests.conftest import SAMPLE_MODELS_YAML
+from tests.unit.test_manager import _make_manager
+
+BASE_TS = 1_700_000_000
+MODEL = "GLM-4.7-Flash"
+TARGET = "Qwen3-30B-A3B"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runtime_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep the tmp ModelManager away from the real repo runtime-state files."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_ARGS_FILE", config_dir / "current_model.args"
+    )
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_ENV_FILE", config_dir / "current_model.env"
+    )
+    monkeypatch.setattr(
+        "app.engine.manager.CURRENT_MODEL_SIG_FILE", config_dir / "current_model.sig"
+    )
+
+
+@pytest.fixture
+def slots_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the manager's slots at a tmp directory, never the live one."""
+    slots = tmp_path / "llama_slots"
+    slots.mkdir()
+    monkeypatch.setattr("app.engine.manager.LLAMA_SLOTS_DIR", slots)
+    return slots
+
+
+class _FakeLlamaClient:
+    """Minimal stand-in for ``guarded_async_client`` talking to llama-server."""
+
+    def __init__(
+        self,
+        slots_dir: Path,
+        *,
+        create_state_on_save: bool = True,
+        restore_status: int = 200,
+    ):
+        self.slots_dir = slots_dir
+        self.create_state_on_save = create_state_on_save
+        self.restore_status = restore_status
+        self.save_filenames: list[str] = []
+        self.restore_filenames: list[str] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def post(self, url: str, json: dict | None = None, timeout: float | None = None):
+        filename = (json or {}).get("filename", "")
+        if "action=save" in url:
+            self.save_filenames.append(filename)
+            if self.create_state_on_save:
+                (self.slots_dir / filename).write_bytes(b"saved-slot-state")
+            return SimpleNamespace(status_code=200)
+        if "action=restore" in url:
+            self.restore_filenames.append(filename)
+            return SimpleNamespace(status_code=self.restore_status)
+        raise AssertionError(f"unexpected llama-server POST {url}")
+
+
+def _wire(monkeypatch: pytest.MonkeyPatch, client: _FakeLlamaClient) -> None:
+    monkeypatch.setattr(
+        "app.engine.manager.guarded_async_client", lambda **kwargs: client
+    )
+
+
+def _attach_shards(
+    tmp_path: Path, mgr, model_name: str = MODEL
+) -> tuple[Path, Path]:
+    """Give a model two fake GGUF shards named in llama.cpp's multi-part form."""
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(exist_ok=True)
+    stem = model_name.replace(".", "_")
+    shard1 = model_dir / f"{stem}-00001-of-00002.gguf"
+    shard2 = model_dir / f"{stem}-00002-of-00002.gguf"
+    shard1.write_bytes(b"shard-one")
+    shard2.write_bytes(b"shard-two")
+    os.utime(shard1, (BASE_TS, BASE_TS))
+    os.utime(shard2, (BASE_TS + 1, BASE_TS + 1))
+    mgr.models[model_name]["path"] = str(shard1)
+    return shard1, shard2
+
+
+def _replace_shard(shard: Path) -> None:
+    shard.write_bytes(b"replacement-shard-contents")
+    os.utime(shard, (BASE_TS + 500, BASE_TS + 500))
+
+
+def test_stale_shard_fingerprint_is_not_restored(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
+    assert meta_path.exists()
+    assert client.save_filenames == [f"auto_save_{MODEL}"]
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+
+    # The second shard is replaced after the state was saved.
+    _replace_shard(shard2)
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == []
+    assert "stale slot state" in caplog.text
+    assert f"auto_save_{MODEL}" in caplog.text
+    assert "model files changed since the state was saved" in caplog.text
+    # The stale file is left in place (non-destructive); the next save
+    # refreshes both it and its sidecar.
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+
+
+def test_fresh_state_with_matching_fingerprint_is_restored(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_recovery_path_skips_stale_state(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """``restore_current_context`` (remote-ensure recovery, ~1131) is guarded."""
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    _replace_shard(shard2)
+    mgr.current_model = MODEL
+    mgr.is_unloaded = False
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr.restore_current_context())
+
+    assert client.restore_filenames == []
+    assert "stale slot state" in caplog.text
+
+
+def test_recovery_path_restores_fresh_state(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    mgr.current_model = MODEL
+    mgr.is_unloaded = False
+    asyncio.run(mgr.restore_current_context())
+
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_switch_model_skips_restore_of_stale_target_state(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The local ``switch_model`` restore path is guarded the same way."""
+    mgr = _make_manager(tmp_path)
+    shard1, shard2 = _attach_shards(tmp_path, mgr, TARGET)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    # Save a state for the target model, then replace its second shard.
+    mgr.current_model = TARGET
+    asyncio.run(mgr._save_context(f"auto_save_{TARGET}"))
+    _replace_shard(shard2)
+    mgr.current_model = MODEL
+
+    with (
+        patch.object(mgr, "_save_context", new_callable=AsyncMock),
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, return_value=True),
+    ):
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr.switch_model(TARGET, client_id="admin", force=True))
+
+    assert client.restore_filenames == []
+    assert "stale slot state" in caplog.text
+
+
+def test_mtime_fallback_skips_state_older_than_model_without_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A pre-existing auto_save_* file has no sidecar; its mtime decides."""
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr)
+    state_path = slots_dir / f"auto_save_{MODEL}"
+    state_path.write_bytes(b"old-slot-state")
+    os.utime(state_path, (BASE_TS - 100, BASE_TS - 100))
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+    # The model shard is newer than the saved state (the incident's shape).
+    assert shard2.stat().st_mtime_ns > state_path.stat().st_mtime_ns
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == []
+    assert "a model file is newer than the saved state" in caplog.text
+
+
+def test_mtime_fallback_allows_state_not_older_than_model_without_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    state_path = slots_dir / f"auto_save_{MODEL}"
+    state_path.write_bytes(b"fresh-slot-state")
+    os.utime(state_path, (BASE_TS + 1000, BASE_TS + 1000))
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_missing_state_file_keeps_restore_attempt_and_tolerates_failure(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """No state file and no sidecar: today's attempt-and-tolerate path."""
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    assert not (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+
+    client = _FakeLlamaClient(slots_dir, restore_status=400)
+    _wire(monkeypatch, client)
+
+    with pytest.raises(Exception, match="Restore failed"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+    # The hotpath wrapper still tolerates a missing/corrupt save.
+    mgr.current_model = MODEL
+    mgr.is_unloaded = False
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr.restore_current_context())
+    assert client.restore_filenames == [f"auto_save_{MODEL}", f"auto_save_{MODEL}"]
+    assert "Context restore failed" in caplog.text
