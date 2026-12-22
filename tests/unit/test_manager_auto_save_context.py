@@ -856,6 +856,17 @@ def test_huge_shard_total_is_refused(
     assert mgr._loaded_model_fingerprint is None
 
 
+def test_many_part_shard_total_within_bound_expands(tmp_path: Path, slots_dir: Path):
+    """A large-but-real MoE split (160 parts) is within MAX_MODEL_SHARDS (512)."""
+    mgr = _make_manager(tmp_path)
+    path = tmp_path / "Model-00001-of-00160.gguf"
+    expanded = mgr._expand_model_shards(path)
+    assert expanded is not None
+    assert len(expanded) == 160
+    assert expanded[0].name == "Model-00001-of-00160.gguf"
+    assert expanded[-1].name == "Model-00160-of-00160.gguf"
+
+
 def test_sidecar_with_unverifiable_model_files_is_skipped(
     tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ):

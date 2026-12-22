@@ -42,8 +42,9 @@ MAX_CRASH_HISTORY = 50  # Keep last N crash records
 _MODEL_SHARD_RE = re.compile(r"^(?P<prefix>.+)-(?P<part>\d+)-of-(?P<total>\d+)\.gguf$")
 # Upper bound for a multi-part model: a filename claiming more parts than
 # this is refused (no fingerprint / cannot verify) rather than expanding a
-# huge path list from user-controlled naming.
-MAX_MODEL_SHARDS = 64
+# huge path list from user-controlled naming.  512 covers large MoE quants
+# (a 671B Q4 is ~160 shards) while staying bounded.
+MAX_MODEL_SHARDS = 512
 
 # Crash provenance vocabulary.  A crash record answers two separate questions:
 # WHERE Guardian learned about the death (``origin``) and WHY the process
@@ -1587,7 +1588,7 @@ class ModelManager:
         incomplete identity rather than silently absent from the set.
 
         Returns ``None`` when the parsed total is outside
-        ``1..MAX_MODEL_SHARDS`` (64): an absurd total is refused instead of
+        ``1..MAX_MODEL_SHARDS`` (512): an absurd total is refused instead of
         expanding a huge path list, and the caller treats the model identity
         as incomplete.
         """
