@@ -24,6 +24,10 @@ These tests pin the guard in ``ModelManager._save_context`` /
 7. the sidecar records the model fingerprint captured when llama-server was
    activated, not a fresh disk hash at save time; without a captured loaded
    fingerprint no sidecar is written (leaving the state sidecar-less).
+8. only an actual launch captures a loaded fingerprint; startup_check and
+   startup adoption of an already-running backend leave it unset.
+9. a partial model-file identity (any configured shard unstat-able) is
+   treated as no identity, never as a hash of the remaining files.
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -292,6 +296,117 @@ def test_switch_model_restores_fresh_target_state(
     assert client.restore_filenames == [f"auto_save_{TARGET}"]
 
 
+def test_switch_model_captures_loaded_fingerprint_on_launch(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A normal launch captures the loaded model fingerprint."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, TARGET, capture=False)
+    assert mgr._loaded_model_fingerprint is None
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    with (
+        patch.object(mgr, "_save_context", new_callable=AsyncMock),
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, return_value=True),
+    ):
+        asyncio.run(mgr.switch_model(TARGET, client_id="admin", force=True))
+
+    fp, files = mgr._model_files_fingerprint(TARGET)
+    assert fp is not None
+    assert mgr._loaded_model_fingerprint == {
+        "model": TARGET,
+        "fingerprint": fp,
+        "files": files,
+    }
+
+
+def test_startup_check_does_not_capture_running_backend_fingerprint(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """startup_check observes an already-running server; after a shard was
+    replaced on disk it must not capture the new disk hash."""
+    mgr = _make_manager(tmp_path)
+    shard1, shard2 = _attach_shards(tmp_path, mgr)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    mgr._write_persisted_signature(
+        mgr._compute_launch_signature(MODEL, enable_vision=False)
+    )
+    assert mgr._loaded_model_fingerprint is not None
+    _replace_shard(shard2)
+
+    with (
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "switch_model", new_callable=AsyncMock) as mock_switch,
+    ):
+        asyncio.run(mgr.startup_check())
+
+    mock_switch.assert_not_called()
+    assert mgr._loaded_model_fingerprint is None
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+def test_startup_adopt_does_not_capture_running_backend_fingerprint(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Adopting a live backend is not a launch: do not capture its files."""
+    mgr = _make_manager(tmp_path)
+    shard1, shard2 = _attach_shards(tmp_path, mgr, TARGET, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    mgr._loaded_model_fingerprint = {
+        "model": TARGET,
+        "fingerprint": "old-capture",
+        "files": [],
+    }
+    _replace_shard(shard2)
+
+    with (
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, side_effect=[False, True]),
+        patch.object(mgr, "_get_backend_model_path", return_value=str(shard1)),
+        patch.object(mgr, "_backend_has_mmproj", return_value=False),
+        patch.object(mgr, "switch_model", new_callable=AsyncMock) as mock_switch,
+    ):
+        asyncio.run(mgr.startup_check())
+
+    assert mgr.current_model == TARGET
+    mock_switch.assert_not_called()
+    assert mgr._loaded_model_fingerprint is None
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{TARGET}"))
+    assert not (slots_dir / f"auto_save_{TARGET}.meta.json").exists()
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{TARGET}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses mode bits")
 def test_unreadable_slots_dir_skips_restore_with_warning(
     tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
@@ -489,6 +604,55 @@ def test_save_without_captured_loaded_fingerprint_writes_no_sidecar(
         asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == []
     assert "no metadata for saved state" in caplog.text
+
+
+def test_partial_model_file_identity_is_none_and_writes_no_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """One unstat-able shard makes the whole identity incomplete: never hash
+    the remaining subset, and save no sidecar."""
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr, capture=False)
+    shard2.unlink()  # shard 1 is stat-able, shard 2 is not
+
+    assert mgr._model_files_fingerprint(MODEL) == (None, [])
+    mgr._capture_loaded_model_fingerprint(MODEL)
+    assert mgr._loaded_model_fingerprint is None
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+
+    # With the shard back and no sidecar, restore skips on no metadata.
+    shard2.write_bytes(b"shard-two")
+    os.utime(shard2, (BASE_TS + 1, BASE_TS + 1))
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+def test_partial_unstatable_shard_with_sidecar_skips_restore(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """If a shard becomes unstat-able after a recorded sidecar, the current
+    identity is None and the restore is skipped (never restored past it)."""
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+
+    shard2.unlink()
+    assert mgr._model_files_fingerprint(MODEL) == (None, [])
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "model files cannot be verified" in caplog.text
 
 
 def test_sidecar_with_unverifiable_model_files_is_skipped(

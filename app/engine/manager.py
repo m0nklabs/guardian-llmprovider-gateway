@@ -635,6 +635,12 @@ class ModelManager:
         Called from server.py lifespan. If the backend runs the wrong model,
         this triggers a forced switch to the pinned/default model.
         """
+        # Startup only observes an already-running backend; it is not a
+        # launch, so no loaded fingerprint may be captured from the current
+        # disk (a shard can be replaced while the old process keeps serving).
+        # A later actual launch (load/switch_model/caretaker ensure) captures
+        # afresh; until then saves write no sidecar and restores skip.
+        self._loaded_model_fingerprint = None
         target = self.resolve_reload_target(self._pinned_model or self.current_model)
         logger.info(f"🔍 Startup check: expecting model '{target}'")
 
@@ -648,7 +654,6 @@ class ModelManager:
 
         verified = await self.verify_backend_model()
         if verified and not startup_drift:
-            self._capture_loaded_model_fingerprint(self.current_model)
             logger.info(f"✅ Startup check passed — backend matches '{self.current_model}'")
             return
 
@@ -703,7 +708,6 @@ class ModelManager:
                 )
                 if launch_sig is not None:
                     self._write_persisted_signature(launch_sig)
-                self._capture_loaded_model_fingerprint(actual_name)
                 return
 
         if adopt_only and not self._pinned_model:
@@ -1556,27 +1560,28 @@ class ModelManager:
 
         llama.cpp names multi-part weights ``<name>-<part>-of-<total>.gguf``
         and launches from shard 1; a replaced shard 2 must invalidate the
-        saved state exactly like a replaced single-file model.
+        saved state exactly like a replaced single-file model.  The expected
+        paths for every part are derived from the naming convention even
+        when a part is missing or unstat-able, so a missing shard is an
+        incomplete identity rather than silently absent from the set.
         """
         match = _MODEL_SHARD_RE.match(path.name)
         if not match:
             return [path]
         prefix = match.group("prefix")
         total = match.group("total")
-        shards = [path]
         try:
-            siblings = list(path.parent.iterdir())
-        except OSError:
-            return shards
-        for sibling in siblings:
-            sibling_match = _MODEL_SHARD_RE.match(sibling.name)
-            if (
-                sibling_match
-                and sibling_match.group("prefix") == prefix
-                and sibling_match.group("total") == total
-                and sibling not in shards
-            ):
-                shards.append(sibling)
+            total_parts = int(total)
+        except ValueError:
+            return [path]
+        if total_parts <= 0:
+            return [path]
+        part_width = len(match.group("part"))
+        shards = [path]
+        for part in range(1, total_parts + 1):
+            shard = path.parent / f"{prefix}-{part:0{part_width}d}-of-{total}.gguf"
+            if shard not in shards:
+                shards.append(shard)
         return shards
 
     def _model_state_files(self, model_name: str) -> list[Path]:
@@ -1614,15 +1619,20 @@ class ModelManager:
     ) -> tuple[str | None, list[dict[str, Any]]]:
         """Hash the existing model files' path + size + mtime.
 
-        Returns ``(None, [])`` when none of the configured files exist, which
-        means the identity cannot be verified (tests or an unmounted model).
+        Returns ``(None, [])`` when no configured files exist or when ANY one
+        of them cannot be stat-ed: a partial hash would let a replaced
+        unstat-able shard look unchanged, so incomplete identity is never
+        hashed.
         """
+        files = self._model_state_files(model_name)
+        if not files:
+            return None, []
         entries: list[dict[str, Any]] = []
-        for path in self._model_state_files(model_name):
+        for path in files:
             try:
                 stat = os.stat(path)
             except OSError:
-                continue
+                return None, []
             entries.append(
                 {
                     "path": str(path),
@@ -1631,8 +1641,6 @@ class ModelManager:
                 }
             )
         entries.sort(key=lambda entry: entry["path"])
-        if not entries:
-            return None, []
         encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), entries
 
