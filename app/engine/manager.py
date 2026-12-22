@@ -1410,6 +1410,16 @@ class ModelManager:
             logger.warning(f"Failed to auto-save context: {e}")
 
     async def _load_context(self, filename: str):
+        state_path = Path(LLAMA_SLOTS_DIR) / filename
+        if not state_path.exists():
+            # No saved state (cold start, or the operator removed a stale
+            # file): never send a restore request that llama-server could
+            # turn into a cancelled task.
+            logger.info(
+                "No auto-save slot state found for %s; starting fresh",
+                clean_log_value(filename),
+            )
+            return
         stale, reason = self._auto_save_is_stale(filename)
         if stale:
             logger.warning(
@@ -1440,12 +1450,13 @@ class ModelManager:
     # the stale file stays on disk (non-destructive) and the next save
     # refreshes both it and the sidecar.
     #
-    # The guard only ever skips a restore.  Identity requires the sidecar: an
-    # auto_save_* state whose model fingerprint is absent or does not match
-    # the current model files is skipped.  A missing state file keeps the
-    # pre-existing "attempt restore and tolerate failure" path (callers
-    # already catch the restore error), and a model whose files are not on
-    # disk cannot be verified, so that short-circuit stays non-blocking.
+    # The guard only ever skips a restore.  A missing state file skips the
+    # restore request entirely (info log, no exception).  Identity requires
+    # the sidecar: an auto_save_* state whose model fingerprint is absent or
+    # does not match the current model files is skipped.  A model whose
+    # files are not on disk cannot be verified, so that short-circuit stays
+    # non-blocking; an HTTP restore failure still raises and callers tolerate
+    # it.
 
     @staticmethod
     def _auto_save_model_name(filename: str) -> str | None:
@@ -1596,9 +1607,8 @@ class ModelManager:
             return False, ""
         state_path = Path(LLAMA_SLOTS_DIR) / filename
         if not state_path.exists():
-            # Nothing saved: keep the pre-existing attempt-restore-and-
-            # tolerate-failure path (callers catch the restore error).
-            return False, ""
+            # Nothing saved: no restore request should be sent at all.
+            return True, "no saved state"
         current_fingerprint, _ = self._model_files_fingerprint(model_name)
         if current_fingerprint is None:
             # Model files are not stat-able (unmounted / test fixture), so

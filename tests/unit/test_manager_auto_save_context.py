@@ -12,9 +12,10 @@ These tests pin the guard in ``ModelManager._save_context`` /
 3. the remote-ensure recovery path (``restore_current_context``) is guarded
    the same way;
 4. identity requires the sidecar: a sidecar-less state (or one with a
-   null/missing fingerprint) is skipped, while a missing state file keeps the
-   pre-existing restore-and-tolerate behaviour, and model files that cannot
-   be stat-ed stay non-blocking.
+   null/missing fingerprint) is skipped; a missing state file skips the
+   restore POST entirely (info log, no exception); model files that cannot
+   be stat-ed stay non-blocking; an HTTP restore failure is still tolerated
+   by the hotpath callers.
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -331,10 +332,10 @@ def test_save_without_stattable_model_files_writes_no_sidecar(
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
 
 
-def test_missing_state_file_keeps_restore_attempt_and_tolerates_failure(
+def test_missing_state_file_skips_restore_without_http_call(
     tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ):
-    """No state file and no sidecar: today's attempt-and-tolerate path."""
+    """No state file: no restore POST at all, info log, no exception."""
     mgr = _make_manager(tmp_path)
     _attach_shards(tmp_path, mgr)
     assert not (slots_dir / f"auto_save_{MODEL}").exists()
@@ -343,11 +344,39 @@ def test_missing_state_file_keeps_restore_attempt_and_tolerates_failure(
     client = _FakeLlamaClient(slots_dir, restore_status=400)
     _wire(monkeypatch, client)
 
+    with caplog.at_level(logging.INFO, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "No auto-save slot state found" in caplog.text
+    assert "stale slot state" not in caplog.text
+    assert "Restore failed" not in caplog.text
+
+    # The recovery path skips identically (no POST, no exception).
+    mgr.current_model = MODEL
+    mgr.is_unloaded = False
+    with caplog.at_level(logging.INFO, logger="model-manager"):
+        asyncio.run(mgr.restore_current_context())
+    assert client.restore_filenames == []
+    assert "Context restore failed" not in caplog.text
+
+
+def test_restore_http_failure_is_tolerated_by_recovery_path(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A restore failure from llama-server still never blocks the hotpath."""
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    save_client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, save_client)
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+
+    client = _FakeLlamaClient(slots_dir, restore_status=400)
+    _wire(monkeypatch, client)
     with pytest.raises(Exception, match="Restore failed"):
         asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
 
-    # The hotpath wrapper still tolerates a missing/corrupt save.
     mgr.current_model = MODEL
     mgr.is_unloaded = False
     with caplog.at_level(logging.WARNING, logger="model-manager"):
