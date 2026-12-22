@@ -38,6 +38,14 @@ logger = logging.getLogger("model-manager")
 
 MAX_CRASH_HISTORY = 50  # Keep last N crash records
 
+# llama.cpp multi-part GGUF convention: <name>-<part>-of-<total>.gguf
+_MODEL_SHARD_RE = re.compile(r"^(?P<prefix>.+)-(?P<part>\d+)-of-(?P<total>\d+)\.gguf$")
+# Upper bound for a multi-part model: a filename claiming more parts than
+# this is refused (no fingerprint / cannot verify) rather than expanding a
+# huge path list from user-controlled naming.  512 covers large MoE quants
+# (a 671B Q4 is ~160 shards) while staying bounded.
+MAX_MODEL_SHARDS = 512
+
 # Crash provenance vocabulary.  A crash record answers two separate questions:
 # WHERE Guardian learned about the death (``origin``) and WHY the process
 # stopped when the reporter knows it (``cause``, absent otherwise).
@@ -185,6 +193,12 @@ class ModelManager:
         #: be reported as running with mmproj.
         self._daemon_unloaded = False
         self.current_vision_enabled = False
+        # Issue #223: snapshot of the model files at the moment llama-server
+        # was activated with them.  Auto-save metadata records this loaded
+        # snapshot, never a fresh disk hash at save time: a shard replaced
+        # while the server runs must not make the old-layout state look
+        # current.  None means no activation captured an identity yet.
+        self._loaded_model_fingerprint: dict[str, Any] | None = None
 
         # Initial model: use pinned model if set, otherwise fallback
         self.current_model = self._pinned_model or self._detect_initial_model()
@@ -626,6 +640,12 @@ class ModelManager:
         Called from server.py lifespan. If the backend runs the wrong model,
         this triggers a forced switch to the pinned/default model.
         """
+        # Startup only observes an already-running backend; it is not a
+        # launch, so no loaded fingerprint may be captured from the current
+        # disk (a shard can be replaced while the old process keeps serving).
+        # A later actual launch (load/switch_model/caretaker ensure) captures
+        # afresh; until then saves write no sidecar and restores skip.
+        self._loaded_model_fingerprint = None
         target = self.resolve_reload_target(self._pinned_model or self.current_model)
         logger.info(f"🔍 Startup check: expecting model '{target}'")
 
@@ -905,6 +925,7 @@ class ModelManager:
         )
         if launch_sig is not None:
             self._write_persisted_signature(launch_sig)
+        self._capture_loaded_model_fingerprint(model_name)
         self.reset_vision_validation(model_name)
         logger.info(f"✅ Model '{model_name}' loaded successfully")
 
@@ -1023,6 +1044,7 @@ class ModelManager:
         context_hint: int | None = None,
         *,
         llama_launch: bool = True,
+        fresh_load: bool = False,
     ) -> None:
         """F5: the caretaker daemon confirmed (``POST /ensure`` 200) that
         ``model_name`` is loaded and healthy on the backend.
@@ -1042,6 +1064,16 @@ class ModelManager:
         launch signature is computed or persisted.  The caller resolves the
         engine and owns that dispatch; this flag keeps the manager free of
         engine-name knowledge.
+
+        ``fresh_load`` is the daemon's explicit freshness signal for a
+        llama-server model (``/ensure`` ``fresh_load: true``).  Only a fresh
+        launch captures the loaded model-file fingerprint.  A repeat ensure,
+        already-active response or adopt path (``fresh_load`` false) never
+        captures current on-disk files: it retains a capture already taken
+        at an actual launch of the SAME model, and clears one belonging to a
+        different model (or a missing capture).  The default is False so a
+        caller that does not know whether this was a fresh launch takes the
+        safe path (no new capture).
         """
         self._refresh_model_registry()
         # Accept client-facing aliases the way the hotpath resolves them
@@ -1074,7 +1106,29 @@ class ModelManager:
             )
             if launch_sig is not None:
                 self._write_persisted_signature(launch_sig)
+            if fresh_load:
+                self._capture_loaded_model_fingerprint(model_name)
+            else:
+                loaded = self._loaded_model_fingerprint
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("model") == model_name
+                ):
+                    logger.info(
+                        "F5: '%s' confirmed loaded without a fresh launch — "
+                        "retaining the loaded model fingerprint captured at "
+                        "launch",
+                        clean_log_value(model_name),
+                    )
+                else:
+                    self._loaded_model_fingerprint = None
+                    logger.info(
+                        "F5: '%s' confirmed loaded without a fresh launch and "
+                        "no matching loaded model fingerprint — no capture",
+                        clean_log_value(model_name),
+                    )
         else:
+            self._loaded_model_fingerprint = None
             logger.info(
                 "F5: '%s' is served by another engine — no llama launch "
                 "signature to persist",
@@ -1390,9 +1444,16 @@ class ModelManager:
         self.reset_vision_validation(target)
         self.is_unloaded = False
         self.last_request_time = time.time()
+        self._capture_loaded_model_fingerprint(target)
         logger.info(f"✅ Model '{target}' loaded and ready")
 
     async def _save_context(self, filename: str):
+        if self._auto_save_state_path(filename) is None:
+            logger.warning(
+                "Refusing auto-save for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
         try:
             async with guarded_async_client(purpose="local-backend") as client:
                 resp = await client.post(
@@ -1402,10 +1463,47 @@ class ModelManager:
                 )
                 if resp.status_code == 200:
                     logger.info(f"Auto-saved context to {filename}")
+                    self._write_auto_save_meta(filename)
         except Exception as e:
             logger.warning(f"Failed to auto-save context: {e}")
 
     async def _load_context(self, filename: str):
+        state_path = self._auto_save_state_path(filename)
+        if state_path is None:
+            logger.warning(
+                "Refusing auto-restore for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
+        try:
+            state_path.stat()
+        except FileNotFoundError:
+            # No saved state (cold start, or the operator removed a stale
+            # file): never send a restore request that llama-server could
+            # turn into a cancelled task.
+            logger.info(
+                "No auto-save slot state found for %s; starting fresh",
+                clean_log_value(filename),
+            )
+            return
+        except OSError as exc:
+            # Permission/IO error checking the state (Path.exists() hides
+            # EACCES as False on Python 3.14): skip without sending a
+            # restore request or raising.
+            logger.warning(
+                "Cannot check auto-save slot state %s (%s); skipping restore",
+                clean_log_value(filename),
+                clean_log_value(exc),
+            )
+            return
+        stale, reason = self._auto_save_is_stale(filename)
+        if stale:
+            logger.warning(
+                "Skipping auto-restore of stale slot state %s (%s); starting fresh",
+                clean_log_value(filename),
+                reason,
+            )
+            return
         async with guarded_async_client(purpose="local-backend") as client:
             resp = await client.post(
                 f"{self.server_url}/slots/0?action=restore",
@@ -1416,6 +1514,381 @@ class ModelManager:
                 logger.info("Auto-restored context from %s", clean_log_value(filename))
             else:
                 raise Exception("Restore failed")
+
+    # ── Auto-saved slot-state staleness guard (issue #223) ─────────────
+    #
+    # A saved sequence state describes the model's layer layout.  Replacing
+    # a GGUF shard invalidates it, and llama-server then cancels the task
+    # that tried to restore it ("Unable to restore slot: No available slot
+    # state").  Every fresh instance inherited the stale auto_save_* file and
+    # lost its first task.  Record a small fingerprint sidecar next to each
+    # auto-save and skip the restore when the model files no longer match;
+    # the stale file stays on disk (non-destructive) and the next save
+    # refreshes both it and the sidecar.
+    #
+    # The guard only ever skips a restore.  A missing state file skips the
+    # restore request entirely (info log, no exception).  Identity requires
+    # the sidecar: an auto_save_* state whose model fingerprint is absent or
+    # does not match the current model files is skipped.  When the model
+    # configuration names model files but any of them is missing/unstat-able,
+    # the identity cannot be verified and the restore is skipped (even
+    # without a sidecar); when no model files are configured at all, a
+    # recorded sidecar still skips (do not restore past a recorded identity)
+    # and without one the short-circuit stays non-blocking.  An HTTP restore
+    # failure still raises and callers tolerate it.
+
+    @staticmethod
+    def _auto_save_model_name(filename: str) -> str | None:
+        prefix = "auto_save_"
+        if not filename.startswith(prefix):
+            return None
+        model_name = filename[len(prefix):]
+        return model_name or None
+
+    @staticmethod
+    def _auto_save_slot_name_is_safe(name: str) -> bool:
+        """True only for one plain path component in the slots directory."""
+        if not isinstance(name, str) or not name or name in {".", ".."}:
+            return False
+        if "/" in name or "\\" in name or "\x00" in name:
+            return False
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            return False
+        return os.path.basename(name) == name
+
+    @staticmethod
+    def _contained_slots_path(name: str) -> Path | None:
+        """Return the normalised, contained slots path for ``name`` or None.
+
+        Uses the same barrier shape as ``app/gateway/sessions.py`` (G1-05):
+        basename whitelist, then ``os.path.realpath`` normalisation of both
+        the slots directory and the candidate followed by a ``startswith``
+        containment check — the normalisation + safe-access-check pair
+        CodeQL's ``py/path-injection`` model recognises.  The returned path
+        is the realpath inside the slots directory and is the only value the
+        call sites touch; an unsafe name never builds a filesystem path.
+        """
+        if not ModelManager._auto_save_slot_name_is_safe(name):
+            return None
+        slots_dir = os.path.realpath(str(LLAMA_SLOTS_DIR))
+        candidate = os.path.realpath(os.path.join(slots_dir, name))
+        if not candidate.startswith(slots_dir + os.sep):
+            return None
+        return Path(candidate)
+
+    @staticmethod
+    def _auto_save_state_path(filename: str) -> Path | None:
+        return ModelManager._contained_slots_path(filename)
+
+    @staticmethod
+    def _auto_save_meta_path(filename: str) -> Path | None:
+        if not ModelManager._auto_save_slot_name_is_safe(filename):
+            return None
+        return ModelManager._contained_slots_path(f"{filename}.meta.json")
+
+    @staticmethod
+    def _auto_save_meta_tmp_path(filename: str) -> Path | None:
+        if not ModelManager._auto_save_slot_name_is_safe(filename):
+            return None
+        return ModelManager._contained_slots_path(f"{filename}.meta.json.tmp")
+
+    @staticmethod
+    def _expand_model_shards(path: Path) -> list[Path] | None:
+        """Return ``path`` plus its sibling multi-part GGUF shards.
+
+        llama.cpp names multi-part weights ``<name>-<part>-of-<total>.gguf``
+        and launches from shard 1; a replaced shard 2 must invalidate the
+        saved state exactly like a replaced single-file model.  The expected
+        paths for every part are derived from the naming convention even
+        when a part is missing or unstat-able, so a missing shard is an
+        incomplete identity rather than silently absent from the set.
+
+        Returns ``None`` when the parsed total is outside
+        ``1..MAX_MODEL_SHARDS`` (512): an absurd total is refused instead of
+        expanding a huge path list, and the caller treats the model identity
+        as incomplete.
+        """
+        match = _MODEL_SHARD_RE.match(path.name)
+        if not match:
+            return [path]
+        prefix = match.group("prefix")
+        total = match.group("total")
+        try:
+            total_parts = int(total)
+        except ValueError:
+            return [path]
+        if total_parts <= 0 or total_parts > MAX_MODEL_SHARDS:
+            logger.warning(
+                "Refusing model shard expansion for %s: total %s is outside "
+                "1..%d",
+                clean_log_value(path.name),
+                clean_log_value(total),
+                MAX_MODEL_SHARDS,
+            )
+            return None
+        part_width = len(match.group("part"))
+        shards = [path]
+        for part in range(1, total_parts + 1):
+            shard = path.parent / f"{prefix}-{part:0{part_width}d}-of-{total}.gguf"
+            if shard not in shards:
+                shards.append(shard)
+        return shards
+
+    def _model_state_files(self, model_name: str) -> list[Path] | None:
+        """Every file that shapes a model's sequence-state layout, or None
+        when a shard expansion is refused (incomplete identity)."""
+        config = self.models.get(model_name) or {}
+        candidates: list[str] = []
+
+        def collect(entry: dict[str, Any]) -> None:
+            for key in ("path", "mmproj", "draft_model_path"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value.strip())
+            shards = entry.get("shards")
+            if isinstance(shards, (list, tuple)):
+                for item in shards:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+
+        collect(config)
+        engines = config.get("engines")
+        if isinstance(engines, dict):
+            for engine_cfg in engines.values():
+                if isinstance(engine_cfg, dict):
+                    collect(engine_cfg)
+
+        files: dict[str, Path] = {}
+        for candidate in candidates:
+            path = Path(candidate).expanduser().resolve()
+            expanded = self._expand_model_shards(path)
+            if expanded is None:
+                return None
+            for shard in expanded:
+                files.setdefault(str(shard), shard)
+        return [files[key] for key in sorted(files)]
+
+    def _model_files_identity(
+        self, model_name: str
+    ) -> tuple[str | None, list[dict[str, Any]], bool]:
+        """Return ``(fingerprint, entries, has_configured_files)``.
+
+        ``has_configured_files`` distinguishes "the model config names no
+        model files at all" (False) from "the config names files but the
+        identity cannot be verified" (True: a configured file is missing or
+        unstat-able, or a shard expansion was refused).  A partial hash would
+        let a replaced unstat-able shard look unchanged, so incomplete
+        identity is never hashed.
+        """
+        files = self._model_state_files(model_name)
+        if files is None:
+            return None, [], True
+        if not files:
+            return None, [], False
+        entries: list[dict[str, Any]] = []
+        for path in files:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                return None, [], True
+            entries.append(
+                {
+                    "path": str(path),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+            )
+        entries.sort(key=lambda entry: entry["path"])
+        encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), entries, True
+
+    def _model_files_fingerprint(
+        self, model_name: str
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Hash the existing model files' path + size + mtime.
+
+        Returns ``(None, [])`` when no configured files exist or when ANY one
+        of them cannot be stat-ed: a partial hash would let a replaced
+        unstat-able shard look unchanged, so incomplete identity is never
+        hashed.
+        """
+        fingerprint, entries, _ = self._model_files_identity(model_name)
+        return fingerprint, entries
+
+    def _capture_loaded_model_fingerprint(self, model_name: str) -> None:
+        """Snapshot the model files as llama-server loaded them (issue #223).
+
+        Called only at an actual launch: local ``load`` / ``switch_model``,
+        and ``mark_loaded_by_caretaker`` when ``fresh_load=True`` (caretaker
+        ``/ensure`` confirmed a llama launch).  It is NOT called by
+        ``startup_check``, its adopt branch, or a non-fresh caretaker
+        confirmation: startup observation clears ``_loaded_model_fingerprint``;
+        a non-fresh confirmation retains an existing capture for the same
+        model and clears one for a different model.  An already-running
+        backend cannot be fingerprinted from on-disk files that may have
+        changed since it loaded.
+
+        ``_write_auto_save_meta`` records this snapshot instead of re-hashing
+        the disk at save time: a shard replaced while the server runs would
+        otherwise make the old-layout state look current.  A missing
+        fingerprint leaves the manager with no capture; saves then write no
+        sidecar, so the state is skipped at restore.
+        """
+        fingerprint, files = self._model_files_fingerprint(model_name)
+        if fingerprint is None:
+            self._loaded_model_fingerprint = None
+            logger.info(
+                "No loaded model fingerprint captured for %s: model files "
+                "not found",
+                clean_log_value(model_name),
+            )
+            return
+        self._loaded_model_fingerprint = {
+            "model": model_name,
+            "fingerprint": fingerprint,
+            "files": files,
+        }
+
+    def _write_auto_save_meta(self, filename: str) -> None:
+        model_name = self._auto_save_model_name(filename)
+        if model_name is None:
+            return
+        meta_path = self._auto_save_meta_path(filename)
+        tmp_path = self._auto_save_meta_tmp_path(filename)
+        if meta_path is None or tmp_path is None:
+            logger.warning(
+                "Refusing auto-save state metadata for unsafe slot filename %s",
+                clean_log_value(filename),
+            )
+            return
+        loaded = self._loaded_model_fingerprint
+        if (
+            not isinstance(loaded, dict)
+            or loaded.get("model") != model_name
+            or not loaded.get("fingerprint")
+        ):
+            # No captured loaded identity for the model being saved (never
+            # activated, unknown model, or files were not stat-able at
+            # activation).  Never re-hash the disk here and never write a
+            # null fingerprint: drop any pre-existing sidecar so the state
+            # stays sidecar-less and the next restore safe-skips it.
+            logger.warning(
+                "Auto-save state metadata not written for %s: no captured "
+                "loaded fingerprint for model %s; leaving the state "
+                "sidecar-less so a later restore skips it",
+                clean_log_value(filename),
+                clean_log_value(model_name),
+            )
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove stale auto-save state metadata for %s: %s",
+                    clean_log_value(filename),
+                    clean_log_value(exc),
+                )
+            return
+        fingerprint = loaded["fingerprint"]
+        files = loaded.get("files") or []
+        meta = {
+            "version": 1,
+            "model": model_name,
+            "fingerprint": fingerprint,
+            "files": files,
+            "recorded_at": datetime.now(UTC).isoformat(),
+        }
+        try:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, meta_path)
+        except OSError as exc:
+            logger.warning(
+                "Failed to record auto-save state metadata for %s: %s",
+                clean_log_value(filename),
+                clean_log_value(exc),
+            )
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _auto_save_is_stale(self, filename: str) -> tuple[bool, str]:
+        """Return ``(stale, reason)`` for an auto-saved slot state (issue #223)."""
+        model_name = self._auto_save_model_name(filename)
+        if model_name is None:
+            return False, ""
+        state_path = self._auto_save_state_path(filename)
+        if state_path is None:
+            return True, "unsafe slot filename"
+        try:
+            state_path.stat()
+        except FileNotFoundError:
+            # Nothing saved: no restore request should be sent at all.
+            return True, "no saved state"
+        except OSError as exc:
+            logger.warning(
+                "Cannot check auto-save slot state %s (%s); skipping restore",
+                clean_log_value(filename),
+                clean_log_value(exc),
+            )
+            return True, "saved state cannot be checked"
+        meta_path = self._auto_save_meta_path(filename)
+        if meta_path is None:
+            return True, "unsafe slot filename"
+        current_fingerprint, _, has_configured_files = self._model_files_identity(
+            model_name
+        )
+        if current_fingerprint is None:
+            if has_configured_files:
+                # The config names model files, but one is absent/unstat-able
+                # (or a shard expansion was refused): the identity cannot be
+                # verified, so skip the restore regardless of a sidecar.
+                logger.warning(
+                    "Configured model file missing for %s; skipping restore",
+                    clean_log_value(filename),
+                )
+                return True, "configured model file missing"
+            # No model files are configured at all (e.g. an engine-only
+            # entry): keep the deliberate non-blocking short-circuit.  A
+            # recorded sidecar still proves an identity existed and may no
+            # longer match, so skip rather than restore past it; without one,
+            # let llama-server decide.
+            try:
+                meta_path.stat()
+            except FileNotFoundError:
+                return False, ""
+            except OSError as exc:
+                logger.warning(
+                    "Cannot check auto-save state metadata for %s (%s); "
+                    "skipping restore",
+                    clean_log_value(filename),
+                    clean_log_value(exc),
+                )
+                return True, "saved state metadata cannot be checked"
+            return True, "model files cannot be verified"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return True, "no metadata for saved state"
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Ignoring unreadable auto-save state metadata for %s: %s",
+                clean_log_value(filename),
+                clean_log_value(exc),
+            )
+            return True, "saved state metadata is unreadable"
+        if not isinstance(meta, dict):
+            return True, "no metadata for saved state"
+        if meta.get("model") not in (None, model_name):
+            return True, "saved state metadata belongs to a different model"
+        recorded = meta.get("fingerprint")
+        if not recorded:
+            # A sidecar without a fingerprint carries no identity; never
+            # treat it as fresh.
+            return True, "saved state has no fingerprint"
+        if recorded != current_fingerprint:
+            return True, "model files changed since the state was saved"
+        return False, ""
 
     def _build_args_string(self, config: dict[str, Any]) -> tuple[str, dict[str, str]]:
         """Build the llama-server CLI args string + env vars from a runtime config.

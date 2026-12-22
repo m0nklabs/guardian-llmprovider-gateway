@@ -101,7 +101,7 @@ async def test_remote_success_calls_ensure_and_marks_loaded():
         "m", engine=None, enable_vision=True, context_hint=4096, engine_is_explicit=False
     )
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=4096
+        "m", enable_vision=True, context_hint=4096, fresh_load=False
     )
     # Reload sites (no pre_switch_save) start a fresh context — restore must
     # NOT run (mirrors load(), which does not restore).
@@ -138,7 +138,7 @@ async def test_remote_success_vision_request_with_mmproj_marks_loaded():
     )
     assert result == "remote"
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -159,7 +159,7 @@ async def test_remote_success_vision_none_textonly_process_serves_text_request()
     # Truthful stamp: the live process is text-only -> current_vision_enabled
     # is cleared so a later image request triggers a vision-enabled switch.
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -175,7 +175,7 @@ async def test_remote_success_vision_none_process_with_mmproj_marks_true():
     result = await crt.ensure_backend(model="m", local_fallback=AsyncMock())
     assert result == "remote"
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -203,7 +203,7 @@ async def test_remote_success_daemon_confirmed_vision_wins_over_probe():
     assert result == "remote"
     mgr.current_runtime_uses_mmproj.assert_not_called()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -248,7 +248,7 @@ async def test_remote_success_daemon_confirmed_vision_with_none_marks_true():
     assert result == "remote"
     mgr.current_runtime_uses_mmproj.assert_not_called()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -269,7 +269,7 @@ async def test_unavailable_timeout_rereprobe_succeeds_remote():
     assert client.ensure.await_count == 2
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -293,7 +293,7 @@ async def test_ensure_unparseable_200_body_reprobes_once(monkeypatch):
     assert result == "remote"
     assert client.ensure.await_count == 2
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -384,7 +384,7 @@ async def test_unavailable_timeout_twice_adopts_when_backend_now_serves(monkeypa
     # Adopt semantics: no restore (no daemon fresh_load confirmation).
     mgr.restore_current_context.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -405,7 +405,7 @@ async def test_unavailable_timeout_twice_adopts_when_load_confirms_late(monkeypa
     assert mgr.backend_serves_model.await_count == 2
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -434,7 +434,7 @@ async def test_timeout_poll_adopts_despite_drift_when_switch_to_other_model(monk
     assert result == "remote"
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -486,7 +486,7 @@ async def test_timeout_poll_adopts_same_model_vision_toggle_despite_drift(monkey
     assert result == "remote"
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -510,7 +510,7 @@ async def test_timeout_poll_adopts_same_model_context_hint_change_despite_drift(
     assert result == "remote"
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=8192
+        "m", enable_vision=False, context_hint=8192, fresh_load=False
     )
 
 
@@ -672,7 +672,7 @@ async def test_unavailable_connection_refused_then_daemon_rebounds_remote(monkey
     assert client.ensure.await_count == 3
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
     mgr.restore_current_context.assert_not_awaited()
 
@@ -769,7 +769,7 @@ async def test_unavailable_connection_refused_late_rebind_remote(monkeypatch):
     assert client.ensure.await_count == 5  # 2 probes + 3 poll attempts
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
     mgr.restore_current_context.assert_not_awaited()
 
@@ -861,7 +861,7 @@ async def test_refused_backend_down_ever_observed_rebinds_remote(monkeypatch):
     assert client.ensure.await_count == 4  # 2 probes + 2 poll attempts
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -1005,7 +1005,7 @@ async def test_unavailable_with_healthy_backend_adopts_state():
         "m", enable_vision=None, context_hint=None
     )
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
     fallback.assert_not_awaited()
     # Adopt never restores: there is no /ensure response to confirm freshness,
@@ -1030,7 +1030,7 @@ async def test_unavailable_vision_request_backend_with_mmproj_adopts():
     )
     assert result == "local-healthy"
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=None
+        "m", enable_vision=True, context_hint=None, fresh_load=False
     )
 
 
@@ -1073,7 +1073,7 @@ async def test_unavailable_adopt_vision_none_textonly_process_adopts():
     result = await crt.ensure_backend(model="m", local_fallback=AsyncMock())
     assert result == "local-healthy"
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -1181,7 +1181,7 @@ async def test_unavailable_param_delta_adopts_despite_stale_sig():
     mgr._config_drifted.assert_not_called()
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=True, context_hint=4096
+        "m", enable_vision=True, context_hint=4096, fresh_load=False
     )
 
 
@@ -1204,7 +1204,7 @@ async def test_unavailable_cross_model_adopts_despite_stale_sig():
     mgr._config_drifted.assert_not_called()
     fallback.assert_not_awaited()
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
@@ -1392,7 +1392,7 @@ async def test_remote_loaded_model_alias_does_not_mismatch():
     result = await crt.ensure_backend(model="m", local_fallback=AsyncMock())
     assert result == "remote"
     mgr.mark_loaded_by_caretaker.assert_called_once_with(
-        "m", enable_vision=False, context_hint=None
+        "m", enable_vision=False, context_hint=None, fresh_load=False
     )
 
 
