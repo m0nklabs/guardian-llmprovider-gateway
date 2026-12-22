@@ -1116,11 +1116,28 @@ async def admin_load(request: Request, client_id: str) -> Any:
                 generation=generation,
             )
     except ValueError as e:
+        # Client-input validation (model name, runtime_overrides contract):
+        # echoing it back is the documented 400 behaviour (API_REFERENCE.md).
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        # The exception text can name internal paths/backends (issue #176):
+        # log it with the requesting key and the route, and return a fixed,
+        # non-informative message plus a stable error code.
+        logger.exception(
+            "Admin model load failed for client=%s path=/admin/load model=%s: %s",
+            clean_log_value(str(client_id)),
+            clean_log_value(str(target or _model_manager.current_model)),
+            clean_log_value(str(e)),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "model_load_failed",
+                "reason": "load_error",
+                "message": "Model load failed; see the server log for the cause",
+            },
+        ) from e
     finally:
         _model_manager.active_requests = max(0, _model_manager.active_requests - 1)
         _model_manager.last_request_time = time.time()
     return {"status": "loaded", "model": _model_manager.current_model}
-

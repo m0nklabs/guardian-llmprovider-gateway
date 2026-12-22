@@ -26,12 +26,25 @@ _llama_server_url = None
 _SESSION_SLOTS_DIR = None  # injected via init()
 _SESSION_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.bin$")
 
+#: Fixed client-facing text for the session-slot failures (issue #176). The
+#: exception text and the upstream llama-server body can name filesystem paths
+#: and internal state, so both are logged server-side and never returned.
+_SESSION_SAVE_FAILED_MESSAGE = "Session save failed; see the server log for the cause"
+_SESSION_LOAD_FAILED_MESSAGE = "Session load failed; see the server log for the cause"
+_SESSION_LIST_FAILED_MESSAGE = "Session list failed; see the server log for the cause"
+
 
 def init(*, llama_server_url: str, session_slots_dir: Path) -> None:
     """Inject all dependencies. Called once at startup."""
     global _llama_server_url, _SESSION_SLOTS_DIR
     _llama_server_url = llama_server_url
     _SESSION_SLOTS_DIR = Path(session_slots_dir)
+
+
+def _request_path(request: Any) -> str:
+    """Best-effort request path for diagnostic log lines; never raises."""
+    url = getattr(request, "url", None)
+    return str(getattr(url, "path", "") or "")
 
 
 def sanitize_session_filename(raw: object) -> str:
@@ -75,6 +88,7 @@ def sanitize_session_filename(raw: object) -> str:
 async def save_session(request: Request, client_id: str) -> Any:
     """Save the current llama-server slot state to a session file."""
     logger.info("💾 Session SAVE request from %s", clean_log_value(client_id))
+    filename: str | None = None
     try:
         data = await request.json()
         filename = sanitize_session_filename(data.get("filename"))
@@ -86,20 +100,50 @@ async def save_session(request: Request, client_id: str) -> Any:
                 timeout=60.0
             )  
             if resp.status_code != 200:
-                logger.error(f"Llama save failed: {resp.text}")
-                raise HTTPException(status_code=resp.status_code, detail=f"Llama save failed: {resp.text}")
+                # The upstream body is not echoed to the client: it belongs to
+                # llama-server and can carry paths/internal detail (issue #176).
+                logger.error(
+                    "Llama save failed for client=%s path=%s filename=%s status=%s body=%s",
+                    clean_log_value(client_id),
+                    clean_log_value(_request_path(request)),
+                    clean_log_value(filename),
+                    resp.status_code,
+                    clean_log_value(resp.text, limit=500),
+                )
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail={
+                        "error": "session_save_failed",
+                        "reason": "backend_error",
+                        "message": _SESSION_SAVE_FAILED_MESSAGE,
+                    },
+                )
                 
             return resp.json()
     except HTTPException:
         # Let client-facing 4xx (e.g. filename-sanitization 400) propagate unchanged.
         raise
     except Exception as e:
-        logger.error(f"Save session failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(
+            "Save session failed for client=%s path=%s filename=%s: %s",
+            clean_log_value(client_id),
+            clean_log_value(_request_path(request)),
+            clean_log_value(filename or ""),
+            clean_log_value(str(e)),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "session_save_failed",
+                "reason": "internal_error",
+                "message": _SESSION_SAVE_FAILED_MESSAGE,
+            },
+        ) from e
 
 async def load_session(request: Request, client_id: str) -> Any:
     """Restore a llama-server slot state from a session file."""
     logger.info("📂 Session LOAD request from %s", clean_log_value(client_id))
+    filename: str | None = None
     try:
         data = await request.json()
         filename = sanitize_session_filename(data.get("filename"))
@@ -111,16 +155,45 @@ async def load_session(request: Request, client_id: str) -> Any:
                 timeout=60.0 # Loading takes time
             )
             if resp.status_code != 200:
-                logger.error(f"Llama load failed: {resp.text}")
-                raise HTTPException(status_code=resp.status_code, detail=f"Llama load failed: {resp.text}")
+                # Same rule as save: the upstream body stays in the server log
+                # and the client gets a fixed, non-informative message.
+                logger.error(
+                    "Llama load failed for client=%s path=%s filename=%s status=%s body=%s",
+                    clean_log_value(client_id),
+                    clean_log_value(_request_path(request)),
+                    clean_log_value(filename),
+                    resp.status_code,
+                    clean_log_value(resp.text, limit=500),
+                )
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail={
+                        "error": "session_load_failed",
+                        "reason": "backend_error",
+                        "message": _SESSION_LOAD_FAILED_MESSAGE,
+                    },
+                )
                 
             return resp.json()
     except HTTPException:
         # Let client-facing 4xx (e.g. filename-sanitization 400) propagate unchanged.
         raise
     except Exception as e:
-        logger.error(f"Load session failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(
+            "Load session failed for client=%s path=%s filename=%s: %s",
+            clean_log_value(client_id),
+            clean_log_value(_request_path(request)),
+            clean_log_value(filename or ""),
+            clean_log_value(str(e)),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "session_load_failed",
+                "reason": "internal_error",
+                "message": _SESSION_LOAD_FAILED_MESSAGE,
+            },
+        ) from e
 
 async def list_sessions(client_id: str) -> Any:
     """List available session files."""
@@ -133,5 +206,17 @@ async def list_sessions(client_id: str) -> Any:
         files = [f.stem for f in save_path.glob("*.bin")]
         return {"sessions": sorted(files)}
     except Exception as e:
-        logger.error(f"List sessions failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(
+            "List sessions failed for client=%s path=%s: %s",
+            clean_log_value(client_id),
+            clean_log_value(_SESSION_SLOTS_DIR),
+            clean_log_value(str(e)),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "session_list_failed",
+                "reason": "internal_error",
+                "message": _SESSION_LIST_FAILED_MESSAGE,
+            },
+        ) from e
