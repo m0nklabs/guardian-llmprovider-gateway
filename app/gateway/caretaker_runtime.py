@@ -745,6 +745,7 @@ async def _complete_remote(
             model,
             enable_vision=effective_vision,
             context_hint=context_hint,
+            fresh_load=(result.get("fresh_load") is True),
         )
         # The remote path no longer runs the local switch_model body, which
         # owned the context restore — mirror it so a fresh remote load
@@ -1522,6 +1523,7 @@ async def ensure_backend(
                 model,
                 enable_vision=effective_vision,
                 context_hint=context_hint,
+                fresh_load=False,
             )
             # NO restore on the adopt path: adoption only happens when the
             # daemon is UNREACHABLE, so there is no /ensure response to

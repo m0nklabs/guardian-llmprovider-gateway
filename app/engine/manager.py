@@ -40,6 +40,10 @@ MAX_CRASH_HISTORY = 50  # Keep last N crash records
 
 # llama.cpp multi-part GGUF convention: <name>-<part>-of-<total>.gguf
 _MODEL_SHARD_RE = re.compile(r"^(?P<prefix>.+)-(?P<part>\d+)-of-(?P<total>\d+)\.gguf$")
+# Upper bound for a multi-part model: a filename claiming more parts than
+# this is refused (no fingerprint / cannot verify) rather than expanding a
+# huge path list from user-controlled naming.
+MAX_MODEL_SHARDS = 64
 
 # Crash provenance vocabulary.  A crash record answers two separate questions:
 # WHERE Guardian learned about the death (``origin``) and WHY the process
@@ -1039,6 +1043,7 @@ class ModelManager:
         context_hint: int | None = None,
         *,
         llama_launch: bool = True,
+        fresh_load: bool = True,
     ) -> None:
         """F5: the caretaker daemon confirmed (``POST /ensure`` 200) that
         ``model_name`` is loaded and healthy on the backend.
@@ -1058,6 +1063,12 @@ class ModelManager:
         launch signature is computed or persisted.  The caller resolves the
         engine and owns that dispatch; this flag keeps the manager free of
         engine-name knowledge.
+
+        ``fresh_load`` is the daemon's explicit freshness signal for a
+        llama-server model (``/ensure`` ``fresh_load: true``).  Only a fresh
+        launch captures the loaded model-file fingerprint; a repeat ensure,
+        already-active response or adopt path (``fresh_load`` false) clears
+        it so no sidecar is written from unverified on-disk files.
         """
         self._refresh_model_registry()
         # Accept client-facing aliases the way the hotpath resolves them
@@ -1090,7 +1101,15 @@ class ModelManager:
             )
             if launch_sig is not None:
                 self._write_persisted_signature(launch_sig)
-            self._capture_loaded_model_fingerprint(model_name)
+            if fresh_load:
+                self._capture_loaded_model_fingerprint(model_name)
+            else:
+                self._loaded_model_fingerprint = None
+                logger.info(
+                    "F5: '%s' confirmed loaded without a fresh launch — no "
+                    "loaded model fingerprint captured",
+                    clean_log_value(model_name),
+                )
         else:
             self._loaded_model_fingerprint = None
             logger.info(
@@ -1555,7 +1574,7 @@ class ModelManager:
         return ModelManager._contained_slots_path(f"{filename}.meta.json.tmp")
 
     @staticmethod
-    def _expand_model_shards(path: Path) -> list[Path]:
+    def _expand_model_shards(path: Path) -> list[Path] | None:
         """Return ``path`` plus its sibling multi-part GGUF shards.
 
         llama.cpp names multi-part weights ``<name>-<part>-of-<total>.gguf``
@@ -1564,6 +1583,11 @@ class ModelManager:
         paths for every part are derived from the naming convention even
         when a part is missing or unstat-able, so a missing shard is an
         incomplete identity rather than silently absent from the set.
+
+        Returns ``None`` when the parsed total is outside
+        ``1..MAX_MODEL_SHARDS`` (64): an absurd total is refused instead of
+        expanding a huge path list, and the caller treats the model identity
+        as incomplete.
         """
         match = _MODEL_SHARD_RE.match(path.name)
         if not match:
@@ -1574,8 +1598,15 @@ class ModelManager:
             total_parts = int(total)
         except ValueError:
             return [path]
-        if total_parts <= 0:
-            return [path]
+        if total_parts <= 0 or total_parts > MAX_MODEL_SHARDS:
+            logger.warning(
+                "Refusing model shard expansion for %s: total %s is outside "
+                "1..%d",
+                clean_log_value(path.name),
+                clean_log_value(total),
+                MAX_MODEL_SHARDS,
+            )
+            return None
         part_width = len(match.group("part"))
         shards = [path]
         for part in range(1, total_parts + 1):
@@ -1584,8 +1615,9 @@ class ModelManager:
                 shards.append(shard)
         return shards
 
-    def _model_state_files(self, model_name: str) -> list[Path]:
-        """Every on-disk file that shapes a model's sequence-state layout."""
+    def _model_state_files(self, model_name: str) -> list[Path] | None:
+        """Every file that shapes a model's sequence-state layout, or None
+        when a shard expansion is refused (incomplete identity)."""
         config = self.models.get(model_name) or {}
         candidates: list[str] = []
 
@@ -1610,7 +1642,10 @@ class ModelManager:
         files: dict[str, Path] = {}
         for candidate in candidates:
             path = Path(candidate).expanduser().resolve()
-            for shard in self._expand_model_shards(path):
+            expanded = self._expand_model_shards(path)
+            if expanded is None:
+                return None
+            for shard in expanded:
                 files.setdefault(str(shard), shard)
         return [files[key] for key in sorted(files)]
 

@@ -25,9 +25,11 @@ These tests pin the guard in ``ModelManager._save_context`` /
    activated, not a fresh disk hash at save time; without a captured loaded
    fingerprint no sidecar is written (leaving the state sidecar-less).
 8. only an actual launch captures a loaded fingerprint; startup_check and
-   startup adoption of an already-running backend leave it unset.
+   startup adoption of an already-running backend leave it unset, and a
+   caretaker ensure only captures on fresh_load=true.
 9. a partial model-file identity (any configured shard unstat-able) is
    treated as no identity, never as a hash of the remaining files.
+10. a shard total beyond MAX_MODEL_SHARDS is refused (no fingerprint).
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -45,6 +47,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.gateway import caretaker_runtime as crt
 from tests.conftest import SAMPLE_MODELS_YAML
 from tests.unit.test_manager import _make_manager
 
@@ -110,6 +113,21 @@ class _FakeLlamaClient:
             self.restore_filenames.append(filename)
             return SimpleNamespace(status_code=self.restore_status)
         raise AssertionError(f"unexpected llama-server POST {url}")
+
+
+class _StubCaretakerClient:
+    supports_fresh_load = True
+
+    def __init__(self, fresh_load: bool):
+        self._result = {
+            "ok": True,
+            "loaded_model": MODEL,
+            "vision_enabled": False,
+            "fresh_load": fresh_load,
+        }
+
+    async def ensure(self, model, **kwargs):
+        return self._result
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, client: _FakeLlamaClient) -> None:
@@ -326,6 +344,154 @@ def test_switch_model_captures_loaded_fingerprint_on_launch(
         "fingerprint": fp,
         "files": files,
     }
+
+
+def test_load_captures_loaded_fingerprint_on_launch(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The local load() launch captures the loaded model fingerprint."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=False)
+    assert mgr._loaded_model_fingerprint is None
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+
+    with (
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+    ):
+        asyncio.run(mgr.load(MODEL))
+
+    fp, files = mgr._model_files_fingerprint(MODEL)
+    assert fp is not None
+    assert mgr._loaded_model_fingerprint == {
+        "model": MODEL,
+        "fingerprint": fp,
+        "files": files,
+    }
+
+
+def test_mark_loaded_by_caretaker_fresh_load_true_captures(
+    tmp_path: Path, slots_dir: Path
+):
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+
+    mgr.mark_loaded_by_caretaker(
+        MODEL, enable_vision=False, llama_launch=True, fresh_load=True
+    )
+
+    fp, files = mgr._model_files_fingerprint(MODEL)
+    assert fp is not None
+    assert mgr._loaded_model_fingerprint == {
+        "model": MODEL,
+        "fingerprint": fp,
+        "files": files,
+    }
+
+
+def test_mark_loaded_by_caretaker_fresh_load_false_clears_and_skips_restore(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=True)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    assert mgr._loaded_model_fingerprint is not None
+
+    mgr.mark_loaded_by_caretaker(
+        MODEL, enable_vision=False, llama_launch=True, fresh_load=False
+    )
+    assert mgr._loaded_model_fingerprint is None
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+def test_mark_loaded_by_caretaker_non_llama_clears_capture(
+    tmp_path: Path, slots_dir: Path
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr, capture=True)
+    assert mgr._loaded_model_fingerprint is not None
+
+    mgr.mark_loaded_by_caretaker(MODEL, enable_vision=False, llama_launch=False)
+
+    assert mgr._loaded_model_fingerprint is None
+
+
+@pytest.mark.parametrize("fresh_load", [False, True])
+def test_caretaker_ensure_fresh_load_controls_loaded_fingerprint(
+    tmp_path: Path,
+    slots_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+    fresh_load: bool,
+):
+    """The /ensure response's fresh_load flag gates the fingerprint capture."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/GLM-4.7-Flash.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+
+    crt.init(model_manager=mgr, caretaker_client=_StubCaretakerClient(fresh_load))
+    try:
+        result = asyncio.run(
+            crt.ensure_backend(
+                model=MODEL, local_fallback=AsyncMock(), pre_switch_save=False
+            )
+        )
+    finally:
+        crt.init(model_manager=None, caretaker_client=None)
+        crt._ever_reached_caretaker = False
+    assert result == "remote"
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
+    if fresh_load:
+        fp, files = mgr._model_files_fingerprint(MODEL)
+        assert mgr._loaded_model_fingerprint == {
+            "model": MODEL,
+            "fingerprint": fp,
+            "files": files,
+        }
+        assert meta_path.exists()
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["fingerprint"] == fp
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+        assert client.restore_filenames == [f"auto_save_{MODEL}"]
+    else:
+        assert mgr._loaded_model_fingerprint is None
+        assert not meta_path.exists()
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+        assert client.restore_filenames == []
+        assert "no metadata for saved state" in caplog.text
 
 
 def test_startup_check_does_not_capture_running_backend_fingerprint(
@@ -653,6 +819,24 @@ def test_partial_unstatable_shard_with_sidecar_skips_restore(
         asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == []
     assert "model files cannot be verified" in caplog.text
+
+
+def test_huge_shard_total_is_refused(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """An absurd -of- total is refused instead of expanding a huge path list."""
+    mgr = _make_manager(tmp_path)
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    huge = model_dir / "Model-00001-of-999999999.gguf"
+    huge.write_bytes(b"shard")
+    mgr.models[MODEL]["path"] = str(huge)
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        assert mgr._model_files_fingerprint(MODEL) == (None, [])
+    assert "Refusing model shard expansion" in caplog.text
+    mgr._capture_loaded_model_fingerprint(MODEL)
+    assert mgr._loaded_model_fingerprint is None
 
 
 def test_sidecar_with_unverifiable_model_files_is_skipped(
