@@ -1067,11 +1067,13 @@ class ModelManager:
 
         ``fresh_load`` is the daemon's explicit freshness signal for a
         llama-server model (``/ensure`` ``fresh_load: true``).  Only a fresh
-        launch captures the loaded model-file fingerprint; a repeat ensure,
-        already-active response or adopt path (``fresh_load`` false) clears
-        it so no sidecar is written from unverified on-disk files.  The
-        default is False so a caller that does not know whether this was a
-        fresh launch takes the safe path (no capture).
+        launch captures the loaded model-file fingerprint.  A repeat ensure,
+        already-active response or adopt path (``fresh_load`` false) never
+        captures current on-disk files: it retains a capture already taken
+        at an actual launch of the SAME model, and clears one belonging to a
+        different model (or a missing capture).  The default is False so a
+        caller that does not know whether this was a fresh launch takes the
+        safe path (no new capture).
         """
         self._refresh_model_registry()
         # Accept client-facing aliases the way the hotpath resolves them
@@ -1107,12 +1109,24 @@ class ModelManager:
             if fresh_load:
                 self._capture_loaded_model_fingerprint(model_name)
             else:
-                self._loaded_model_fingerprint = None
-                logger.info(
-                    "F5: '%s' confirmed loaded without a fresh launch — no "
-                    "loaded model fingerprint captured",
-                    clean_log_value(model_name),
-                )
+                loaded = self._loaded_model_fingerprint
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("model") == model_name
+                ):
+                    logger.info(
+                        "F5: '%s' confirmed loaded without a fresh launch — "
+                        "retaining the loaded model fingerprint captured at "
+                        "launch",
+                        clean_log_value(model_name),
+                    )
+                else:
+                    self._loaded_model_fingerprint = None
+                    logger.info(
+                        "F5: '%s' confirmed loaded without a fresh launch and "
+                        "no matching loaded model fingerprint — no capture",
+                        clean_log_value(model_name),
+                    )
         else:
             self._loaded_model_fingerprint = None
             logger.info(
@@ -1515,11 +1529,13 @@ class ModelManager:
     # The guard only ever skips a restore.  A missing state file skips the
     # restore request entirely (info log, no exception).  Identity requires
     # the sidecar: an auto_save_* state whose model fingerprint is absent or
-    # does not match the current model files is skipped.  A model whose
-    # files are not on disk cannot be verified: a recorded sidecar still
-    # skips (do not restore past a recorded identity), while without one the
-    # short-circuit stays non-blocking; an HTTP restore failure still raises
-    # and callers tolerate it.
+    # does not match the current model files is skipped.  When the model
+    # configuration names model files but any of them is missing/unstat-able,
+    # the identity cannot be verified and the restore is skipped (even
+    # without a sidecar); when no model files are configured at all, a
+    # recorded sidecar still skips (do not restore past a recorded identity)
+    # and without one the short-circuit stays non-blocking.  An HTTP restore
+    # failure still raises and callers tolerate it.
 
     @staticmethod
     def _auto_save_model_name(filename: str) -> str | None:
@@ -1652,6 +1668,40 @@ class ModelManager:
                 files.setdefault(str(shard), shard)
         return [files[key] for key in sorted(files)]
 
+    def _model_files_identity(
+        self, model_name: str
+    ) -> tuple[str | None, list[dict[str, Any]], bool]:
+        """Return ``(fingerprint, entries, has_configured_files)``.
+
+        ``has_configured_files`` distinguishes "the model config names no
+        model files at all" (False) from "the config names files but the
+        identity cannot be verified" (True: a configured file is missing or
+        unstat-able, or a shard expansion was refused).  A partial hash would
+        let a replaced unstat-able shard look unchanged, so incomplete
+        identity is never hashed.
+        """
+        files = self._model_state_files(model_name)
+        if files is None:
+            return None, [], True
+        if not files:
+            return None, [], False
+        entries: list[dict[str, Any]] = []
+        for path in files:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                return None, [], True
+            entries.append(
+                {
+                    "path": str(path),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+            )
+        entries.sort(key=lambda entry: entry["path"])
+        encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), entries, True
+
     def _model_files_fingerprint(
         self, model_name: str
     ) -> tuple[str | None, list[dict[str, Any]]]:
@@ -1662,25 +1712,8 @@ class ModelManager:
         unstat-able shard look unchanged, so incomplete identity is never
         hashed.
         """
-        files = self._model_state_files(model_name)
-        if not files:
-            return None, []
-        entries: list[dict[str, Any]] = []
-        for path in files:
-            try:
-                stat = os.stat(path)
-            except OSError:
-                return None, []
-            entries.append(
-                {
-                    "path": str(path),
-                    "size": stat.st_size,
-                    "mtime_ns": stat.st_mtime_ns,
-                }
-            )
-        entries.sort(key=lambda entry: entry["path"])
-        encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), entries
+        fingerprint, entries, _ = self._model_files_identity(model_name)
+        return fingerprint, entries
 
     def _capture_loaded_model_fingerprint(self, model_name: str) -> None:
         """Snapshot the model files as llama-server loaded them (issue #223).
@@ -1689,9 +1722,11 @@ class ModelManager:
         and ``mark_loaded_by_caretaker`` when ``fresh_load=True`` (caretaker
         ``/ensure`` confirmed a llama launch).  It is NOT called by
         ``startup_check``, its adopt branch, or a non-fresh caretaker
-        confirmation — those clear ``_loaded_model_fingerprint`` instead, so
-        an already-running backend cannot be fingerprinted from on-disk files
-        that may have changed since it loaded.
+        confirmation: startup observation clears ``_loaded_model_fingerprint``;
+        a non-fresh confirmation retains an existing capture for the same
+        model and clears one for a different model.  An already-running
+        backend cannot be fingerprinted from on-disk files that may have
+        changed since it loaded.
 
         ``_write_auto_save_meta`` records this snapshot instead of re-hashing
         the disk at save time: a shard replaced while the server runs would
@@ -1800,14 +1835,24 @@ class ModelManager:
         meta_path = self._auto_save_meta_path(filename)
         if meta_path is None:
             return True, "unsafe slot filename"
-        current_fingerprint, _ = self._model_files_fingerprint(model_name)
+        current_fingerprint, _, has_configured_files = self._model_files_identity(
+            model_name
+        )
         if current_fingerprint is None:
-            # Model files are not stat-able (model token missing from the
-            # registry, relative path, permission or mount difference).  A
+            if has_configured_files:
+                # The config names model files, but one is absent/unstat-able
+                # (or a shard expansion was refused): the identity cannot be
+                # verified, so skip the restore regardless of a sidecar.
+                logger.warning(
+                    "Configured model file missing for %s; skipping restore",
+                    clean_log_value(filename),
+                )
+                return True, "configured model file missing"
+            # No model files are configured at all (e.g. an engine-only
+            # entry): keep the deliberate non-blocking short-circuit.  A
             # recorded sidecar still proves an identity existed and may no
-            # longer match, so skip rather than restore past it.  Without a
-            # sidecar there is nothing to compare: stay non-blocking and let
-            # llama-server decide.
+            # longer match, so skip rather than restore past it; without one,
+            # let llama-server decide.
             try:
                 meta_path.stat()
             except FileNotFoundError:
