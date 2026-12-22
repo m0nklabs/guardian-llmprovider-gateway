@@ -1397,7 +1397,7 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
                     "/admin/unload failed for client=%s path=/admin/unload: caretaker "
                     "unavailable and local state says unloaded; cannot confirm VRAM freed: %s",
                     clean_log_value(str(client_id)),
-                    e,
+                    clean_log_value(str(e)),
                 )
                 raise HTTPException(
                     status_code=503,
@@ -1406,7 +1406,7 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
             logger.warning(
                 "/admin/unload caretaker unavailable for client=%s; falling back to local unload: %s",
                 clean_log_value(str(client_id)),
-                e,
+                clean_log_value(str(e)),
             )
             try:
                 await model_manager.unload()
@@ -1416,7 +1416,7 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
                 logger.exception(
                     "/admin/unload local fallback unload failed for client=%s path=/admin/unload: %s",
                     clean_log_value(str(client_id)),
-                    exc,
+                    clean_log_value(str(exc)),
                 )
                 raise HTTPException(
                     status_code=503,
@@ -1426,7 +1426,7 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
             logger.error(
                 "/admin/unload failed for client=%s path=/admin/unload: caretaker call failed: %s",
                 clean_log_value(str(client_id)),
-                e,
+                clean_log_value(str(e)),
             )
             raise HTTPException(
                 status_code=503,
@@ -1440,7 +1440,7 @@ async def admin_unload(client_id: str = Depends(verify_api_key)):
         logger.error(
             "/admin/unload failed for client=%s path=/admin/unload: caretaker call failed: %s",
             clean_log_value(str(client_id)),
-            e,
+            clean_log_value(str(e)),
         )
         raise HTTPException(
             status_code=503,

@@ -417,6 +417,56 @@ def test_admin_unload_caretaker_refusal_is_logged_not_returned(
     assert manager.local_unload_calls == 0
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    ["stale_true", "fallback_failure", "rollback_refused", "caretaker_refusal"],
+)
+def test_admin_unload_newline_exception_does_not_forge_log_lines(
+    client, monkeypatch, caplog, scenario
+):
+    """Review 5012543615: every /admin/unload log call sanitises the cause.
+
+    A caretaker body (HTML/pretty JSON) can contain newlines. Interpolating the
+    raw exception into a log record would split the entry and let a crafted
+    message forge extra log lines, so all five calls wrap ``str(exc)`` with
+    ``clean_log_value``. Each branch is exercised with a newline-containing
+    cause and every emitted Guardian record must stay on one line.
+    """
+    marker = f"marker-unload-newline-{scenario}"
+    forged = f"FORGED-LOG-LINE-{scenario}"
+    message = f"{marker}\n{forged}\r\nsecond"
+
+    if scenario == "stale_true":
+        manager = _FakeManager(is_unloaded=True)
+        caretaker = _UnavailableCaretaker(status_unloaded=False, marker=message)
+    elif scenario == "fallback_failure":
+        manager = _FakeManager(is_unloaded=False, unload_error=OSError(message))
+        caretaker = _UnavailableCaretaker(status_unloaded=False, marker=message)
+    elif scenario == "rollback_refused":
+        manager = _FakeManager(is_unloaded=False, rollback_ok=False)
+        caretaker = _UnavailableCaretaker(status_unloaded=False, marker=message)
+    else:
+        manager = _FakeManager(is_unloaded=False)
+        caretaker = _FailingCaretaker(message)
+
+    monkeypatch.setattr(server, "model_manager", manager)
+    monkeypatch.setattr(server, "caretaker_client", caretaker)
+
+    with caplog.at_level(logging.WARNING, logger="Guardian"):
+        response = client.post("/admin/unload")
+
+    assert response.status_code == 503
+    assert marker not in response.text
+    records = [record for record in caplog.records if record.name.startswith("Guardian")]
+    assert records, "the failure must be logged"
+    for record in records:
+        rendered = record.getMessage()
+        assert "\n" not in rendered
+        assert "\r" not in rendered
+    assert any(marker in record.getMessage() for record in records)
+    assert any(forged in record.getMessage() for record in records)
+
+
 # ── Model discovery 404 paths: GET /v1/models/{id}, POST /api/show ─────
 
 
