@@ -11,8 +11,10 @@ These tests pin the guard in ``ModelManager._save_context`` /
 2. a fresh state (fingerprint matches) IS restored as before;
 3. the remote-ensure recovery path (``restore_current_context``) is guarded
    the same way;
-4. a missing sidecar falls back to the saved state file's mtime, and a missing
-   state file keeps the pre-existing restore-and-tolerate behaviour.
+4. identity requires the sidecar: a sidecar-less state (or one with a
+   null/missing fingerprint) is skipped, while a missing state file keeps the
+   pre-existing restore-and-tolerate behaviour, and model files that cannot
+   be stat-ed stay non-blocking.
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -21,6 +23,7 @@ Every test uses a tmp slots directory and a fake HTTP client; the live
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -238,10 +241,10 @@ def test_switch_model_skips_restore_of_stale_target_state(
     assert "stale slot state" in caplog.text
 
 
-def test_mtime_fallback_skips_state_older_than_model_without_sidecar(
+def test_sidecar_less_state_older_than_model_is_skipped(
     tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ):
-    """A pre-existing auto_save_* file has no sidecar; its mtime decides."""
+    """A pre-existing auto_save_* file without a sidecar has no identity."""
     mgr = _make_manager(tmp_path)
     _, shard2 = _attach_shards(tmp_path, mgr)
     state_path = slots_dir / f"auto_save_{MODEL}"
@@ -257,12 +260,14 @@ def test_mtime_fallback_skips_state_older_than_model_without_sidecar(
         asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
 
     assert client.restore_filenames == []
-    assert "a model file is newer than the saved state" in caplog.text
+    assert "no metadata for saved state" in caplog.text
 
 
-def test_mtime_fallback_allows_state_not_older_than_model_without_sidecar(
-    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+def test_sidecar_less_state_newer_than_model_is_still_skipped(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ):
+    """mtime is not identity: a sidecar-less state is skipped even when its
+    mtime is newer than the model files (e.g. a preserved-timestamp rollback)."""
     mgr = _make_manager(tmp_path)
     _attach_shards(tmp_path, mgr)
     state_path = slots_dir / f"auto_save_{MODEL}"
@@ -271,8 +276,58 @@ def test_mtime_fallback_allows_state_not_older_than_model_without_sidecar(
 
     client = _FakeLlamaClient(slots_dir)
     _wire(monkeypatch, client)
-    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
 
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+def test_null_fingerprint_sidecar_is_not_treated_as_fresh(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A sidecar without a fingerprint carries no identity and must not count
+    as fresh, even when the state file exists."""
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    state_path = slots_dir / f"auto_save_{MODEL}"
+    state_path.write_bytes(b"saved-slot-state")
+    (slots_dir / f"auto_save_{MODEL}.meta.json").write_text(
+        json.dumps({"version": 1, "model": MODEL, "fingerprint": None}),
+        encoding="utf-8",
+    )
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+
+    assert client.restore_filenames == []
+    assert "saved state has no fingerprint" in caplog.text
+
+
+def test_save_without_stattable_model_files_writes_no_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """No fingerprint can be built: no sidecar is written (and a stale one is
+    removed), while a restore with unverifiable model files stays non-blocking."""
+    mgr = _make_manager(tmp_path)
+    # _make_manager's GLM path points at /models/... which does not exist.
+    assert not Path(mgr.models[MODEL]["path"]).exists()
+    meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
+    meta_path.write_text('{"version": 1, "fingerprint": "old"}', encoding="utf-8")
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not meta_path.exists()
+    assert "Auto-save state metadata not written" in caplog.text
+
+    # current_fingerprint is None -> stay non-blocking, let llama-server decide.
+    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
 
 

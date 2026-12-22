@@ -1440,10 +1440,12 @@ class ModelManager:
     # the stale file stays on disk (non-destructive) and the next save
     # refreshes both it and the sidecar.
     #
-    # The guard only ever skips a restore.  A missing sidecar falls back to
-    # comparing the state file's mtime with the current model files, and a
-    # missing state file keeps the pre-existing "attempt restore and tolerate
-    # failure" path (callers already catch the restore error).
+    # The guard only ever skips a restore.  Identity requires the sidecar: an
+    # auto_save_* state whose model fingerprint is absent or does not match
+    # the current model files is skipped.  A missing state file keeps the
+    # pre-existing "attempt restore and tolerate failure" path (callers
+    # already catch the restore error), and a model whose files are not on
+    # disk cannot be verified, so that short-circuit stays non-blocking.
 
     @staticmethod
     def _auto_save_model_name(filename: str) -> str | None:
@@ -1545,6 +1547,25 @@ class ModelManager:
             return
         fingerprint, files = self._model_files_fingerprint(model_name)
         meta_path = Path(LLAMA_SLOTS_DIR) / f"{filename}.meta.json"
+        if fingerprint is None:
+            # Never write a null fingerprint: it would make the state look
+            # authoritative without any identity to compare.  Drop any
+            # pre-existing sidecar so the next restore safe-skips instead.
+            logger.warning(
+                "Auto-save state metadata not written for %s: model files "
+                "not found; restore identity cannot be verified until a "
+                "save records the model identity",
+                clean_log_value(filename),
+            )
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove stale auto-save state metadata for %s: %s",
+                    clean_log_value(filename),
+                    clean_log_value(exc),
+                )
+            return
         meta = {
             "version": 1,
             "model": model_name,
@@ -1573,43 +1594,40 @@ class ModelManager:
         model_name = self._auto_save_model_name(filename)
         if model_name is None:
             return False, ""
-        current_fingerprint, current_files = self._model_files_fingerprint(model_name)
+        state_path = Path(LLAMA_SLOTS_DIR) / filename
+        if not state_path.exists():
+            # Nothing saved: keep the pre-existing attempt-restore-and-
+            # tolerate-failure path (callers catch the restore error).
+            return False, ""
+        current_fingerprint, _ = self._model_files_fingerprint(model_name)
+        if current_fingerprint is None:
+            # Model files are not stat-able (unmounted / test fixture), so
+            # identity cannot be verified; stay non-blocking and let
+            # llama-server decide.
+            return False, ""
         meta_path = Path(LLAMA_SLOTS_DIR) / f"{filename}.meta.json"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            meta = None
+            return True, "no metadata for saved state"
         except (OSError, ValueError) as exc:
             logger.warning(
                 "Ignoring unreadable auto-save state metadata for %s: %s",
                 clean_log_value(filename),
                 clean_log_value(exc),
             )
-            meta = None
-        if isinstance(meta, dict):
-            if meta.get("model") not in (None, model_name):
-                return True, "saved state metadata belongs to a different model"
-            recorded = meta.get("fingerprint")
-            if not recorded or current_fingerprint is None:
-                # Nothing to compare (model files not on disk): stay
-                # non-blocking and let llama-server decide.
-                return False, ""
-            if recorded != current_fingerprint:
-                return True, "model files changed since the state was saved"
-            return False, ""
-        # No usable sidecar: a model file newer than the saved state means
-        # the state predates a model/shard replacement.  A missing state file
-        # keeps the pre-existing restore-and-tolerate path.
-        state_path = Path(LLAMA_SLOTS_DIR) / filename
-        try:
-            state_mtime_ns = state_path.stat().st_mtime_ns
-        except OSError:
-            return False, ""
-        if not current_files:
-            return False, ""
-        newest_model_file = max(entry["mtime_ns"] for entry in current_files)
-        if state_mtime_ns < newest_model_file:
-            return True, "a model file is newer than the saved state"
+            return True, "saved state metadata is unreadable"
+        if not isinstance(meta, dict):
+            return True, "no metadata for saved state"
+        if meta.get("model") not in (None, model_name):
+            return True, "saved state metadata belongs to a different model"
+        recorded = meta.get("fingerprint")
+        if not recorded:
+            # A sidecar without a fingerprint carries no identity; never
+            # treat it as fresh.
+            return True, "saved state has no fingerprint"
+        if recorded != current_fingerprint:
+            return True, "model files changed since the state was saved"
         return False, ""
 
     def _build_args_string(self, config: dict[str, Any]) -> tuple[str, dict[str, str]]:
