@@ -1423,13 +1423,25 @@ class ModelManager:
                 clean_log_value(filename),
             )
             return
-        if not state_path.exists():
+        try:
+            state_path.stat()
+        except FileNotFoundError:
             # No saved state (cold start, or the operator removed a stale
             # file): never send a restore request that llama-server could
             # turn into a cancelled task.
             logger.info(
                 "No auto-save slot state found for %s; starting fresh",
                 clean_log_value(filename),
+            )
+            return
+        except OSError as exc:
+            # Permission/IO error checking the state (Path.exists() hides
+            # EACCES as False on Python 3.14): skip without sending a
+            # restore request or raising.
+            logger.warning(
+                "Cannot check auto-save slot state %s (%s); skipping restore",
+                clean_log_value(filename),
+                clean_log_value(exc),
             )
             return
         stale, reason = self._auto_save_is_stale(filename)
@@ -1674,9 +1686,18 @@ class ModelManager:
         state_path = self._auto_save_state_path(filename)
         if state_path is None:
             return True, "unsafe slot filename"
-        if not state_path.exists():
+        try:
+            state_path.stat()
+        except FileNotFoundError:
             # Nothing saved: no restore request should be sent at all.
             return True, "no saved state"
+        except OSError as exc:
+            logger.warning(
+                "Cannot check auto-save slot state %s (%s); skipping restore",
+                clean_log_value(filename),
+                clean_log_value(exc),
+            )
+            return True, "saved state cannot be checked"
         meta_path = self._auto_save_meta_path(filename)
         if meta_path is None:
             return True, "unsafe slot filename"
@@ -1688,9 +1709,19 @@ class ModelManager:
             # longer match, so skip rather than restore past it.  Without a
             # sidecar there is nothing to compare: stay non-blocking and let
             # llama-server decide.
-            if meta_path.exists():
-                return True, "model files cannot be verified"
-            return False, ""
+            try:
+                meta_path.stat()
+            except FileNotFoundError:
+                return False, ""
+            except OSError as exc:
+                logger.warning(
+                    "Cannot check auto-save state metadata for %s (%s); "
+                    "skipping restore",
+                    clean_log_value(filename),
+                    clean_log_value(exc),
+                )
+                return True, "saved state metadata cannot be checked"
+            return True, "model files cannot be verified"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except FileNotFoundError:

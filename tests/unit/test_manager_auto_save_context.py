@@ -19,6 +19,8 @@ These tests pin the guard in ``ModelManager._save_context`` /
 5. unsafe slot names (empty, dot segments, separators, NUL/control chars,
    or a symlink escaping the slots directory) never build a filesystem path,
    never read the sidecar and never POST save/restore.
+6. permission/IO errors while checking the state or reading the sidecar skip
+   the restore (warning, no POST, no exception).
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -243,6 +245,86 @@ def test_switch_model_skips_restore_of_stale_target_state(
 
     assert client.restore_filenames == []
     assert "stale slot state" in caplog.text
+
+
+def test_switch_model_restores_fresh_target_state(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Mirror of the stale-target case: a matching fingerprint IS restored."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, TARGET)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    # Save a fresh state for the target model; no model file changes after.
+    mgr.current_model = TARGET
+    asyncio.run(mgr._save_context(f"auto_save_{TARGET}"))
+    mgr.current_model = MODEL
+
+    with (
+        patch.object(mgr, "_save_context", new_callable=AsyncMock),
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, return_value=True),
+    ):
+        asyncio.run(mgr.switch_model(TARGET, client_id="admin", force=True))
+
+    assert client.restore_filenames == [f"auto_save_{TARGET}"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses mode bits")
+def test_unreadable_slots_dir_skips_restore_with_warning(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    (slots_dir / f"auto_save_{MODEL}").write_bytes(b"saved-slot-state")
+    (slots_dir / f"auto_save_{MODEL}.meta.json").write_text(
+        json.dumps({"version": 1, "model": MODEL, "fingerprint": "x"}),
+        encoding="utf-8",
+    )
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    os.chmod(slots_dir, 0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    finally:
+        os.chmod(slots_dir, 0o700)
+
+    assert client.restore_filenames == []
+    assert "Cannot check auto-save slot state" in caplog.text
+    assert "skipping restore" in caplog.text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses mode bits")
+def test_unreadable_sidecar_skips_restore_with_warning(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
+    assert meta_path.exists()
+
+    os.chmod(meta_path, 0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    finally:
+        os.chmod(meta_path, 0o600)
+
+    assert client.restore_filenames == []
+    assert "saved state metadata is unreadable" in caplog.text
 
 
 def test_sidecar_less_state_older_than_model_is_skipped(
