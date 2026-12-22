@@ -238,6 +238,24 @@ def test_cli_rejects_empty_allowed_models_without_writing(store):
     assert not store.exists()
 
 
+def test_cli_malformed_metadata_json_is_fatal_and_writes_nothing(store, capsys):
+    with pytest.raises(SystemExit) as exc:
+        gk.main(
+            [
+                "my-app",
+                '{"allowed_models": ["openrouter/z-ai/glm-5.3-flash"],}',
+                "--prefix",
+                "my-app",
+            ]
+        )
+
+    assert exc.value.code != 0
+    assert not store.exists()
+    captured = capsys.readouterr()
+    assert "metadata_json is not valid JSON" in captured.err
+    assert "Generated successfully" not in captured.out
+
+
 # ── --list: effective restriction and misplaced-metadata audit ─────────
 
 
@@ -284,9 +302,12 @@ def test_list_shows_effective_restriction_and_flags_misplaced_metadata(store, ca
     assert ALLOWED[0] not in misplaced_line.split("  [")[0]
     assert "WARNING: 1 key(s)" in out
     assert "metadata.allowed_models" in out
+    assert "Move allowed_models to the key entry's top level to enforce it." in out
+    assert "metadata copy is ignored and should be deleted" not in out
 
 
-def test_list_effective_column_mirrors_auth_normalization(store, capsys):
+@pytest.mark.asyncio
+async def test_list_effective_column_mirrors_auth_normalization(store, capsys):
     store.write_text(
         yaml.safe_dump(
             {
@@ -302,8 +323,41 @@ def test_list_effective_column_mirrors_auth_normalization(store, capsys):
         )
     )
 
+    token = "norm_aaaa"
+    request, creds = _request_with_key(token)
+    assert await auth_mod.verify_api_key(request, creds) == "norm"
+    ctx = auth_mod.get_request_auth_context(request)
+    assert ctx["allowed_models"] == [ALLOWED[0]]
+
     gk.list_keys()
     out = capsys.readouterr().out
     line = next(row for row in out.splitlines() if row.startswith("norm"))
+    assert line.endswith(", ".join(ctx["allowed_models"]))
     assert line.count(ALLOWED[0]) == 1
     assert "unrestricted" not in line
+
+
+def test_list_guidance_depends_on_whether_restriction_is_enforced(store, capsys):
+    store.write_text(
+        yaml.safe_dump(
+            {
+                "both_dddd": {
+                    "name": "both",
+                    "created_at": 1.0,
+                    "metadata": {"allowed_models": ALLOWED},
+                    "cloud_gateway_access": True,
+                    "allowed_models": [ALLOWED[0]],
+                }
+            },
+            sort_keys=False,
+        )
+    )
+
+    gk.list_keys()
+    out = capsys.readouterr().out
+    line = next(row for row in out.splitlines() if row.startswith("both"))
+    assert ALLOWED[0] in line
+    assert "metadata.allowed_models ignored" in line
+    assert "effective in auth:" in out and ALLOWED[0] in out
+    assert "metadata copy is ignored and should be deleted" in out
+    assert "Move allowed_models to the key entry's top level to enforce it." not in out

@@ -21,6 +21,8 @@ under ``metadata`` leaves the key unrestricted. This generator therefore:
   top level, keeping every other field under ``metadata``;
 * validates the list (strings, stripped, blank entries dropped, deduped) and
   refuses to mint when a requested restriction leaves no usable model ID;
+* treats malformed ``metadata_json`` as a hard error: nothing is written and
+  the CLI exits non-zero;
 * lists each key's EFFECTIVE restriction as auth sees it and flags keys that
   carry an ignored ``metadata.allowed_models``.
 """
@@ -253,9 +255,17 @@ def list_keys():
         )
         for name, k, stray in misplaced:
             effective = effective_allowed_models(keys[k])
-            shown = ", ".join(effective) if effective else "UNRESTRICTED"
+            if effective:
+                shown = ", ".join(effective)
+                guidance = (
+                    "    The top-level allowed_models is already enforced; this "
+                    "metadata copy is ignored and should be deleted."
+                )
+            else:
+                shown = "UNRESTRICTED"
+                guidance = "    Move allowed_models to the key entry's top level to enforce it."
             print(f"  - {name} ({k}): metadata.allowed_models={stray!r}; effective in auth: {shown}")
-            print("    Move allowed_models to the key entry's top level to enforce it.")
+            print(guidance)
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -315,11 +325,14 @@ def main(argv=None):
     if args.metadata_json:
         try:
             parsed = json.loads(args.metadata_json)
-        except json.JSONDecodeError:
-            print("Warning: Metadata is not valid JSON, ignoring")
+        except json.JSONDecodeError as exc:
+            parser.error(
+                f"metadata_json is not valid JSON: {exc.msg} "
+                f"(line {exc.lineno}, column {exc.colno}); no key was written"
+            )
         else:
             if not isinstance(parsed, dict):
-                parser.error("metadata_json must be a JSON object")
+                parser.error("metadata_json must be a JSON object; no key was written")
             meta = parsed
 
     try:
