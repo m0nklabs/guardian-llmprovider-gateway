@@ -21,6 +21,9 @@ These tests pin the guard in ``ModelManager._save_context`` /
    never read the sidecar and never POST save/restore.
 6. permission/IO errors while checking the state or reading the sidecar skip
    the restore (warning, no POST, no exception).
+7. the sidecar records the model fingerprint captured when llama-server was
+   activated, not a fresh disk hash at save time; without a captured loaded
+   fingerprint no sidecar is written (leaving the state sidecar-less).
 
 Every test uses a tmp slots directory and a fake HTTP client; the live
 ``/home/flip/llama_slots`` directory is never touched.
@@ -112,9 +115,13 @@ def _wire(monkeypatch: pytest.MonkeyPatch, client: _FakeLlamaClient) -> None:
 
 
 def _attach_shards(
-    tmp_path: Path, mgr, model_name: str = MODEL
+    tmp_path: Path, mgr, model_name: str = MODEL, *, capture: bool = True
 ) -> tuple[Path, Path]:
-    """Give a model two fake GGUF shards named in llama.cpp's multi-part form."""
+    """Give a model two fake GGUF shards in llama.cpp's multi-part form.
+
+    By default this simulates the activation-time capture; pass
+    ``capture=False`` to model files that exist on disk but were never loaded.
+    """
     model_dir = tmp_path / "models"
     model_dir.mkdir(exist_ok=True)
     stem = model_name.replace(".", "_")
@@ -125,6 +132,8 @@ def _attach_shards(
     os.utime(shard1, (BASE_TS, BASE_TS))
     os.utime(shard2, (BASE_TS + 1, BASE_TS + 1))
     mgr.models[model_name]["path"] = str(shard1)
+    if capture:
+        mgr._capture_loaded_model_fingerprint(model_name)
     return shard1, shard2
 
 
@@ -245,6 +254,11 @@ def test_switch_model_skips_restore_of_stale_target_state(
 
     assert client.restore_filenames == []
     assert "stale slot state" in caplog.text
+    # Loading the target recaptures its loaded fingerprint (the new shard),
+    # even though the old sidecar made the restore skip.
+    current_fp, _ = mgr._model_files_fingerprint(TARGET)
+    assert mgr._loaded_model_fingerprint is not None
+    assert mgr._loaded_model_fingerprint["fingerprint"] == current_fp
 
 
 def test_switch_model_restores_fresh_target_state(
@@ -415,6 +429,66 @@ def test_save_without_stattable_model_files_writes_no_sidecar(
     # current_fingerprint is None -> stay non-blocking, let llama-server decide.
     asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_sidecar_records_loaded_fingerprint_not_disk_hash_at_save_time(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """A shard replaced on disk while the server runs must not make the
+    old-layout state look current: the sidecar records the loaded snapshot."""
+    mgr = _make_manager(tmp_path)
+    _, shard2 = _attach_shards(tmp_path, mgr)
+    loaded_fp, loaded_files = mgr._model_files_fingerprint(MODEL)
+    assert mgr._loaded_model_fingerprint is not None
+    assert mgr._loaded_model_fingerprint["fingerprint"] == loaded_fp
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    _replace_shard(shard2)
+    disk_fp_after, _ = mgr._model_files_fingerprint(MODEL)
+    assert disk_fp_after != loaded_fp
+
+    asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    meta = json.loads(
+        (slots_dir / f"auto_save_{MODEL}.meta.json").read_text(encoding="utf-8")
+    )
+    assert meta["fingerprint"] == loaded_fp
+    assert meta["files"] == loaded_files
+    assert meta["fingerprint"] != disk_fp_after
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "model files changed since the state was saved" in caplog.text
+
+
+def test_save_without_captured_loaded_fingerprint_writes_no_sidecar(
+    tmp_path: Path, slots_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """Files exist on disk but the model was never activated: do not re-hash
+    the disk at save time; leave the state sidecar-less so restore skips it."""
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr, capture=False)
+    assert mgr._loaded_model_fingerprint is None
+    meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
+    meta_path.write_text(
+        json.dumps({"version": 1, "model": MODEL, "fingerprint": "pre-existing"}),
+        encoding="utf-8",
+    )
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not meta_path.exists()
+    assert "no captured loaded fingerprint" in caplog.text
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
 
 
 def test_sidecar_with_unverifiable_model_files_is_skipped(

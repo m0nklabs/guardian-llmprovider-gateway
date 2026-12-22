@@ -188,6 +188,12 @@ class ModelManager:
         #: be reported as running with mmproj.
         self._daemon_unloaded = False
         self.current_vision_enabled = False
+        # Issue #223: snapshot of the model files at the moment llama-server
+        # was activated with them.  Auto-save metadata records this loaded
+        # snapshot, never a fresh disk hash at save time: a shard replaced
+        # while the server runs must not make the old-layout state look
+        # current.  None means no activation captured an identity yet.
+        self._loaded_model_fingerprint: dict[str, Any] | None = None
 
         # Initial model: use pinned model if set, otherwise fallback
         self.current_model = self._pinned_model or self._detect_initial_model()
@@ -642,6 +648,7 @@ class ModelManager:
 
         verified = await self.verify_backend_model()
         if verified and not startup_drift:
+            self._capture_loaded_model_fingerprint(self.current_model)
             logger.info(f"✅ Startup check passed — backend matches '{self.current_model}'")
             return
 
@@ -696,6 +703,7 @@ class ModelManager:
                 )
                 if launch_sig is not None:
                     self._write_persisted_signature(launch_sig)
+                self._capture_loaded_model_fingerprint(actual_name)
                 return
 
         if adopt_only and not self._pinned_model:
@@ -908,6 +916,7 @@ class ModelManager:
         )
         if launch_sig is not None:
             self._write_persisted_signature(launch_sig)
+        self._capture_loaded_model_fingerprint(model_name)
         self.reset_vision_validation(model_name)
         logger.info(f"✅ Model '{model_name}' loaded successfully")
 
@@ -1077,7 +1086,9 @@ class ModelManager:
             )
             if launch_sig is not None:
                 self._write_persisted_signature(launch_sig)
+            self._capture_loaded_model_fingerprint(model_name)
         else:
+            self._loaded_model_fingerprint = None
             logger.info(
                 "F5: '%s' is served by another engine — no llama launch "
                 "signature to persist",
@@ -1393,6 +1404,7 @@ class ModelManager:
         self.reset_vision_validation(target)
         self.is_unloaded = False
         self.last_request_time = time.time()
+        self._capture_loaded_model_fingerprint(target)
         logger.info(f"✅ Model '{target}' loaded and ready")
 
     async def _save_context(self, filename: str):
@@ -1624,6 +1636,32 @@ class ModelManager:
         encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), entries
 
+    def _capture_loaded_model_fingerprint(self, model_name: str) -> None:
+        """Snapshot the model files as llama-server loaded them (issue #223).
+
+        Called at every activation point (local load/switch, caretaker
+        ensure, startup adoption/verification), next to the launch signature.
+        ``_write_auto_save_meta`` records this snapshot instead of re-hashing
+        the disk at save time: a shard replaced while the server runs would
+        otherwise make the old-layout state look current.  A missing
+        fingerprint leaves the manager with no capture; saves then write no
+        sidecar, so the state is skipped at restore.
+        """
+        fingerprint, files = self._model_files_fingerprint(model_name)
+        if fingerprint is None:
+            self._loaded_model_fingerprint = None
+            logger.info(
+                "No loaded model fingerprint captured for %s: model files "
+                "not found",
+                clean_log_value(model_name),
+            )
+            return
+        self._loaded_model_fingerprint = {
+            "model": model_name,
+            "fingerprint": fingerprint,
+            "files": files,
+        }
+
     def _write_auto_save_meta(self, filename: str) -> None:
         model_name = self._auto_save_model_name(filename)
         if model_name is None:
@@ -1636,16 +1674,23 @@ class ModelManager:
                 clean_log_value(filename),
             )
             return
-        fingerprint, files = self._model_files_fingerprint(model_name)
-        if fingerprint is None:
-            # Never write a null fingerprint: it would make the state look
-            # authoritative without any identity to compare.  Drop any
-            # pre-existing sidecar so the next restore safe-skips instead.
+        loaded = self._loaded_model_fingerprint
+        if (
+            not isinstance(loaded, dict)
+            or loaded.get("model") != model_name
+            or not loaded.get("fingerprint")
+        ):
+            # No captured loaded identity for the model being saved (never
+            # activated, unknown model, or files were not stat-able at
+            # activation).  Never re-hash the disk here and never write a
+            # null fingerprint: drop any pre-existing sidecar so the state
+            # stays sidecar-less and the next restore safe-skips it.
             logger.warning(
-                "Auto-save state metadata not written for %s: model files "
-                "not found; restore identity cannot be verified until a "
-                "save records the model identity",
+                "Auto-save state metadata not written for %s: no captured "
+                "loaded fingerprint for model %s; leaving the state "
+                "sidecar-less so a later restore skips it",
                 clean_log_value(filename),
+                clean_log_value(model_name),
             )
             try:
                 meta_path.unlink(missing_ok=True)
@@ -1656,6 +1701,8 @@ class ModelManager:
                     clean_log_value(exc),
                 )
             return
+        fingerprint = loaded["fingerprint"]
+        files = loaded.get("files") or []
         meta = {
             "version": 1,
             "model": model_name,
