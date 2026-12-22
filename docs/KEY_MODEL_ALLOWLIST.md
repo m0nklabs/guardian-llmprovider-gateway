@@ -24,6 +24,45 @@ not a new gateway-wide authorization design.
   `403` with `detail.error = "model_not_allowed"` (unless the earlier
   `cloud_gateway_access` check already denied cloud access).
 
+## Minting restricted keys
+
+`scripts/generate_key.py` writes `allowed_models` at the top level of the key
+entry, where the gateway reads it. Pass it explicitly, or include an
+`allowed_models` field in the metadata JSON object and the generator lifts it
+out; every other metadata field stays under `metadata`.
+
+```bash
+./venv/bin/python scripts/generate_key.py my-app --prefix my-app \
+  --allowed-models openrouter/z-ai/glm-5.3-flash
+
+# Same result, lifting allowed_models out of the metadata object:
+./venv/bin/python scripts/generate_key.py my-app \
+  '{"allowed_models": ["openrouter/z-ai/glm-5.3-flash"], "note": "demo"}' \
+  --prefix my-app
+```
+
+The list is validated (non-empty strings, trimmed, duplicates removed). A
+requested restriction that leaves no usable model ID is refused rather than
+minting an unrestricted key. The resulting entry has this shape:
+
+```yaml
+my-app_...:
+  name: my-app
+  created_at: 1796...
+  metadata:
+    note: demo
+  cloud_gateway_access: true
+  allowed_models:
+  - openrouter/z-ai/glm-5.3-flash
+```
+
+`scripts/generate_key.py --list` prints each key's effective allowlist as auth
+sees it (the top-level field only) and flags any key that carries
+`allowed_models` under `metadata`, because auth ignores that shape and the key
+is effectively unrestricted. Existing entries of that shape must be corrected
+by moving the field to the top level; the auth read path does not consult
+`metadata`.
+
 ## Covered discovery and virtual groups
 
 `GET /v1/models` filters the advertised IDs by exact list membership.
