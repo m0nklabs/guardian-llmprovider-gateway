@@ -81,6 +81,31 @@ intersect group candidates with individual target grants would change the
 extracted behavior. Configured local image fallback similarly authorizes the
 requested cloud ID, not a separate grant on the internal fallback target.
 
+Operator note: the local IDs advertised by `/v1/models` are namespaced
+(`ai-kvm2-local/...`), while the invocable ID can also be the bare canonical
+form. A key with `allowed_models: ["<bare>"]` can therefore invoke the model
+but sees an empty `/v1/models` list; the empty list is a naming asymmetry, not
+a denial of the model.
+
+## Model-less `GET /v1/*` passthrough
+
+`GET /v1/{path:path}` (`proxy_v1_get`) forwards model-less reads to the local
+backend under `/v1/` (with the path still bounded by `backend_v1_url`). This
+route carries no model, so there is no public ID to match against
+`allowed_models`; without a rule, a key restricted to other models could still
+cause real local backend traffic through it. The decided rule
+([issue #159](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/159)):
+
+- a key with a non-empty `allowed_models` restriction is **denied** the
+  passthrough with `403` and the existing allowlist-denial body, before any
+  backend transport is built:
+  `{"detail":{"error":"model_not_allowed","model":null,"message":"this Guardian key is restricted to a fixed model list"}}`;
+- a key with absent, `null` or empty `allowed_models` is unchanged and the
+  passthrough works as before.
+
+The existing path validation (`backend_v1_url`, issue #75) still runs first, so
+an invalid path keeps its own `400`/`502` refusal.
+
 ## Known limitations: not a complete isolation boundary
 
 - **Direct local inference is gated in code, not yet deployed.** The local
@@ -124,6 +149,11 @@ gate on all seven paths: unlisted local IDs are denied before the manager,
 queue, lifecycle and transport sentinels, listed and unrestricted keys still
 reach admission, matching stays exact and case-sensitive, cloud addresses keep
 the cloud resolver's gate, and a body without `model` keeps its `400`. The
+new `tests/unit/test_v1_get_allowlist.py` covers the model-less `GET /v1/*`
+passthrough rule: a restricted key gets the `403` body with no backend
+transport opened, an unrestricted key (`allowed_models` absent, `null` or
+empty) still forwards the path and query to the backend, and path validation
+still refuses an invalid path first. The
 pre-fix isolated handler probes that confirmed an unlisted local model reached
 queue admission are recorded in the issue:
 [#117](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/117).

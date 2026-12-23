@@ -1633,6 +1633,20 @@ async def proxy_v1_get(path: str, request: Request, client_id: str = Depends(ver
     # under the backend's /v1 namespace. The query string is forwarded as typed
     # parameters — it selects among endpoints, it cannot change which one.
     upstream_url = backend_v1_url(LLAMA_SERVER_URL, path)
+    # Per-key model allowlist (issue #159): this model-less passthrough has no
+    # model ID to match against ``allowed_models``. A restricted key must not
+    # cause local backend contact through it, so any non-empty allowlist denies
+    # the route before the transport is built. Absent/null/empty stays
+    # unrestricted and keeps the passthrough behaviour unchanged.
+    if (get_request_auth_context(request) or {}).get("allowed_models"):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "model_not_allowed",
+                "model": None,
+                "message": "this Guardian key is restricted to a fixed model list",
+            },
+        )
     async with guarded_async_client(purpose="v1-passthrough") as client:
         resp = await client.get(upstream_url, params=request.query_params)
         return Response(content=resp.content, status_code=resp.status_code, headers=resp.headers)
