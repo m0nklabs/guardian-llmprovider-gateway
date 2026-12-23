@@ -186,7 +186,10 @@ def openai_error_response(
     return JSONResponse(status_code=status_code, content=payload, headers=headers or {})
 
 
-async def probe_multimodal_runtime(model_name: str) -> dict[str, Any]:
+async def probe_multimodal_runtime(
+    model_name: str,
+    backend_url: str | None = None,
+) -> dict[str, Any]:
     capability = _model_manager.get_vision_capability(model_name)
     if capability["status"] in {"supported", "unsupported", "misconfigured", "text_only", "load_failed"}:
         return capability
@@ -207,9 +210,14 @@ async def probe_multimodal_runtime(model_name: str) -> dict[str, Any]:
     }
 
     timeout = httpx.Timeout(180.0, connect=10.0)
+    probe_base = (backend_url or _llama_server_url or "").rstrip("/")
+    if probe_base.endswith("/v1"):
+        probe_base = probe_base[:-len("/v1")].rstrip("/")
     async with guarded_async_client(timeout=timeout, purpose="vision-probe") as client:
         for attempt in range(3):
-            resp = await client.post(f"{_llama_server_url}/v1/chat/completions", json=payload)
+            resp = await client.post(
+                f"{probe_base}/v1/chat/completions", json=payload
+            )
             message = extract_backend_error_message(resp.content)
             lowered = message.lower()
 
@@ -239,6 +247,7 @@ async def preflight_multimodal_request(
     model_name: str,
     request_id: str,
     queue_wait_ms: float,
+    backend_url: str | None = None,
 ) -> JSONResponse | None:
     headers = _queue_headers(request_id, queue_wait_ms)
     capability = _model_manager.get_vision_capability(model_name)
@@ -252,17 +261,19 @@ async def preflight_multimodal_request(
             headers=headers,
         )
 
-    if not capability["mmproj_exists"]:
+    if not capability.get("native") and not capability["mmproj_exists"]:
         return openai_error_response(
             status_code=400,
             message=f"Model '{model_name}' is configured for vision but its mmproj file is missing.",
             error_type="invalid_request_error",
             code="mmproj_missing",
             headers=headers,
-        )
+    )
 
     if capability["status"] != "supported":
-        capability = await probe_multimodal_runtime(model_name)
+        capability = await probe_multimodal_runtime(
+            model_name, backend_url=backend_url
+        )
 
     status = capability["status"]
     if status == "supported":
@@ -290,9 +301,18 @@ async def preflight_multimodal_request(
 
 
 def desired_runtime_vision_enabled(model_name: str, has_image_inputs: bool) -> bool:
-    """Return whether this request should load the target model with mmproj."""
+    """Return whether this request should load the target model with mmproj.
+
+    Engine-native vision (Basalt's in-pack encoder) is always active in the
+    engine configuration and needs no mmproj runtime switch; a ``True`` here
+    would make the gateway try to reload a process that is already capable.
+    """
     capability = _model_manager.get_vision_capability(model_name)
-    return bool(has_image_inputs and capability.get("configured"))
+    return bool(
+        has_image_inputs
+        and capability.get("configured")
+        and not capability.get("native")
+    )
 
 
 def model_disables_thinking_by_default(model_name: str) -> bool:

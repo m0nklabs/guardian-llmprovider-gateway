@@ -899,10 +899,16 @@ async def route_v1_post(path: str, request: Request, client_id: str):
         _set_request_usage_metadata(request, model=active_model_for_request)
         if path in ("chat/completions", "messages", "responses") and has_image_inputs:
             queue_wait_ms = _inference_queue.get_queue_wait_ms(request_id)
+            vision_backend_url = _llama_server_url
+            if engine_base_url:
+                resolved_backend = _engine_routing.engine_target_url(engine_base_url)
+                if resolved_backend:
+                    vision_backend_url = resolved_backend
             preflight_error = await _preflight_multimodal_request(
                 active_model_for_request,
                 request_id,
                 queue_wait_ms,
+                backend_url=vision_backend_url,
             )
             if preflight_error is not None:
                 _slot.release()

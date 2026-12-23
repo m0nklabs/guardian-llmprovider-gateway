@@ -486,6 +486,115 @@ models:
                 assert vision["status"] == "unverified"
                 assert vision["last_error"] is None
 
+        def test_basalt_native_vision_is_detected_from_engine_config(self, tmp_path: Path):
+                basalt_config = tmp_path / "basalt_config.json"
+                basalt_config.write_text(
+                    json.dumps(
+                        {
+                            "version": 2,
+                            "models": [
+                                {
+                                    "alias": "Nemo",
+                                    "model": "/models/Nemo.basalt",
+                                    "vision": "dynamic",
+                                }
+                            ],
+                        }
+                    )
+                )
+                models_yaml = f"""\
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+                    base_url: http://127.0.0.1:11470/v1
+"""
+                mgr = _make_manager(tmp_path, models_yaml=models_yaml)
+
+                vision = mgr.get_vision_capability("Nemo")
+
+                assert vision["configured"] is True
+                assert vision["native"] is True
+                assert vision["engine"] == "basalt"
+                assert vision["mmproj"] is None
+                assert vision["mmproj_exists"] is False
+                assert vision["status"] == "unverified"
+
+                mgr.mark_vision_validation("Nemo", "supported")
+                assert mgr.get_vision_capability("Nemo")["status"] == "supported"
+
+                mgr.reset_vision_validation("Nemo")
+                assert mgr.get_vision_capability("Nemo")["status"] == "unverified"
+
+        def test_basalt_engine_level_vision_enables_native_capability(self, tmp_path: Path):
+                basalt_config = tmp_path / "basalt_config.json"
+                basalt_config.write_text(
+                    json.dumps(
+                        {
+                            "version": 2,
+                            "engine": {"vision": "cpu"},
+                            "models": [{"alias": "Nemo", "model": "/models/Nemo.basalt"}],
+                        }
+                    )
+                )
+                models_yaml = f"""\
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+                mgr = _make_manager(tmp_path, models_yaml=models_yaml)
+
+                vision = mgr.get_vision_capability("Nemo")
+
+                assert vision["configured"] is True
+                assert vision["native"] is True
+                assert vision["status"] == "unverified"
+
+        def test_basalt_vision_off_or_absent_stays_text_only(self, tmp_path: Path):
+                basalt_config = tmp_path / "basalt_config.json"
+                basalt_config.write_text(
+                    json.dumps(
+                        {
+                            "version": 2,
+                            "models": [
+                                {"alias": "Off-Model", "vision": "off"},
+                                {"alias": "Absent-Model"},
+                            ],
+                        }
+                    )
+                )
+                models_yaml = f"""\
+models:
+    Off-Model:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+    Absent-Model:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+                mgr = _make_manager(tmp_path, models_yaml=models_yaml)
+
+                assert mgr.get_vision_capability("Off-Model")["configured"] is False
+                assert mgr.get_vision_capability("Off-Model")["status"] == "text_only"
+                assert mgr.get_vision_capability("Absent-Model")["configured"] is False
+
 
 # ── _get_backend_model_path ───────────────────────────────────────────
 

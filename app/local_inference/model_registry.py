@@ -17,6 +17,7 @@ state and honors test monkeypatching of
 """
 
 import copy
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -72,20 +73,30 @@ _LAUNCH_SOURCED_FIELDS: frozenset[str] = frozenset({
 
 @dataclass
 class VisionCapability:
-    """Runtime multimodal capability state for a configured model."""
+    """Runtime multimodal capability state for a configured model.
+
+    Vision is normally provided by a separate llama.cpp ``mmproj`` file. A
+    non-llama engine (currently Basalt) can instead carry its image encoder
+    natively inside the model pack, configured by its own engine config; those
+    capabilities set ``native=True`` and do not require an mmproj file.
+    """
     configured: bool
     mmproj: str | None
     mmproj_exists: bool
     status: str
-    signature: tuple[str, str]
+    signature: tuple[str, ...]
     last_checked_at: str | None = None
     last_error: str | None = None
+    native: bool = False
+    engine: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "configured": self.configured,
             "mmproj": self.mmproj,
             "mmproj_exists": self.mmproj_exists,
+            "native": self.native,
+            "engine": self.engine,
             "status": self.status,
             "validated": self.status in {"supported", "unsupported", "loading", "load_failed", "misconfigured"},
             "last_checked_at": self.last_checked_at,
@@ -336,6 +347,88 @@ class ModelRegistry:
         """Return the mmproj path used for vision runtime, if any."""
         mmproj = str(config.get("vision_mmproj") or config.get("mmproj") or "").strip()
         return mmproj or None
+
+    @staticmethod
+    def _basalt_vision_enabled(value: Any) -> bool:
+        """Whether a Basalt ``vision`` config value enables image input.
+
+        Basalt accepts ``off``, ``dynamic``, ``cpu`` or a GPU number; ``off``
+        (or an absent value) is the only disabled state. A GPU number can be
+        0, so booleans are handled before integers.
+        """
+        if value is None or value is False:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() not in {"", "off", "none", "false"}
+        return False
+
+    def _resolve_engine_native_vision(
+        self, model_name: str, config: dict[str, Any]
+    ) -> tuple[str, str, str] | None:
+        """Return ``(engine, config_path, mode)`` for an engine-native image encoder.
+
+        Only a configured engine variant is inspected (``default_engine`` or
+        the sole variant). Basalt keeps its ``vision`` switch in its own JSON
+        router config, per alias or at the engine level; the GUI/registry must
+        read that file instead of demanding a separate ``mmproj`` path.
+        """
+        engines = config.get("engines")
+        if not isinstance(engines, dict) or not engines:
+            return None
+        selected = config.get("default_engine")
+        variant: Any = None
+        if isinstance(selected, str) and selected in engines:
+            variant = engines.get(selected)
+        elif len(engines) == 1:
+            variant = next(iter(engines.values()))
+        if not isinstance(variant, dict):
+            return None
+        engine = str(variant.get("engine") or selected or "").strip()
+        if engine != "basalt":
+            return None
+        engine_config = variant.get("basalt")
+        if not isinstance(engine_config, dict):
+            return None
+        config_path = str(engine_config.get("config") or "").strip()
+        if not config_path:
+            return None
+        try:
+            with open(config_path, "r", encoding="utf-8") as fh:
+                document = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.debug(
+                "basalt vision config unreadable for %s (%s): %s",
+                clean_log_value(model_name),
+                clean_log_value(config_path),
+                clean_log_value(str(exc)),
+            )
+            return None
+        if not isinstance(document, dict):
+            return None
+        engine_section = document.get("engine")
+        if not isinstance(engine_section, dict):
+            engine_section = {}
+        models = document.get("models")
+        if not isinstance(models, list):
+            return None
+        entry: dict[str, Any] | None = None
+        for candidate in models:
+            if (
+                isinstance(candidate, dict)
+                and str(candidate.get("alias") or "").strip() == model_name
+            ):
+                entry = candidate
+                break
+        if entry is None:
+            return None
+        vision = entry.get("vision") if "vision" in entry else engine_section.get("vision")
+        if not self._basalt_vision_enabled(vision):
+            return None
+        return ("basalt", config_path, str(vision).strip())
 
     def _resolve_runtime_value(self, config: dict[str, Any], key: str, *, enable_vision: bool) -> Any:
         """Return the effective runtime value for text or vision mode."""
@@ -635,7 +728,14 @@ class ModelRegistry:
                 addresses[f"{local_provider_name}/{brand}/{model_name}"] = model_name
         return addresses
 
-    def _vision_signature(self, config: dict) -> tuple[str, str]:
+    def _vision_signature(
+        self,
+        config: dict,
+        native_vision: tuple[str, str, str] | None = None,
+    ) -> tuple[str, ...]:
+        if native_vision is not None:
+            engine, config_path, mode = native_vision
+            return ("engine", engine, config_path, mode)
         return (
             str(config.get("path", "")).strip(),
             str(self._resolve_vision_mmproj(config) or "").strip(),
@@ -648,8 +748,40 @@ class ModelRegistry:
 
         for model_name, config in self.models.items():
             mmproj = self._resolve_vision_mmproj(config)
-            signature = self._vision_signature(config)
+            native_vision = self._resolve_engine_native_vision(model_name, config)
+            signature = self._vision_signature(config, native_vision)
             existing = previous.get(model_name)
+
+            if not mmproj and native_vision is not None:
+                engine, _, _ = native_vision
+                if (
+                    existing
+                    and existing.signature == signature
+                    and existing.native
+                    and existing.status in {"supported", "unsupported", "loading", "load_failed"}
+                ):
+                    refreshed[model_name] = VisionCapability(
+                        configured=True,
+                        mmproj=None,
+                        mmproj_exists=False,
+                        status=existing.status,
+                        signature=signature,
+                        last_checked_at=existing.last_checked_at,
+                        last_error=existing.last_error,
+                        native=True,
+                        engine=engine,
+                    )
+                else:
+                    refreshed[model_name] = VisionCapability(
+                        configured=True,
+                        mmproj=None,
+                        mmproj_exists=False,
+                        status="unverified",
+                        signature=signature,
+                        native=True,
+                        engine=engine,
+                    )
+                continue
 
             if not mmproj:
                 refreshed[model_name] = VisionCapability(
@@ -718,7 +850,7 @@ class ModelRegistry:
             capability.last_error = None
             capability.last_checked_at = None
             return
-        if not capability.mmproj_exists:
+        if not capability.native and not capability.mmproj_exists:
             capability.status = "misconfigured"
             capability.last_error = f"mmproj file not found: {capability.mmproj}"
             capability.last_checked_at = None
@@ -739,7 +871,7 @@ class ModelRegistry:
             capability.last_error = error
             capability.last_checked_at = checked_at
             return
-        if not capability.mmproj_exists:
+        if not capability.native and not capability.mmproj_exists:
             capability.status = "misconfigured"
             capability.last_error = f"mmproj file not found: {capability.mmproj}"
             capability.last_checked_at = checked_at
