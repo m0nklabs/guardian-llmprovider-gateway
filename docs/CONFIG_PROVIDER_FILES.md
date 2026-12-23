@@ -57,6 +57,7 @@ timeout_seconds: 1200
 service_tier_policy: lowest_cost  # OpenRouter-only; see CONFIG_SCHEMA.md §4c
 model_prefixes: [anthropic/, openai/, …]
 catalog_url: /models/user
+catalog_discovery: true       # false = opt out of /models discovery (no HTTP request)
 models:                       # per-model overrides (was models.cloud.overrides.yaml)
   deepseek/deepseek-v4-flash-0731:
     context_window: 1048576
@@ -81,6 +82,17 @@ models:                       # was models.local.settings.yaml
     grammar_decoding: true
   …
 ```
+
+### Catalog discovery opt-out
+
+Cloud providers are probed at `base_url + catalog_url` (default `/models`) to
+build the dynamic model catalog. A provider that cannot enumerate models — for
+example a speech-only provider with a `speech_adapter` and no `/models`
+endpoint — sets `catalog_discovery: false`. The catalog refresh then performs
+no HTTP request for that provider, its catalogue stays empty (a persisted cache
+entry is ignored) and no fetch-failure warning is repeated on every interval.
+Omitting the key keeps discovery enabled. Contract and validation:
+`docs/CONFIG_SCHEMA.md` §4.
 
 **Overrides verdwijnen als apart bestand** — de defaults/overrides-merge
 laag vervalt; één bestand is de waarheid. Secrets blijven `${VAR}` in het
