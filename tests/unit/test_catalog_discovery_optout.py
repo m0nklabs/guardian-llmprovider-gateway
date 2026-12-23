@@ -258,6 +258,32 @@ class TestRefreshWarningOncePerStateChange:
         assert len(failures) == 2
 
     @pytest.mark.asyncio
+    async def test_varying_exception_text_same_type_and_url_warns_once(
+        self, tmp_path: Path, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger="Guardian.CloudCatalog")
+        registry, catalog = _build(tmp_path, OPENROUTER_SETTINGS)
+        attempt = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempt["n"] += 1
+            # Same exception type and URL, varying message text: this must be
+            # the same failure state, not a new warning on every poll.
+            raise httpx.ConnectError(
+                f"connection reset while reading {attempt['n'] * 100} bytes"
+            )
+
+        _install_transport(monkeypatch, handler)
+        provider = registry._providers["openrouter"]
+
+        for _ in range(4):
+            await catalog.refresh_provider(provider)
+
+        failures = [w for w in _catalog_warnings(caplog) if "Cloud catalog fetch failed" in w]
+        assert len(failures) == 1
+        assert "connection reset while reading 100 bytes" in failures[0]
+
+    @pytest.mark.asyncio
     async def test_empty_catalog_warns_once_and_resets_on_success(
         self, tmp_path: Path, monkeypatch, caplog
     ):

@@ -590,7 +590,11 @@ class CloudModelCatalog:
             self._set_auth_error(provider.name, auth_error)
             self._log_refresh_failure(
                 provider.name,
-                f"fetch:{type(exc).__name__}:{status}:{exc}",
+                # Stable per endpoint/status/exception type: the exception's
+                # human-readable text can vary between otherwise identical
+                # failures (varying byte counts, JSON error positions), which
+                # would otherwise make the warning fire on every poll again.
+                f"fetch:{type(exc).__name__}:{status}:{url}",
                 "⚠️  Cloud catalog fetch failed for provider '%s' (%s)%s; keeping last successful list",
                 provider.name,
                 exc,
