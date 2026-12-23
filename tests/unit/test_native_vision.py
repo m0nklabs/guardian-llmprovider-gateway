@@ -147,6 +147,102 @@ models:
     assert capability["status"] == "unverified"
 
 
+@pytest.mark.parametrize(
+    ("content", "expected_fragment"),
+    [
+        (None, "not found"),
+        ("{not valid json", "invalid JSON"),
+    ],
+)
+def test_unreadable_basalt_config_is_misconfigured(
+    tmp_path, content, expected_fragment
+):
+    basalt_config = tmp_path / "basalt_config.json"
+    if content is not None:
+        basalt_config.write_text(content)
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(
+        f"""\
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+    )
+
+    registry = ModelRegistry(str(models_yaml))
+
+    capability = registry.get_vision_capability("Nemo")
+    assert capability["configured"] is True
+    assert capability["native"] is True
+    assert capability["engine"] == "basalt"
+    assert capability["status"] == "misconfigured"
+    assert capability["validated"] is True
+    assert expected_fragment in capability["last_error"]
+
+
+def test_mmproj_signature_wins_when_basalt_native_vision_also_configured(tmp_path):
+    basalt_config = tmp_path / "basalt_config.json"
+    basalt_config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"alias": "Dual", "vision": "dynamic"}],
+            }
+        )
+    )
+    mmproj_a = tmp_path / "mmproj-a.gguf"
+    mmproj_a.write_text("mmproj")
+    mmproj_b = tmp_path / "mmproj-b.gguf"
+    mmproj_b.write_text("mmproj")
+    models_yaml = tmp_path / "models.yaml"
+
+    def write_models(mmproj):
+        models_yaml.write_text(
+            f"""\
+models:
+    Dual:
+        path: /models/dual.gguf
+        mmproj: {mmproj}
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+        )
+
+    write_models(mmproj_a)
+    registry = ModelRegistry(str(models_yaml))
+    capability = registry.get_vision_capability("Dual")
+    assert capability["native"] is False
+    assert capability["mmproj"] == str(mmproj_a)
+    assert capability["engine"] is None
+    assert capability["status"] == "unverified"
+
+    registry.mark_vision_validation("Dual", "supported")
+    registry.refresh_models()
+    assert registry.get_vision_capability("Dual")["status"] == "supported"
+
+    original = models_yaml.stat()
+    write_models(mmproj_b)
+    os.utime(
+        models_yaml,
+        ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000),
+    )
+    registry.refresh_models()
+
+    capability = registry.get_vision_capability("Dual")
+    assert capability["native"] is False
+    assert capability["mmproj"] == str(mmproj_b)
+    assert capability["status"] == "unverified"
+
+
 @pytest.mark.asyncio
 async def test_preflight_native_vision_probes_engine_without_mmproj(monkeypatch):
     manager = _FakeManager(_native_capability())
