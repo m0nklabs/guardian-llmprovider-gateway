@@ -45,6 +45,10 @@ _MODEL_SHARD_RE = re.compile(r"^(?P<prefix>.+)-(?P<part>\d+)-of-(?P<total>\d+)\.
 # huge path list from user-controlled naming.  512 covers large MoE quants
 # (a 671B Q4 is ~160 shards) while staying bounded.
 MAX_MODEL_SHARDS = 512
+# Auto-save state sidecar version.  Version 2 adds the ``layout`` component
+# (effective runtime launch identity + llama-server binary, issue #250); a v1
+# sidecar without it is safe-skipped at restore.
+AUTO_SAVE_META_VERSION = 2
 
 # Crash provenance vocabulary.  A crash record answers two separate questions:
 # WHERE Guardian learned about the death (``origin``) and WHY the process
@@ -925,7 +929,12 @@ class ModelManager:
         )
         if launch_sig is not None:
             self._write_persisted_signature(launch_sig)
-        self._capture_loaded_model_fingerprint(model_name)
+        self._capture_loaded_model_fingerprint(
+            model_name,
+            runtime_config=target_config,
+            enable_vision=desired_vision,
+            context_hint=context_hint,
+        )
         self.reset_vision_validation(model_name)
         logger.info(f"✅ Model '{model_name}' loaded successfully")
 
@@ -1107,7 +1116,11 @@ class ModelManager:
             if launch_sig is not None:
                 self._write_persisted_signature(launch_sig)
             if fresh_load:
-                self._capture_loaded_model_fingerprint(model_name)
+                self._capture_loaded_model_fingerprint(
+                    model_name,
+                    enable_vision=desired_vision,
+                    context_hint=context_hint,
+                )
             else:
                 loaded = self._loaded_model_fingerprint
                 if (
@@ -1444,7 +1457,12 @@ class ModelManager:
         self.reset_vision_validation(target)
         self.is_unloaded = False
         self.last_request_time = time.time()
-        self._capture_loaded_model_fingerprint(target)
+        self._capture_loaded_model_fingerprint(
+            target,
+            runtime_config=target_config,
+            enable_vision=desired_vision,
+            context_hint=context_hint,
+        )
         logger.info(f"✅ Model '{target}' loaded and ready")
 
     async def _save_context(self, filename: str):
@@ -1715,8 +1733,124 @@ class ModelManager:
         fingerprint, entries, _ = self._model_files_identity(model_name)
         return fingerprint, entries
 
-    def _capture_loaded_model_fingerprint(self, model_name: str) -> None:
-        """Snapshot the model files as llama-server loaded them (issue #223).
+    @staticmethod
+    def _llama_server_binary_identity() -> dict[str, Any]:
+        """Identity of the llama-server binary the manager launches (issue #250).
+
+        A sequence-state file is tied to the llama-server build that wrote it,
+        so a replaced/updated binary invalidates a saved slot state even when
+        the model files and launch args are unchanged.  Returns the resolved
+        path plus size and mtime.  A missing/unstat-able binary is recorded as
+        ``available: False`` instead of failing the capture: the identity is
+        then stable across a save/restore pair that both lack it, while a
+        binary appearing or disappearing later still changes the hash.
+        """
+        binary = Path(str(OFFICIAL_LLAMA_SERVER_BIN))
+        try:
+            resolved = binary.resolve()
+        except OSError:
+            resolved = binary
+        identity: dict[str, Any] = {"path": str(resolved), "available": False}
+        try:
+            stat = os.stat(resolved)
+        except OSError:
+            return identity
+        identity.update(
+            {
+                "available": True,
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        )
+        return identity
+
+    def _runtime_layout_identity(
+        self,
+        model_name: str,
+        *,
+        runtime_config: dict[str, Any] | None = None,
+        enable_vision: bool | None = None,
+        context_hint: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Hash the effective llama-server runtime launch identity (issue #250).
+
+        Covers the launch argv the manager builds (``_build_args_string`` is
+        the single source of truth: context size, KV-cache quantisation,
+        ngl, tensor split, mmproj, draft/DFlash settings, parallel slots and
+        ``extra_args``), the environment overrides it emits, and the
+        llama-server binary identity.  Changing any of those without touching
+        a GGUF file changes the layout fingerprint and makes a saved slot
+        state stale.
+
+        Returns ``None`` when the model has no llama launch config (a
+        path-less engine-owned entry) or the effective config cannot be
+        built; callers then safe-skip the restore.  Never mutates launch
+        behaviour: this only reads what a launch would use.
+        """
+        if runtime_config is None:
+            try:
+                runtime_config = self.build_runtime_config(
+                    model_name,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                )
+            except (ValueError, KeyError, TypeError):
+                return None
+        try:
+            args_str, env_dict = self._build_args_string(runtime_config)
+        except (ModelConfigError, ValueError, KeyError, TypeError):
+            return None
+        binary = self._llama_server_binary_identity()
+        args_sha256 = hashlib.sha256(args_str.encode("utf-8")).hexdigest()
+        env_sha256 = hashlib.sha256(
+            json.dumps(env_dict, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        payload = {
+            "args": args_str,
+            "env": env_dict,
+            "binary": binary,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return {
+            "fingerprint": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            "args": args_str,
+            "args_sha256": args_sha256,
+            "env": env_dict,
+            "env_sha256": env_sha256,
+            "binary": binary,
+        }
+
+    def _current_runtime_layout(self, model_name: str) -> dict[str, Any] | None:
+        """Effective launch layout for ``model_name`` from the CURRENT config.
+
+        Rebuilt now (not read from the launch capture) so a config edit made
+        after the save is detected even when no relaunch recaptured.  A
+        context hint captured for the active model stays part of the
+        effective args; the vision mode is the manager's current flag for the
+        active model (the model default otherwise).
+        """
+        enable_vision = (
+            self.current_vision_enabled if model_name == self.current_model else None
+        )
+        context_hint: int | None = None
+        loaded = self._loaded_model_fingerprint
+        if isinstance(loaded, dict) and loaded.get("model") == model_name:
+            hint = loaded.get("context_hint")
+            if isinstance(hint, int) and not isinstance(hint, bool):
+                context_hint = hint
+        return self._runtime_layout_identity(
+            model_name, enable_vision=enable_vision, context_hint=context_hint
+        )
+
+    def _capture_loaded_model_fingerprint(
+        self,
+        model_name: str,
+        *,
+        runtime_config: dict[str, Any] | None = None,
+        enable_vision: bool | None = None,
+        context_hint: int | None = None,
+    ) -> None:
+        """Snapshot the model files and runtime layout as llama-server loaded them.
 
         Called only at an actual launch: local ``load`` / ``switch_model``,
         and ``mark_loaded_by_caretaker`` when ``fresh_load=True`` (caretaker
@@ -1733,6 +1867,16 @@ class ModelManager:
         otherwise make the old-layout state look current.  A missing
         fingerprint leaves the manager with no capture; saves then write no
         sidecar, so the state is skipped at restore.
+
+        The capture also records the effective runtime launch layout (issue
+        #250): the launch args/env built from ``runtime_config`` when the
+        launch had one (``switch_model``/``load``, including runtime overrides
+        and a client context hint) or from the current config for a caretaker
+        launch, plus the llama-server binary identity.  ``context_hint`` is
+        retained so the restore-time layout rebuild reproduces the effective
+        ``-c`` of the active launch.  A missing layout (path-less engine
+        entry) also clears the capture: no sidecar is written and the
+        restore skips.
         """
         fingerprint, files = self._model_files_fingerprint(model_name)
         if fingerprint is None:
@@ -1743,10 +1887,26 @@ class ModelManager:
                 clean_log_value(model_name),
             )
             return
+        layout = self._runtime_layout_identity(
+            model_name,
+            runtime_config=runtime_config,
+            enable_vision=enable_vision,
+            context_hint=context_hint,
+        )
+        if layout is None or not layout.get("fingerprint"):
+            self._loaded_model_fingerprint = None
+            logger.info(
+                "No loaded runtime layout captured for %s: no llama launch "
+                "config to fingerprint",
+                clean_log_value(model_name),
+            )
+            return
         self._loaded_model_fingerprint = {
             "model": model_name,
             "fingerprint": fingerprint,
             "files": files,
+            "layout": layout,
+            "context_hint": context_hint,
         }
 
     def _write_auto_save_meta(self, filename: str) -> None:
@@ -1762,19 +1922,23 @@ class ModelManager:
             )
             return
         loaded = self._loaded_model_fingerprint
+        layout = loaded.get("layout") if isinstance(loaded, dict) else None
         if (
             not isinstance(loaded, dict)
             or loaded.get("model") != model_name
             or not loaded.get("fingerprint")
+            or not isinstance(layout, dict)
+            or not layout.get("fingerprint")
         ):
             # No captured loaded identity for the model being saved (never
-            # activated, unknown model, or files were not stat-able at
-            # activation).  Never re-hash the disk here and never write a
-            # null fingerprint: drop any pre-existing sidecar so the state
-            # stays sidecar-less and the next restore safe-skips it.
+            # activated, unknown model, files were not stat-able at
+            # activation, or no runtime layout could be built).  Never
+            # re-hash the disk here and never write a null fingerprint/layout:
+            # drop any pre-existing sidecar so the state stays sidecar-less
+            # and the next restore safe-skips it.
             logger.warning(
                 "Auto-save state metadata not written for %s: no captured "
-                "loaded fingerprint for model %s; leaving the state "
+                "loaded fingerprint or runtime layout for model %s; leaving the state "
                 "sidecar-less so a later restore skips it",
                 clean_log_value(filename),
                 clean_log_value(model_name),
@@ -1791,10 +1955,11 @@ class ModelManager:
         fingerprint = loaded["fingerprint"]
         files = loaded.get("files") or []
         meta = {
-            "version": 1,
+            "version": AUTO_SAVE_META_VERSION,
             "model": model_name,
             "fingerprint": fingerprint,
             "files": files,
+            "layout": layout,
             "recorded_at": datetime.now(UTC).isoformat(),
         }
         try:
@@ -1888,6 +2053,28 @@ class ModelManager:
             return True, "saved state has no fingerprint"
         if recorded != current_fingerprint:
             return True, "model files changed since the state was saved"
+        if meta.get("version") != AUTO_SAVE_META_VERSION:
+            return True, (
+                "saved state metadata has no runtime layout (outdated version)"
+            )
+        recorded_layout = meta.get("layout")
+        if (
+            not isinstance(recorded_layout, dict)
+            or not recorded_layout.get("fingerprint")
+        ):
+            return True, "saved state has no runtime layout"
+        current_layout = self._current_runtime_layout(model_name)
+        if current_layout is None or not current_layout.get("fingerprint"):
+            # The model's llama launch layout cannot be rebuilt (e.g. a
+            # path-less config): never restore past a recorded layout we
+            # cannot compare.
+            logger.warning(
+                "Runtime layout cannot be verified for %s; skipping restore",
+                clean_log_value(filename),
+            )
+            return True, "runtime layout cannot be verified"
+        if recorded_layout.get("fingerprint") != current_layout["fingerprint"]:
+            return True, "runtime layout changed since the state was saved"
         return False, ""
 
     def _build_args_string(self, config: dict[str, Any]) -> tuple[str, dict[str, str]]:
