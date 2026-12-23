@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
+
 import pytest
 
 from app.gateway import normalization
+from app.local_inference import model_registry
+from app.local_inference.model_registry import ModelRegistry
 
 
 class _FakeManager:
@@ -45,6 +50,101 @@ def test_desired_runtime_vision_disabled_for_engine_native(monkeypatch):
 
     assert normalization.desired_runtime_vision_enabled("Nemo", True) is False
     assert normalization.desired_runtime_vision_enabled("Nemo", False) is False
+
+
+def test_desired_runtime_vision_enabled_for_configured_mmproj(monkeypatch):
+    manager = _FakeManager(
+        {
+            "configured": True,
+            "mmproj": "/models/vision-mmproj.gguf",
+            "mmproj_exists": True,
+            "native": False,
+            "engine": None,
+            "status": "unverified",
+            "validated": False,
+            "last_error": None,
+        }
+    )
+    monkeypatch.setattr(normalization, "_model_manager", manager)
+
+    assert normalization.desired_runtime_vision_enabled("Legacy-Vision", True) is True
+    assert normalization.desired_runtime_vision_enabled("Legacy-Vision", False) is False
+
+
+class _CountingJson:
+    """Proxy for the registry module's ``json`` import that counts loads."""
+
+    def __init__(self, loaded_paths):
+        self.loaded_paths = loaded_paths
+
+    def load(self, fh):
+        self.loaded_paths.append(fh.name)
+        return json.load(fh)
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+
+def test_basalt_config_is_cached_until_mtime_changes(tmp_path, monkeypatch):
+    basalt_config = tmp_path / "basalt_config.json"
+    basalt_config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"alias": "Nemo", "vision": "dynamic"}],
+            }
+        )
+    )
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(
+        f"""\
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+    )
+
+    loads = []
+    monkeypatch.setattr(model_registry, "json", _CountingJson(loads))
+
+    registry = ModelRegistry(str(models_yaml))
+    assert len(loads) == 1
+    assert registry.get_vision_capability("Nemo")["native"] is True
+
+    registry.mark_vision_validation("Nemo", "supported")
+    registry.refresh_models()
+
+    # Unchanged mtime: the parsed document is reused, so no second parse
+    # happens and the unchanged signature keeps the validation state.
+    assert len(loads) == 1
+    assert registry.get_vision_capability("Nemo")["status"] == "supported"
+
+    # Edited document with a new mtime: re-read, and the changed mode in the
+    # signature invalidates the cached validation state.
+    original = basalt_config.stat()
+    basalt_config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"alias": "Nemo", "vision": "cpu"}],
+            }
+        )
+    )
+    os.utime(
+        basalt_config,
+        ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000),
+    )
+    registry.refresh_models()
+
+    assert len(loads) == 2
+    capability = registry.get_vision_capability("Nemo")
+    assert capability["native"] is True
+    assert capability["status"] == "unverified"
 
 
 @pytest.mark.asyncio

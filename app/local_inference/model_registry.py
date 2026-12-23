@@ -122,6 +122,11 @@ class ModelRegistry:
         # used to re-open + re-parse models.yaml every time. The key covers
         # both the registry document and its optional launch-settings source.
         self._config_cache: tuple[tuple[int | None, int | None], dict] | None = None
+        # Parsed Basalt router config documents, keyed by config path and
+        # gated on the file's mtime_ns. Vision capabilities are refreshed on
+        # every registry accessor call, so re-reading these JSON files each
+        # time put synchronous file I/O on the per-request path.
+        self._basalt_config_cache: dict[str, tuple[int, dict[str, Any]]] = {}
         # Runtime state mirror (the authoritative values live on the bound
         # lifecycle owner; these provide a sane standalone default).
         self._current_model: str | None = None
@@ -396,18 +401,8 @@ class ModelRegistry:
         config_path = str(engine_config.get("config") or "").strip()
         if not config_path:
             return None
-        try:
-            with open(config_path, "r", encoding="utf-8") as fh:
-                document = json.load(fh)
-        except (OSError, ValueError) as exc:
-            logger.debug(
-                "basalt vision config unreadable for %s (%s): %s",
-                clean_log_value(model_name),
-                clean_log_value(config_path),
-                clean_log_value(str(exc)),
-            )
-            return None
-        if not isinstance(document, dict):
+        document = self._load_basalt_config_document(config_path, model_name)
+        if document is None:
             return None
         engine_section = document.get("engine")
         if not isinstance(engine_section, dict):
@@ -429,6 +424,48 @@ class ModelRegistry:
         if not self._basalt_vision_enabled(vision):
             return None
         return ("basalt", config_path, str(vision).strip())
+
+    def _load_basalt_config_document(
+        self, config_path: str, model_name: str
+    ) -> dict[str, Any] | None:
+        """Return a Basalt router config document, cached by path and mtime.
+
+        Only a changed ``mtime_ns`` triggers a re-read, so repeated registry
+        refreshes with an unchanged file perform no file I/O or JSON parsing.
+        The ``mode`` used in the capability signature comes from this same
+        cached document, so edits still invalidate the cached capability.
+        """
+        try:
+            mtime_ns = Path(config_path).stat().st_mtime_ns
+        except OSError as exc:
+            self._basalt_config_cache.pop(config_path, None)
+            logger.debug(
+                "basalt vision config unreadable for %s (%s): %s",
+                clean_log_value(model_name),
+                clean_log_value(config_path),
+                clean_log_value(str(exc)),
+            )
+            return None
+        cached = self._basalt_config_cache.get(config_path)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        try:
+            with open(config_path, "r", encoding="utf-8") as fh:
+                document = json.load(fh)
+        except (OSError, ValueError) as exc:
+            self._basalt_config_cache.pop(config_path, None)
+            logger.debug(
+                "basalt vision config unreadable for %s (%s): %s",
+                clean_log_value(model_name),
+                clean_log_value(config_path),
+                clean_log_value(str(exc)),
+            )
+            return None
+        if not isinstance(document, dict):
+            self._basalt_config_cache.pop(config_path, None)
+            return None
+        self._basalt_config_cache[config_path] = (mtime_ns, document)
+        return document
 
     def _resolve_runtime_value(self, config: dict[str, Any], key: str, *, enable_vision: bool) -> Any:
         """Return the effective runtime value for text or vision mode."""
