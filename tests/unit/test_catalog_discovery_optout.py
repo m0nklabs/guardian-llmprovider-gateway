@@ -110,6 +110,51 @@ class TestCatalogDiscoveryConfig:
         assert registry._providers["openrouter"].catalog_discovery is True
         assert any("invalid catalog_discovery" in record.getMessage() for record in caplog.records)
 
+    def test_repeated_reload_with_same_invalid_value_warns_once(self, tmp_path: Path, caplog):
+        caplog.set_level(logging.WARNING, logger="app.proxy.providers")
+        settings = tmp_path / "settings.yaml"
+        settings.write_text(
+            textwrap.dedent(
+                OPENROUTER_SETTINGS.replace(
+                    "timeout_seconds: 300", "timeout_seconds: 300\n    catalog_discovery: maybe"
+                )
+            )
+        )
+        registry = ProviderRegistry(settings_path=settings)
+        for _ in range(4):
+            registry.reload()
+
+        warnings = [
+            record for record in caplog.records if "invalid catalog_discovery" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+
+    def test_changed_invalid_value_warns_again(self, tmp_path: Path, caplog):
+        caplog.set_level(logging.WARNING, logger="app.proxy.providers")
+        settings = tmp_path / "settings.yaml"
+
+        def write_invalid(value: str) -> None:
+            settings.write_text(
+                textwrap.dedent(
+                    OPENROUTER_SETTINGS.replace(
+                        "timeout_seconds: 300",
+                        f"timeout_seconds: 300\n    catalog_discovery: {value}",
+                    )
+                )
+            )
+
+        write_invalid("maybe")
+        registry = ProviderRegistry(settings_path=settings)
+        registry.reload()
+        write_invalid("nope")
+        registry.reload()
+        registry.reload()
+
+        warnings = [
+            record for record in caplog.records if "invalid catalog_discovery" in record.getMessage()
+        ]
+        assert len(warnings) == 2
+
 
 class TestCatalogDiscoveryOptOut:
     @pytest.mark.asyncio

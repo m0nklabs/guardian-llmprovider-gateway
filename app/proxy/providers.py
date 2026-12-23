@@ -185,6 +185,11 @@ class ProviderRegistry:
         # ``model_prefixes`` config.  Exact ``models`` entries always win
         # over prefix matches (see :meth:`get_provider_for_model`).
         self._prefix_to_provider: list[tuple[str, CloudProvider]] = []
+        # (provider name, raw invalid value) pairs already warned about while
+        # parsing ``catalog_discovery``. Survives :meth:`reload` so a hot
+        # reload repeating the same invalid value stays quiet; a changed
+        # invalid value is a new pair and warns again.
+        self._bad_catalog_discovery_warned: set[tuple[str, str]] = set()
         # Optional catalog probe injected via :meth:`set_catalog_probe` (G3,
         # 2026-09-02): used to disambiguate bare-name models whose namespace
         # prefix is claimed by more than one provider.  ``None`` keeps the
@@ -259,11 +264,14 @@ class ProviderRegistry:
             catalog_discovery = _normalize_bool_marker(raw_catalog_discovery)
             if catalog_discovery is None:
                 if raw_catalog_discovery is not None:
-                    logger.warning(
-                        "⚠️  Provider '%s' has invalid catalog_discovery '%s' — "
-                        "expected a boolean; keeping catalog discovery enabled",
-                        provider_name, raw_catalog_discovery,
-                    )
+                    warned_key = (provider_name, str(raw_catalog_discovery))
+                    if warned_key not in self._bad_catalog_discovery_warned:
+                        self._bad_catalog_discovery_warned.add(warned_key)
+                        logger.warning(
+                            "⚠️  Provider '%s' has invalid catalog_discovery '%s' — "
+                            "expected a boolean; keeping catalog discovery enabled",
+                            provider_name, raw_catalog_discovery,
+                        )
                 catalog_discovery = True
             allowlist = cfg.get("catalog_allowlist")
             if isinstance(allowlist, list):

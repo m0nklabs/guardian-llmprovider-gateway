@@ -107,7 +107,7 @@ catalog_discovery: false
 | Key | Default | Meaning |
 |---|---|---|
 | `catalog_url` | `/models` | Path appended to `base_url`. Changing it invalidates the cold-start catalog cache entry. |
-| `catalog_discovery` | `true` | Set `false` to disable catalog discovery for this provider: the refresh performs **no HTTP request**, the catalogue stays empty (including a previously persisted cache entry, which is not restored), and no failure warning repeats every refresh interval. Quoted booleans are accepted; an invalid value warns once at load and keeps discovery enabled. |
+| `catalog_discovery` | `true` | Set `false` to disable catalog discovery for this provider: the refresh performs **no HTTP request**, the catalogue stays empty (including a previously persisted cache entry, which is not restored), and no failure warning repeats every refresh interval. Quoted booleans are accepted; an invalid value warns once per provider and value (a hot reload repeating the same invalid value stays quiet, a changed invalid value warns again) and keeps discovery enabled. |
 
 The opt-out is explicit rather than inferred from `speech_adapter`: a provider
 without a model-list endpoint should not depend on a speech-specific field to
