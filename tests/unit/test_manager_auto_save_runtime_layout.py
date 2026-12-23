@@ -37,6 +37,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.engine.manager import ModelConfigError
 from app.gateway import caretaker_runtime as crt
 from tests.conftest import SAMPLE_MODELS_YAML
 from tests.unit.test_manager import _make_manager
@@ -446,7 +447,11 @@ def test_launch_capture_records_runtime_layout_and_sidecar_version_2(
     _wire(monkeypatch, client)
     meta = _save_and_meta(mgr, slots_dir)
     assert meta["version"] == 2
-    assert meta["layout"] == expected_layout
+    assert meta["layout"] == mgr._sidecar_layout_component(expected_layout)
+    assert meta["layout"]["fingerprint"] == expected_layout["fingerprint"]
+    # Raw argv/env stay in memory only: the sidecar carries hashes + binary.
+    assert "args" not in meta["layout"]
+    assert "env" not in meta["layout"]
     assert meta["fingerprint"] == captured["fingerprint"]
 
 
@@ -614,3 +619,299 @@ def test_same_context_hint_matches_and_different_hint_skips(
         asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
     assert client.restore_filenames == [f"auto_save_{MODEL}"]
     assert "runtime layout" in caplog.text
+
+
+# ── captured launch layout must agree with the rebuilt layout ───────────
+
+
+def test_overridden_launch_capture_disagrees_with_rebuilt_layout_and_skips_restore(
+    tmp_path: Path,
+    slots_dir: Path,
+    fake_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+):
+    """A launch-time override that build_runtime_config cannot reproduce must
+    not let a sidecar matching the rebuilt config restore into the overridden
+    live process."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, TARGET, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = TARGET
+    mgr.current_vision_enabled = False
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    # A state saved by a normal (config-rebuilt) launch: its sidecar matches
+    # the rebuilt layout.
+    mgr._capture_loaded_model_fingerprint(TARGET, enable_vision=False)
+    _save_and_meta(mgr, slots_dir, TARGET)
+    rebuilt = mgr._current_runtime_layout(TARGET)
+    assert rebuilt is not None
+    assert mgr._loaded_model_fingerprint["layout"]["fingerprint"] == (
+        rebuilt["fingerprint"]
+    )
+
+    # The live launch used an override that build_runtime_config would not
+    # produce (e.g. load(runtime_overrides=...)).
+    override_config = mgr.build_runtime_config(TARGET, enable_vision=False)
+    override_config["context"] = 1234
+    mgr._capture_loaded_model_fingerprint(
+        TARGET, runtime_config=override_config, enable_vision=False
+    )
+    assert mgr._loaded_model_fingerprint["layout"]["fingerprint"] != (
+        rebuilt["fingerprint"]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{TARGET}"))
+
+    assert client.restore_filenames == []
+    assert "runtime layout changed since the state was saved" in caplog.text
+
+
+def test_capture_missing_layout_with_matching_sidecar_skips_restore(
+    tmp_path: Path,
+    slots_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+):
+    """A capture for the model whose layout is missing/not a dict is treated
+    as stale before the recorded sidecar layout is compared."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, TARGET, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = TARGET
+    mgr.current_vision_enabled = False
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    mgr._capture_loaded_model_fingerprint(TARGET, enable_vision=False)
+    _save_and_meta(mgr, slots_dir, TARGET)
+    # Simulate a capture for the active model with no layout component.
+    fp, files = mgr._model_files_fingerprint(TARGET)
+    mgr._loaded_model_fingerprint = {
+        "model": TARGET,
+        "fingerprint": fp,
+        "files": files,
+    }
+
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{TARGET}"))
+
+    assert client.restore_filenames == []
+    assert "runtime layout changed since the state was saved" in caplog.text
+
+
+def test_switch_model_matching_capture_restores_and_agrees(
+    tmp_path: Path,
+    slots_dir: Path,
+    fake_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+):
+    """Pins switch_model's capture-before-restore ordering: the fresh launch
+    capture agrees with the rebuilt layout and a matching sidecar restores."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, TARGET, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace("/models/Qwen3-30B.gguf", str(shard1))
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+
+    mgr.current_model = TARGET
+    mgr._capture_loaded_model_fingerprint(TARGET, enable_vision=False)
+    _save_and_meta(mgr, slots_dir, TARGET)
+    mgr.current_model = MODEL
+
+    with (
+        patch.object(mgr, "_save_context", new_callable=AsyncMock),
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "verify_backend_model", new_callable=AsyncMock, return_value=True),
+    ):
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr.switch_model(TARGET, client_id="admin", force=True))
+
+    assert client.restore_filenames == [f"auto_save_{TARGET}"]
+    assert "stale slot state" not in caplog.text
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    rebuilt = mgr._current_runtime_layout(TARGET)
+    assert rebuilt is not None
+    assert captured["layout"]["fingerprint"] == rebuilt["fingerprint"]
+
+
+# ── capture failure is non-fatal and clears the capture ─────────────────
+
+
+def test_capture_config_error_clears_capture_without_raising(
+    tmp_path: Path,
+    slots_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+):
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr, capture=False)
+    mgr._loaded_model_fingerprint = {
+        "model": MODEL,
+        "fingerprint": "old-capture",
+        "files": [],
+        "layout": {"fingerprint": "old-layout"},
+    }
+
+    with patch.object(
+        mgr, "build_runtime_config", side_effect=ModelConfigError("no llama path")
+    ):
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            mgr._capture_loaded_model_fingerprint(MODEL)
+
+    assert mgr._loaded_model_fingerprint is None
+    assert "No loaded runtime layout captured" in caplog.text
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+def test_capture_layout_error_does_not_break_load(
+    tmp_path: Path,
+    slots_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+):
+    """A layout/stat failure during capture must not fail the load that just
+    brought llama-server up; it clears the capture so saves write no sidecar."""
+    mgr = _make_manager(tmp_path)
+    shard1, _ = _attach_shards(tmp_path, mgr, capture=False)
+    custom_yaml = SAMPLE_MODELS_YAML.replace(
+        "/models/GLM-4.7-Flash.gguf", str(shard1)
+    )
+    mgr.config_path.write_text(custom_yaml)
+    mgr._refresh_model_registry()
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    mgr._loaded_model_fingerprint = {
+        "model": MODEL,
+        "fingerprint": "old-capture",
+        "files": [],
+        "layout": {"fingerprint": "old-layout"},
+    }
+
+    with (
+        patch.object(mgr, "_stop_server", new_callable=AsyncMock),
+        patch.object(mgr, "_free_gpu_memory", new_callable=AsyncMock),
+        patch.object(mgr, "_start_server", new_callable=AsyncMock),
+        patch.object(mgr, "_wait_for_health", new_callable=AsyncMock, return_value=True),
+        patch.object(mgr, "_runtime_layout_identity", side_effect=OSError("stat boom")),
+    ):
+        with caplog.at_level(logging.WARNING, logger="model-manager"):
+            asyncio.run(mgr.load(MODEL))
+
+    assert mgr._loaded_model_fingerprint is None
+    assert "Loaded fingerprint not captured" in caplog.text
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._save_context(f"auto_save_{MODEL}"))
+    assert (slots_dir / f"auto_save_{MODEL}").exists()
+    assert not (slots_dir / f"auto_save_{MODEL}.meta.json").exists()
+    with caplog.at_level(logging.WARNING, logger="model-manager"):
+        asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == []
+    assert "no metadata for saved state" in caplog.text
+
+
+# ── sidecar must not persist raw args/env (secrets) ─────────────────────
+
+
+def test_sidecar_does_not_persist_raw_launch_args_or_env_secrets(
+    tmp_path: Path,
+    slots_dir: Path,
+    fake_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    secret = "hf_SUPERSECRETTOKEN_9f3a"
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr, capture=False)
+    mgr.models[MODEL]["extra_args"] = f"--api-key {secret}"
+    mgr.models[MODEL]["cuda_visible_devices"] = "0"
+    mgr.current_model = MODEL
+    mgr.current_vision_enabled = False
+    mgr._capture_loaded_model_fingerprint(MODEL)
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    # The in-memory capture still carries the effective args/env.
+    assert secret in captured["layout"]["args"]
+    assert captured["layout"]["env"] == {"CUDA_VISIBLE_DEVICES": "0"}
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    meta = _save_and_meta(mgr, slots_dir)
+    raw = (slots_dir / f"auto_save_{MODEL}.meta.json").read_text(encoding="utf-8")
+
+    assert secret not in raw
+    assert "api-key" not in raw
+    assert "CUDA_VISIBLE_DEVICES" not in raw
+    assert "args" not in meta["layout"]
+    assert "env" not in meta["layout"]
+    assert meta["layout"]["args_sha256"] == captured["layout"]["args_sha256"]
+    assert meta["layout"]["env_sha256"] == captured["layout"]["env_sha256"]
+    assert meta["layout"]["fingerprint"] == captured["layout"]["fingerprint"]
+    assert meta["layout"]["binary"]["path"] == str(fake_binary.resolve())
+
+    # The layout still matches on restore.
+    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]
+
+
+def test_sidecar_with_extra_raw_layout_fields_is_ignored_and_restores(
+    tmp_path: Path,
+    slots_dir: Path,
+    fake_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A sidecar written by the previous PR head (raw args/env in layout) is
+    still handled: only layout.fingerprint is compared."""
+    mgr = _make_manager(tmp_path)
+    _attach_shards(tmp_path, mgr)
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    fp, files = mgr._model_files_fingerprint(MODEL)
+
+    (slots_dir / f"auto_save_{MODEL}").write_bytes(b"saved-slot-state")
+    layout = mgr._sidecar_layout_component(captured["layout"])
+    layout["args"] = "--api-key leaked-token"
+    layout["env"] = {"CUDA_VISIBLE_DEVICES": "0"}
+    (slots_dir / f"auto_save_{MODEL}.meta.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "model": MODEL,
+                "fingerprint": fp,
+                "files": files,
+                "layout": layout,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _FakeLlamaClient(slots_dir)
+    _wire(monkeypatch, client)
+    asyncio.run(mgr._load_context(f"auto_save_{MODEL}"))
+    assert client.restore_filenames == [f"auto_save_{MODEL}"]

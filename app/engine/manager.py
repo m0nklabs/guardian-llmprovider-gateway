@@ -1794,11 +1794,11 @@ class ModelManager:
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
-            except (ValueError, KeyError, TypeError):
+            except (ModelConfigError, ValueError, KeyError, TypeError, OSError):
                 return None
         try:
             args_str, env_dict = self._build_args_string(runtime_config)
-        except (ModelConfigError, ValueError, KeyError, TypeError):
+        except (ModelConfigError, ValueError, KeyError, TypeError, OSError):
             return None
         binary = self._llama_server_binary_identity()
         args_sha256 = hashlib.sha256(args_str.encode("utf-8")).hexdigest()
@@ -1819,6 +1819,31 @@ class ModelManager:
             "env_sha256": env_sha256,
             "binary": binary,
         }
+
+    @staticmethod
+    def _sidecar_layout_component(layout: dict[str, Any]) -> dict[str, Any]:
+        """Persistable subset of a layout identity for the slot-state sidecar.
+
+        Restore only compares ``layout.fingerprint``; the raw argv/env can
+        carry launch-time credentials (e.g. ``--api-key`` or a token in
+        ``extra_args``/env) and must not be copied into the plaintext
+        ``auto_save_<model>.meta.json`` under the slots directory.  The
+        hashes and the non-secret binary identity are enough to document and
+        compare the layout.  Extra fields on an older sidecar are ignored.
+        """
+        safe: dict[str, Any] = {
+            "fingerprint": layout.get("fingerprint"),
+            "args_sha256": layout.get("args_sha256"),
+            "env_sha256": layout.get("env_sha256"),
+        }
+        binary = layout.get("binary")
+        if isinstance(binary, dict):
+            safe["binary"] = {
+                key: binary[key]
+                for key in ("path", "available", "size", "mtime_ns")
+                if key in binary
+            }
+        return safe
 
     def _current_runtime_layout(self, model_name: str) -> dict[str, Any] | None:
         """Effective launch layout for ``model_name`` from the CURRENT config.
@@ -1878,36 +1903,50 @@ class ModelManager:
         entry) also clears the capture: no sidecar is written and the
         restore skips.
         """
-        fingerprint, files = self._model_files_fingerprint(model_name)
-        if fingerprint is None:
-            self._loaded_model_fingerprint = None
-            logger.info(
-                "No loaded model fingerprint captured for %s: model files "
-                "not found",
-                clean_log_value(model_name),
+        # Capture is best-effort and must never fail a launch: a config or
+        # layout-build error clears the capture (saves then write no sidecar
+        # and restores safe-skip) instead of raising from switch_model before
+        # post-switch verification or from load after the server is up.
+        try:
+            fingerprint, files = self._model_files_fingerprint(model_name)
+            if fingerprint is None:
+                self._loaded_model_fingerprint = None
+                logger.info(
+                    "No loaded model fingerprint captured for %s: model files "
+                    "not found",
+                    clean_log_value(model_name),
+                )
+                return
+            layout = self._runtime_layout_identity(
+                model_name,
+                runtime_config=runtime_config,
+                enable_vision=enable_vision,
+                context_hint=context_hint,
             )
-            return
-        layout = self._runtime_layout_identity(
-            model_name,
-            runtime_config=runtime_config,
-            enable_vision=enable_vision,
-            context_hint=context_hint,
-        )
-        if layout is None or not layout.get("fingerprint"):
+            if layout is None or not layout.get("fingerprint"):
+                self._loaded_model_fingerprint = None
+                logger.warning(
+                    "No loaded runtime layout captured for %s: no llama launch "
+                    "config to fingerprint; saves write no sidecar and "
+                    "restores skip",
+                    clean_log_value(model_name),
+                )
+                return
+            self._loaded_model_fingerprint = {
+                "model": model_name,
+                "fingerprint": fingerprint,
+                "files": files,
+                "layout": layout,
+                "context_hint": context_hint,
+            }
+        except (ModelConfigError, ValueError, KeyError, TypeError, OSError) as exc:
             self._loaded_model_fingerprint = None
-            logger.info(
-                "No loaded runtime layout captured for %s: no llama launch "
-                "config to fingerprint",
+            logger.warning(
+                "Loaded fingerprint not captured for %s: runtime layout/config "
+                "error (%s); saves write no sidecar and restores skip",
                 clean_log_value(model_name),
+                clean_log_value(exc),
             )
-            return
-        self._loaded_model_fingerprint = {
-            "model": model_name,
-            "fingerprint": fingerprint,
-            "files": files,
-            "layout": layout,
-            "context_hint": context_hint,
-        }
 
     def _write_auto_save_meta(self, filename: str) -> None:
         model_name = self._auto_save_model_name(filename)
@@ -1959,7 +1998,7 @@ class ModelManager:
             "model": model_name,
             "fingerprint": fingerprint,
             "files": files,
-            "layout": layout,
+            "layout": self._sidecar_layout_component(layout),
             "recorded_at": datetime.now(UTC).isoformat(),
         }
         try:
@@ -2073,6 +2112,20 @@ class ModelManager:
                 clean_log_value(filename),
             )
             return True, "runtime layout cannot be verified"
+        loaded = self._loaded_model_fingerprint
+        if isinstance(loaded, dict) and loaded.get("model") == model_name:
+            captured_layout = loaded.get("layout")
+            if (
+                not isinstance(captured_layout, dict)
+                or not captured_layout.get("fingerprint")
+                or captured_layout.get("fingerprint")
+                != current_layout["fingerprint"]
+            ):
+                # The layout captured from the actual launch config (which
+                # may carry launch-time overrides that build_runtime_config
+                # cannot reproduce) disagrees with the rebuilt layout: the
+                # live server may not run what the sidecar matched.
+                return True, "runtime layout changed since the state was saved"
         if recorded_layout.get("fingerprint") != current_layout["fingerprint"]:
             return True, "runtime layout changed since the state was saved"
         return False, ""
