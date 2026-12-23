@@ -342,11 +342,12 @@ def test_switch_model_captures_loaded_fingerprint_on_launch(
 
     fp, files = mgr._model_files_fingerprint(TARGET)
     assert fp is not None
-    assert mgr._loaded_model_fingerprint == {
-        "model": TARGET,
-        "fingerprint": fp,
-        "files": files,
-    }
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    assert captured["model"] == TARGET
+    assert captured["fingerprint"] == fp
+    assert captured["files"] == files
+    assert captured["layout"]["fingerprint"]
 
 
 def test_load_captures_loaded_fingerprint_on_launch(
@@ -372,11 +373,12 @@ def test_load_captures_loaded_fingerprint_on_launch(
 
     fp, files = mgr._model_files_fingerprint(MODEL)
     assert fp is not None
-    assert mgr._loaded_model_fingerprint == {
-        "model": MODEL,
-        "fingerprint": fp,
-        "files": files,
-    }
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    assert captured["model"] == MODEL
+    assert captured["fingerprint"] == fp
+    assert captured["files"] == files
+    assert captured["layout"]["fingerprint"]
 
 
 def test_mark_loaded_by_caretaker_fresh_load_true_captures(
@@ -395,11 +397,12 @@ def test_mark_loaded_by_caretaker_fresh_load_true_captures(
 
     fp, files = mgr._model_files_fingerprint(MODEL)
     assert fp is not None
-    assert mgr._loaded_model_fingerprint == {
-        "model": MODEL,
-        "fingerprint": fp,
-        "files": files,
-    }
+    captured = mgr._loaded_model_fingerprint
+    assert captured is not None
+    assert captured["model"] == MODEL
+    assert captured["fingerprint"] == fp
+    assert captured["files"] == files
+    assert captured["layout"]["fingerprint"]
 
 
 def test_mark_loaded_by_caretaker_fresh_load_false_retains_same_model_capture(
@@ -415,7 +418,11 @@ def test_mark_loaded_by_caretaker_fresh_load_false_retains_same_model_capture(
     loaded_before = mgr._loaded_model_fingerprint
     assert mgr._loaded_model_fingerprint is not None
     fp, files = mgr._model_files_fingerprint(MODEL)
-    assert loaded_before == {"model": MODEL, "fingerprint": fp, "files": files}
+    assert loaded_before is not None
+    assert loaded_before["model"] == MODEL
+    assert loaded_before["fingerprint"] == fp
+    assert loaded_before["files"] == files
+    assert loaded_before["layout"]["fingerprint"]
 
     mgr.mark_loaded_by_caretaker(
         MODEL, enable_vision=False, llama_launch=True, fresh_load=False
@@ -526,11 +533,12 @@ def test_caretaker_ensure_fresh_load_controls_loaded_fingerprint(
     meta_path = slots_dir / f"auto_save_{MODEL}.meta.json"
     if fresh_load:
         fp, files = mgr._model_files_fingerprint(MODEL)
-        assert mgr._loaded_model_fingerprint == {
-            "model": MODEL,
-            "fingerprint": fp,
-            "files": files,
-        }
+        captured = mgr._loaded_model_fingerprint
+        assert captured is not None
+        assert captured["model"] == MODEL
+        assert captured["fingerprint"] == fp
+        assert captured["files"] == files
+        assert captured["layout"]["fingerprint"]
         assert meta_path.exists()
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         assert meta["fingerprint"] == fp
