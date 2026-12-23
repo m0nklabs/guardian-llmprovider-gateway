@@ -243,6 +243,125 @@ models:
     assert capability["status"] == "unverified"
 
 
+def test_native_vision_signature_tracks_base_url_and_pack_path(tmp_path):
+    basalt_config = tmp_path / "basalt_config.json"
+
+    def write_basalt(pack_path):
+        basalt_config.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "models": [
+                        {
+                            "alias": "Nemo",
+                            "model": pack_path,
+                            "vision": "dynamic",
+                        }
+                    ],
+                }
+            )
+        )
+
+    write_basalt("/models/Nemo-a.basalt")
+    models_yaml = tmp_path / "models.yaml"
+
+    def write_models(base_url, provider_url):
+        models_yaml.write_text(
+            f"""\
+engine_urls:
+    basalt: {provider_url}
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+                    base_url: {base_url}
+"""
+        )
+
+    write_models("http://127.0.0.1:11470/v1", "http://127.0.0.1:11470/v1")
+    registry = ModelRegistry(str(models_yaml))
+    registry.mark_vision_validation("Nemo", "supported")
+
+    # Same values: the cached signature preserves the validated status.
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "supported"
+
+    original = models_yaml.stat()
+    write_models("http://127.0.0.1:11471/v1", "http://127.0.0.1:11470/v1")
+    os.utime(
+        models_yaml,
+        ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000),
+    )
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "unverified"
+
+    registry.mark_vision_validation("Nemo", "supported")
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "supported"
+
+    original = models_yaml.stat()
+    write_models("http://127.0.0.1:11471/v1", "http://127.0.0.1:11472/v1")
+    os.utime(
+        models_yaml,
+        ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000),
+    )
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "unverified"
+
+    registry.mark_vision_validation("Nemo", "supported")
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "supported"
+
+    original = basalt_config.stat()
+    write_basalt("/models/Nemo-b.basalt")
+    os.utime(
+        basalt_config,
+        ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000),
+    )
+    registry.refresh_models()
+    assert registry.get_vision_capability("Nemo")["status"] == "unverified"
+
+
+@pytest.mark.parametrize("default_line", ["", "        default_engine: strata\n"])
+def test_multi_engine_model_detects_basalt_variant_without_basalt_default(
+    tmp_path, default_line
+):
+    basalt_config = tmp_path / "basalt_config.json"
+    basalt_config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"alias": "Nemo", "vision": "dynamic"}],
+            }
+        )
+    )
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(
+        f"""\
+models:
+    Nemo:
+{default_line}        engines:
+            strata: {{}}
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+    )
+
+    registry = ModelRegistry(str(models_yaml))
+
+    capability = registry.get_vision_capability("Nemo")
+    assert capability["configured"] is True
+    assert capability["native"] is True
+    assert capability["engine"] == "basalt"
+    assert capability["status"] == "unverified"
+
+
 @pytest.mark.asyncio
 async def test_preflight_native_vision_probes_engine_without_mmproj(monkeypatch):
     manager = _FakeManager(_native_capability())
@@ -287,6 +406,10 @@ async def test_preflight_mmproj_vision_still_requires_mmproj(monkeypatch):
 
     assert result is not None
     assert result.status_code == 400
+    payload = json.loads(result.body)
+    assert payload["error"]["code"] == "mmproj_missing"
+    assert payload["error"]["type"] == "invalid_request_error"
+    assert "mmproj" in payload["error"]["message"]
 
 
 @pytest.mark.asyncio

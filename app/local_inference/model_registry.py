@@ -116,7 +116,7 @@ class _NativeVision:
     configured.
     """
 
-    vision: tuple[str, str, str] | None = None
+    vision: tuple[str, ...] | None = None
     error: str | None = None
     engine: str | None = None
     config_path: str | None = None
@@ -145,6 +145,11 @@ class ModelRegistry:
         # every registry accessor call, so re-reading these JSON files each
         # time put synchronous file I/O on the per-request path.
         self._basalt_config_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+        # Provider-level engine bases from the same registry document. The
+        # routing probe target comes from ``engine_urls``; the vision
+        # signature includes the value so a backend move invalidates cached
+        # validation.
+        self._engine_urls: dict[str, Any] = {}
         # Runtime state mirror (the authoritative values live on the bound
         # lifecycle owner; these provide a sane standalone default).
         self._current_model: str | None = None
@@ -239,10 +244,13 @@ class ModelRegistry:
             return self._config_cache[1]
         if not self.config_path.exists():
             logger.warning(f"Config not found at {self.config_path}")
+            self._engine_urls = {}
             return {}
         with open(self.config_path, "r", encoding="utf-8") as f:
             doc = yaml.safe_load(f) or {}
         cfg = doc.get("models", {}) or {}
+        raw_engine_urls = doc.get("engine_urls")
+        self._engine_urls = raw_engine_urls if isinstance(raw_engine_urls, dict) else {}
         launch_source = doc.get("launch_settings_file")
         if launch_source:
             self._merge_launch_settings(cfg, str(launch_source))
@@ -394,66 +402,95 @@ class ModelRegistry:
     ) -> _NativeVision:
         """Resolve engine-native image encoder configuration for a model.
 
-        Only a configured engine variant is inspected (``default_engine`` or
-        the sole variant). Basalt keeps its ``vision`` switch in its own JSON
-        router config, per alias or at the engine level; the GUI/registry must
-        read that file instead of demanding a separate ``mmproj`` path.
+        The ``default_engine`` variant (or the sole variant) is inspected
+        first, then the remaining declared variants — the same variant
+        selection the engine-suffix routing uses. A model whose default is
+        another engine but which declares a Basalt variant with a referenced
+        router config is still detected here, so an image request aimed at
+        ``<model>@basalt`` does not fail as text-only. Basalt keeps its
+        ``vision`` switch in its own JSON router config, per alias or at the
+        engine level; the GUI/registry must read that file instead of demanding
+        a separate ``mmproj`` path. The resolved tuple carries every value that
+        selects the backend target (engine, config path, vision mode, model
+        pack path and Basalt base URL) so a target change invalidates cached
+        validation.
         A referenced config that is missing, unreadable or invalid is returned
         as ``error`` so sync can report the model as ``misconfigured``.
         """
         engines = config.get("engines")
         if not isinstance(engines, dict) or not engines:
             return _NativeVision()
-        selected = config.get("default_engine")
-        variant: Any = None
-        if isinstance(selected, str) and selected in engines:
-            variant = engines.get(selected)
-        elif len(engines) == 1:
-            variant = next(iter(engines.values()))
-        if not isinstance(variant, dict):
-            return _NativeVision()
-        engine = str(variant.get("engine") or selected or "").strip()
-        if engine != "basalt":
-            return _NativeVision()
-        engine_config = variant.get("basalt")
-        if not isinstance(engine_config, dict):
-            return _NativeVision()
-        config_path = str(engine_config.get("config") or "").strip()
-        if not config_path:
-            return _NativeVision()
-        document, error = self._load_basalt_config_document(config_path, model_name)
-        if error is not None:
-            return _NativeVision(error=error, engine=engine, config_path=config_path)
-        if document is None:
-            return _NativeVision()
-        engine_section = document.get("engine")
-        if not isinstance(engine_section, dict):
-            engine_section = {}
-        models = document.get("models")
-        if not isinstance(models, list):
+        default_engine = config.get("default_engine")
+        selected_key = (
+            default_engine.strip()
+            if isinstance(default_engine, str) and default_engine.strip() in engines
+            else None
+        )
+        ordered: list[tuple[Any, Any]] = []
+        if selected_key is not None:
+            ordered.append((selected_key, engines[selected_key]))
+        for key, value in engines.items():
+            if key != selected_key:
+                ordered.append((key, value))
+
+        for key, variant in ordered:
+            if not isinstance(variant, dict):
+                continue
+            engine = str(variant.get("engine") or key or "").strip()
+            if engine != "basalt":
+                continue
+            engine_config = variant.get("basalt")
+            if not isinstance(engine_config, dict):
+                continue
+            config_path = str(engine_config.get("config") or "").strip()
+            if not config_path:
+                continue
+            document, error = self._load_basalt_config_document(config_path, model_name)
+            if error is not None:
+                return _NativeVision(error=error, engine=engine, config_path=config_path)
+            if document is None:
+                return _NativeVision()
+            engine_section = document.get("engine")
+            if not isinstance(engine_section, dict):
+                engine_section = {}
+            models = document.get("models")
+            if not isinstance(models, list):
+                return _NativeVision(
+                    error=f"basalt vision config has no models list: {config_path}",
+                    engine=engine,
+                    config_path=config_path,
+                )
+            entry: dict[str, Any] | None = None
+            for candidate in models:
+                if (
+                    isinstance(candidate, dict)
+                    and str(candidate.get("alias") or "").strip() == model_name
+                ):
+                    entry = candidate
+                    break
+            if entry is None:
+                return _NativeVision()
+            vision = entry.get("vision") if "vision" in entry else engine_section.get("vision")
+            if not self._basalt_vision_enabled(vision):
+                return _NativeVision()
+            pack_path = str(entry.get("model") or "").strip()
+            base_url = str(engine_config.get("base_url") or "").strip()
+            provider_base_url = self._engine_urls.get(engine)
+            if not isinstance(provider_base_url, str):
+                provider_base_url = ""
             return _NativeVision(
-                error=f"basalt vision config has no models list: {config_path}",
+                vision=(
+                    engine,
+                    config_path,
+                    str(vision).strip(),
+                    pack_path,
+                    base_url,
+                    provider_base_url.strip(),
+                ),
                 engine=engine,
                 config_path=config_path,
             )
-        entry: dict[str, Any] | None = None
-        for candidate in models:
-            if (
-                isinstance(candidate, dict)
-                and str(candidate.get("alias") or "").strip() == model_name
-            ):
-                entry = candidate
-                break
-        if entry is None:
-            return _NativeVision()
-        vision = entry.get("vision") if "vision" in entry else engine_section.get("vision")
-        if not self._basalt_vision_enabled(vision):
-            return _NativeVision()
-        return _NativeVision(
-            vision=(engine, config_path, str(vision).strip()),
-            engine=engine,
-            config_path=config_path,
-        )
+        return _NativeVision()
 
     def _load_basalt_config_document(
         self, config_path: str, model_name: str
@@ -820,11 +857,10 @@ class ModelRegistry:
     def _vision_signature(
         self,
         config: dict,
-        native_vision: tuple[str, str, str] | None = None,
+        native_vision: tuple[str, ...] | None = None,
     ) -> tuple[str, ...]:
         if native_vision is not None:
-            engine, config_path, mode = native_vision
-            return ("engine", engine, config_path, mode)
+            return ("engine", *native_vision)
         return (
             str(config.get("path", "")).strip(),
             str(self._resolve_vision_mmproj(config) or "").strip(),
@@ -863,7 +899,7 @@ class ModelRegistry:
             )
 
             if not mmproj and native_vision.vision is not None:
-                engine, _, _ = native_vision.vision
+                engine = native_vision.engine or native_vision.vision[0]
                 if (
                     existing
                     and existing.signature == signature
