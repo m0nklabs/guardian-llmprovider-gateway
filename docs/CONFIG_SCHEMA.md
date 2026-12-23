@@ -77,25 +77,42 @@ config/
 | `capture`, `grammar`, `cloud_retry`, `failover_health` | `global.settings.yaml` |
 | `failover_groups` (failover.py) | `global.settings.yaml` |
 
-## 4. Catalog-endpoint als provider-default
+## 4. Catalog endpoint and discovery as provider settings
 
-Per provider optioneel `catalog_url` (default `/models`):
+Each provider may set `catalog_url` (default `/models`):
 
 ```yaml
-# providers.settings.yaml
-providers:
-  openrouter:
-    base_url: https://openrouter.ai/api/v1
-    api_key: ${OPENROUTER_API_KEY}
-    timeout_seconds: 1200
-    model_prefixes: [...]
-# providers.overrides.yaml — afwijkingen
-providers:
-  openrouter:
-    catalog_url: /models/user   # alleen echt toegankelijke (guardrails/privacy gefilterd)
+# config/providers/openrouter.settings.yaml
+enabled: true
+base_url: https://openrouter.ai/api/v1
+api_key: ${OPENROUTER_API_KEY}
+timeout_seconds: 1200
+model_prefixes: [...]
+catalog_url: /models/user   # only genuinely reachable models (guardrails/privacy filtered)
 ```
 
 `app/proxy/cloud_catalog.py`: `url = f"{provider.base_url}{provider.catalog_url or '/models'}"`.
+An empty/whitespace `catalog_url` is normalised to `None` by
+`app/proxy/providers.py` and therefore falls back to `/models`; it is not a
+sentinel for "no catalog".
+
+A provider that cannot enumerate its models opts out explicitly with
+`catalog_discovery`:
+
+```yaml
+# config/providers/fish.audio.settings.yaml (speech-only provider)
+catalog_discovery: false
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `catalog_url` | `/models` | Path appended to `base_url`. Changing it invalidates the cold-start catalog cache entry. |
+| `catalog_discovery` | `true` | Set `false` to disable catalog discovery for this provider: the refresh performs **no HTTP request**, the catalogue stays empty (including a previously persisted cache entry, which is not restored), and no failure warning repeats every refresh interval. Quoted booleans are accepted; an invalid value warns once at load and keeps discovery enabled. |
+
+The opt-out is explicit rather than inferred from `speech_adapter`: a provider
+without a model-list endpoint should not depend on a speech-specific field to
+stop being polled. Default behaviour for providers that omit the key is
+unchanged.
 
 ### 4b. Reference catalog sources (OpenRouter-parity metadata)
 

@@ -10,6 +10,9 @@ For every *enabled and configured* provider this module:
 
 - Fetches ``{base_url}/models`` using the provider's settings API key
   (``providers.<name>.api_key`` → ``$ENV``).
+- Skips the fetch entirely for a provider configured with
+  ``catalog_discovery: false``: no HTTP request is made, the catalogue stays
+  empty, and no failure warning is repeated every refresh interval.
 - Normalizes each upstream model id to ``{brand}/{model}`` so the
   ``{provider}/{brand}/{model}`` address is structurally identical across
   providers.  A bare upstream id (no ``/``) is prefixed with the provider's
@@ -173,6 +176,10 @@ class CloudModelCatalog:
         # provider name -> {"fetched_at": float, "models": {normalized_id: upstream_id}}
         self._catalogs: dict[str, dict[str, Any]] = {}
         self._overrides: dict[str, dict[str, Any]] = {}
+        # provider name -> signature of the last failed catalog outcome. Used
+        # to log a refresh failure once per state change instead of on every
+        # poll (issue #202); cleared on a successful refresh.
+        self._failure_signatures: dict[str, str] = {}
 
         self._load_overrides()
         self._load_disk_cache()
@@ -236,6 +243,10 @@ class CloudModelCatalog:
             if not isinstance(raw, dict):
                 return
             for provider in self._registry.get_enabled_providers():
+                if not provider.catalog_discovery:
+                    # Catalog discovery is explicitly disabled: never restore
+                    # a previously cached list for this provider.
+                    continue
                 stored = raw.get(provider.name)
                 if not (isinstance(stored, dict) and isinstance(stored.get("models"), dict)):
                     continue
@@ -356,6 +367,14 @@ class CloudModelCatalog:
         enabled_names = {p.name for p in self._registry.get_enabled_providers()}
         for stale in [p for p in self._catalogs if p not in enabled_names]:
             self._catalogs.pop(stale, None)
+        for stale in [p for p in self._failure_signatures if p not in enabled_names]:
+            self._failure_signatures.pop(stale, None)
+        # A provider that opted out of catalog discovery (possibly via a hot
+        # config reload) must not keep advertising a previously fetched list.
+        for provider in self._registry.get_enabled_providers():
+            if not provider.catalog_discovery:
+                self._catalogs.pop(provider.name, None)
+                self._failure_signatures.pop(provider.name, None)
 
     # ── Brand normalization ───────────────────────────────────────────
 
@@ -506,12 +525,48 @@ class CloudModelCatalog:
             return False
         return bool(data.get("auth_error"))
 
+    def _log_refresh_failure(
+        self,
+        provider_name: str,
+        signature: str,
+        message: str,
+        *args: Any,
+    ) -> None:
+        """Log a catalog-refresh failure once per changed outcome state.
+
+        A provider that fails on every poll (e.g. it has no ``/models``
+        endpoint) must not emit the same warning on every refresh interval. The
+        first occurrence of a failure state is logged at warning level; later
+        polls with the same signature are quiet (debug only). A different
+        failure warns again, and a successful refresh clears the state
+        (:meth:`_clear_refresh_failure`) so a later failure warns afresh.
+        """
+        if self._failure_signatures.get(provider_name) == signature:
+            logger.debug(
+                "Cloud catalog refresh still failing for '%s' (unchanged state): %s",
+                provider_name,
+                signature,
+            )
+            return
+        self._failure_signatures[provider_name] = signature
+        logger.warning(message, *args)
+
+    def _clear_refresh_failure(self, provider_name: str) -> None:
+        """Reset the failure signature after a successful refresh."""
+        self._failure_signatures.pop(provider_name, None)
+
     async def refresh_provider(self, provider: CloudProvider) -> dict[str, str]:
         """Fetch and normalize one provider's catalog.
 
         Returns ``{normalized_id: upstream_id}``.  On failure the previously
         cached list is kept (persisted from last successful run).
         """
+        if not provider.catalog_discovery:
+            # Explicit opt-out (``catalog_discovery: false``): perform NO HTTP
+            # request, keep the catalogue empty and emit no warning.
+            self._catalogs.pop(provider.name, None)
+            self._failure_signatures.pop(provider.name, None)
+            return {}
         headers = ProviderRegistry.build_forward_headers(provider)
         catalog_path = provider.catalog_url or "/models"
         url = f"{provider.base_url}{catalog_path}"
@@ -531,8 +586,11 @@ class CloudModelCatalog:
             resp = getattr(exc, "response", None)
             if resp is not None and getattr(resp, "status_code", None) in (401, 403):
                 auth_error = True
+            status = getattr(resp, "status_code", None)
             self._set_auth_error(provider.name, auth_error)
-            logger.warning(
+            self._log_refresh_failure(
+                provider.name,
+                f"fetch:{type(exc).__name__}:{status}:{exc}",
                 "⚠️  Cloud catalog fetch failed for provider '%s' (%s)%s; keeping last successful list",
                 provider.name,
                 exc,
@@ -549,7 +607,12 @@ class CloudModelCatalog:
         entries = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(entries, list):
             self._set_auth_error(provider.name, False)
-            logger.warning("⚠️  Provider '%s' /v1/models returned no 'data' list", provider.name)
+            self._log_refresh_failure(
+                provider.name,
+                "no-data-list",
+                "⚠️  Provider '%s' /v1/models returned no 'data' list",
+                provider.name,
+            )
             return dict(self._catalogs.get(provider.name, {}).get("models", {}))
 
         for entry in entries:
@@ -587,7 +650,12 @@ class CloudModelCatalog:
             metadata_by_model[norm] = self.extract_model_metadata(entry)
         if not normalized:
             self._set_auth_error(provider.name, False)
-            logger.warning("⚠️  Provider '%s' /v1/models returned an empty catalog", provider.name)
+            self._log_refresh_failure(
+                provider.name,
+                "empty-catalog",
+                "⚠️  Provider '%s' /v1/models returned an empty catalog",
+                provider.name,
+            )
             return dict(self._catalogs.get(provider.name, {}).get("models", {}))
 
         self._catalogs[provider.name] = {
@@ -599,6 +667,7 @@ class CloudModelCatalog:
             "metadata": metadata_by_model,
             "auth_error": False,
         }
+        self._clear_refresh_failure(provider.name)
         self._persist_cache()
         logger.info(
             "☁️  Cloud catalog refreshed for provider '%s': %d model(s), %d with reasoning metadata",
@@ -611,6 +680,8 @@ class CloudModelCatalog:
     async def refresh_all(self) -> None:
         """Fetch every enabled+configured provider catalog concurrently-ish."""
         for provider in self._registry.get_enabled_providers():
+            if not provider.catalog_discovery:
+                continue
             if not provider.is_configured:
                 logger.info("☁️  Provider '%s' has no API key; skipping catalog fetch", provider.name)
                 continue
@@ -654,6 +725,8 @@ class CloudModelCatalog:
         """Refresh a provider's catalog only when its TTL has elapsed."""
         provider = self._registry._providers.get(provider_name)
         if provider is None or not provider.is_configured:
+            return
+        if not provider.catalog_discovery:
             return
         if not self.is_stale(provider_name):
             return

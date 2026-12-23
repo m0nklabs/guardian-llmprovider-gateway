@@ -108,6 +108,12 @@ class CloudProvider:
     # models actually reachable through its guardrails/privacy filters, e.g.
     # openrouter -> "/models/user". Empty/None -> "/models".
     catalog_url: str | None = None
+    # Catalog discovery opt-out (default on). When False the catalog refresh
+    # performs NO HTTP request for this provider and its catalogue stays empty
+    # (no repeating fetch-failure warning). Explicit opt-out beats inferring
+    # from ``speech_adapter``: a provider that cannot enumerate models is
+    # indistinguishable from a misconfigured one otherwise. See issue #202.
+    catalog_discovery: bool = True
     # Optional allowlist of normalized {brand}/{model} ids to advertise from the
     # dynamic catalog. Used e.g. for NVIDIA's free tier, whose /v1/models lists
     # every model regardless of what the free token can actually reach. When
@@ -246,6 +252,19 @@ class ProviderRegistry:
             catalog_url = cfg.get("catalog_url")
             if isinstance(catalog_url, str):
                 catalog_url = catalog_url.strip() or None
+            # Explicit catalog-discovery opt-out (default: discovery enabled).
+            # Quoted booleans are normalised like ``local``/``managed``; an
+            # unparseable value fails open to the default with a warning.
+            raw_catalog_discovery = cfg.get("catalog_discovery")
+            catalog_discovery = _normalize_bool_marker(raw_catalog_discovery)
+            if catalog_discovery is None:
+                if raw_catalog_discovery is not None:
+                    logger.warning(
+                        "⚠️  Provider '%s' has invalid catalog_discovery '%s' — "
+                        "expected a boolean; keeping catalog discovery enabled",
+                        provider_name, raw_catalog_discovery,
+                    )
+                catalog_discovery = True
             allowlist = cfg.get("catalog_allowlist")
             if isinstance(allowlist, list):
                 allowlist = [str(a).strip() for a in allowlist if isinstance(a, str) and a.strip()] or None
@@ -325,6 +344,7 @@ class ProviderRegistry:
                 timeout_seconds=timeout,
                 extra_headers=extra_headers,
                 catalog_url=catalog_url,
+                catalog_discovery=catalog_discovery,
                 catalog_allowlist=allowlist,
                 brand=brand,
                 managed=managed,
