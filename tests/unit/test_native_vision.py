@@ -355,11 +355,286 @@ models:
 
     registry = ModelRegistry(str(models_yaml))
 
-    capability = registry.get_vision_capability("Nemo")
+    capability = registry.get_vision_capability("Nemo", engine="basalt")
     assert capability["configured"] is True
     assert capability["native"] is True
     assert capability["engine"] == "basalt"
     assert capability["status"] == "unverified"
+
+    default_capability = registry.get_vision_capability("Nemo")
+    assert default_capability["configured"] is False
+    assert default_capability["status"] == "text_only"
+
+
+def _multi_engine_vision_registry(tmp_path):
+    basalt_config = tmp_path / "basalt_config.json"
+    basalt_config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"alias": "Nemo", "vision": "dynamic"}],
+            }
+        )
+    )
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(
+        f"""\
+models:
+    Nemo:
+        default_engine: strata
+        engines:
+            strata: {{}}
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+    )
+    return ModelRegistry(str(models_yaml))
+
+
+class _RegistryVisionManager:
+    def __init__(self, registry):
+        self.registry = registry
+
+    def get_vision_capability(self, model_name, engine=None):
+        return self.registry.get_vision_capability(model_name, engine=engine)
+
+    def mark_vision_validation(
+        self, model_name, status, error=None, engine=None
+    ):
+        self.registry.mark_vision_validation(
+            model_name, status, error, engine=engine
+        )
+
+
+class _PerEngineCapabilityManager:
+    def __init__(self, capabilities):
+        self.capabilities = capabilities
+
+    def get_vision_capability(self, model_name, engine=None):
+        return dict(self.capabilities[(model_name, engine)])
+
+    def mark_vision_validation(
+        self, model_name, status, error=None, engine=None
+    ):
+        capability = dict(self.capabilities[(model_name, engine)])
+        capability.update(
+            status=status,
+            validated=status in {"supported", "unsupported", "loading", "load_failed"},
+            last_error=error,
+        )
+        self.capabilities[(model_name, engine)] = capability
+
+
+def test_multi_engine_vision_capability_is_scoped_per_engine(tmp_path):
+    registry = _multi_engine_vision_registry(tmp_path)
+
+    basalt = registry.get_vision_capability("Nemo", engine="basalt")
+    strata = registry.get_vision_capability("Nemo", engine="strata")
+    default = registry.get_vision_capability("Nemo")
+    assert basalt["configured"] is True
+    assert basalt["native"] is True
+    assert basalt["engine"] == "basalt"
+    assert strata["configured"] is False
+    assert strata["status"] == "text_only"
+    assert default["configured"] is False
+    assert default["status"] == "text_only"
+
+    registry.mark_vision_validation("Nemo", "supported", engine="basalt")
+    assert (
+        registry.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+    assert (
+        registry.get_vision_capability("Nemo", engine="strata")["status"]
+        == "text_only"
+    )
+    assert registry.get_vision_capability("Nemo")["status"] == "text_only"
+
+    registry.reset_vision_validation("Nemo", engine="strata")
+    assert (
+        registry.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+    registry.reset_vision_validation("Nemo")
+    assert (
+        registry.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "unverified"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_validates_multi_engine_vision_per_engine(
+    tmp_path, monkeypatch
+):
+    registry = _multi_engine_vision_registry(tmp_path)
+    manager = _RegistryVisionManager(registry)
+    monkeypatch.setattr(normalization, "_model_manager", manager)
+    monkeypatch.setattr(normalization, "_queue_headers", lambda *a, **k: {})
+    calls = []
+
+    async def fake_probe(model_name, backend_url=None, engine=None):
+        calls.append((model_name, backend_url, engine))
+        manager.mark_vision_validation(model_name, "supported", engine=engine)
+        return manager.get_vision_capability(model_name, engine=engine)
+
+    monkeypatch.setattr(normalization, "probe_multimodal_runtime", fake_probe)
+    basalt_url = "http://127.0.0.1:11470"
+    strata_url = "http://127.0.0.1:11600"
+
+    result = await normalization.preflight_multimodal_request(
+        "Nemo", "req-basalt", 0.0, backend_url=basalt_url, engine="basalt"
+    )
+    assert result is None
+    assert calls == [("Nemo", basalt_url, "basalt")]
+    assert (
+        manager.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+
+    # The text engine's request must not inherit Basalt's validated status.
+    calls.clear()
+    text_result = await normalization.preflight_multimodal_request(
+        "Nemo", "req-strata", 0.0, backend_url=strata_url, engine="strata"
+    )
+    assert text_result is not None
+    assert text_result.status_code == 400
+    assert json.loads(text_result.body)["error"]["code"] == "vision_not_configured"
+    assert calls == []
+    assert (
+        manager.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+    assert (
+        manager.get_vision_capability("Nemo", engine="strata")["status"]
+        == "text_only"
+    )
+
+    # A text-engine failure must not block Basalt from probing its backend.
+    registry.reset_vision_validation("Nemo", engine="basalt")
+    manager.mark_vision_validation(
+        "Nemo", "unsupported", "text engine rejected image", engine="strata"
+    )
+    calls.clear()
+    result = await normalization.preflight_multimodal_request(
+        "Nemo", "req-basalt-2", 0.0, backend_url=basalt_url, engine="basalt"
+    )
+    assert result is None
+    assert calls == [("Nemo", basalt_url, "basalt")]
+    assert (
+        manager.get_vision_capability("Nemo", engine="strata")["status"]
+        != "supported"
+    )
+    assert (
+        manager.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_never_reuses_validation_across_engines(monkeypatch):
+    manager = _PerEngineCapabilityManager(
+        {
+            ("Nemo", "basalt"): _native_capability(),
+            ("Nemo", "strata"): {
+                "configured": True,
+                "mmproj": "/models/text-mmproj.gguf",
+                "mmproj_exists": True,
+                "native": False,
+                "engine": None,
+                "status": "unverified",
+                "validated": False,
+                "last_error": None,
+            },
+        }
+    )
+    monkeypatch.setattr(normalization, "_model_manager", manager)
+    monkeypatch.setattr(normalization, "_queue_headers", lambda *a, **k: {})
+    calls = []
+
+    async def fake_probe(model_name, backend_url=None, engine=None):
+        calls.append((model_name, backend_url, engine))
+        if engine == "basalt":
+            manager.mark_vision_validation(model_name, "supported", engine=engine)
+        else:
+            manager.mark_vision_validation(
+                model_name, "unsupported", "rejected image", engine=engine
+            )
+        return manager.get_vision_capability(model_name, engine=engine)
+
+    monkeypatch.setattr(normalization, "probe_multimodal_runtime", fake_probe)
+    basalt_url = "http://127.0.0.1:11470"
+    strata_url = "http://127.0.0.1:11600"
+
+    # Order 1: Basalt supported, then the text engine must still probe.
+    assert (
+        await normalization.preflight_multimodal_request(
+            "Nemo", "req-1", 0.0, backend_url=basalt_url, engine="basalt"
+        )
+        is None
+    )
+    assert calls == [("Nemo", basalt_url, "basalt")]
+    calls.clear()
+    text_result = await normalization.preflight_multimodal_request(
+        "Nemo", "req-2", 0.0, backend_url=strata_url, engine="strata"
+    )
+    assert text_result is not None
+    assert text_result.status_code == 422
+    assert json.loads(text_result.body)["error"]["code"] == "vision_not_supported"
+    assert calls == [("Nemo", strata_url, "strata")]
+    assert (
+        manager.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+    assert (
+        manager.get_vision_capability("Nemo", engine="strata")["status"]
+        == "unsupported"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_probes_basalt_after_text_engine_unsupported(monkeypatch):
+    manager = _PerEngineCapabilityManager(
+        {
+            ("Nemo", "basalt"): _native_capability(),
+            ("Nemo", "strata"): {
+                "configured": True,
+                "mmproj": "/models/text-mmproj.gguf",
+                "mmproj_exists": True,
+                "native": False,
+                "engine": None,
+                "status": "unsupported",
+                "validated": True,
+                "last_error": "image input is not supported",
+            },
+        }
+    )
+    monkeypatch.setattr(normalization, "_model_manager", manager)
+    monkeypatch.setattr(normalization, "_queue_headers", lambda *a, **k: {})
+    calls = []
+
+    async def fake_probe(model_name, backend_url=None, engine=None):
+        calls.append((model_name, backend_url, engine))
+        manager.mark_vision_validation(model_name, "supported", engine=engine)
+        return manager.get_vision_capability(model_name, engine=engine)
+
+    monkeypatch.setattr(normalization, "probe_multimodal_runtime", fake_probe)
+    basalt_url = "http://127.0.0.1:11470"
+
+    result = await normalization.preflight_multimodal_request(
+        "Nemo", "req-basalt", 0.0, backend_url=basalt_url, engine="basalt"
+    )
+    assert result is None
+    assert calls == [("Nemo", basalt_url, "basalt")]
+    assert (
+        manager.get_vision_capability("Nemo", engine="basalt")["status"]
+        == "supported"
+    )
+    assert (
+        manager.get_vision_capability("Nemo", engine="strata")["status"]
+        == "unsupported"
+    )
 
 
 @pytest.mark.asyncio

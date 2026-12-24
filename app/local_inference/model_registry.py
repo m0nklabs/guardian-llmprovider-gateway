@@ -156,7 +156,9 @@ class ModelRegistry:
         self._current_vision_enabled: bool = False
         self._owner: Any | None = None
         self.models = self._load_config()
-        self._vision_capabilities: dict[str, VisionCapability] = {}
+        self._vision_capabilities: dict[
+            tuple[str, str | None], VisionCapability
+        ] = {}
         self._sync_vision_capabilities()
 
     def bind_runtime_state(self, owner: Any) -> None:
@@ -397,100 +399,121 @@ class ModelRegistry:
             return value.strip().lower() not in {"", "off", "none", "false"}
         return False
 
-    def _resolve_engine_native_vision(
-        self, model_name: str, config: dict[str, Any]
-    ) -> _NativeVision:
-        """Resolve engine-native image encoder configuration for a model.
-
-        The ``default_engine`` variant (or the sole variant) is inspected
-        first, then the remaining declared variants — the same variant
-        selection the engine-suffix routing uses. A model whose default is
-        another engine but which declares a Basalt variant with a referenced
-        router config is still detected here, so an image request aimed at
-        ``<model>@basalt`` does not fail as text-only. Basalt keeps its
-        ``vision`` switch in its own JSON router config, per alias or at the
-        engine level; the GUI/registry must read that file instead of demanding
-        a separate ``mmproj`` path. The resolved tuple carries every value that
-        selects the backend target (engine, config path, vision mode, model
-        pack path and Basalt base URL) so a target change invalidates cached
-        validation.
-        A referenced config that is missing, unreadable or invalid is returned
-        as ``error`` so sync can report the model as ``misconfigured``.
-        """
+    @staticmethod
+    def _declared_engine_variants(config: dict[str, Any]) -> dict[str, Any]:
+        """Declared ``engines`` variants keyed by their routing engine name."""
         engines = config.get("engines")
-        if not isinstance(engines, dict) or not engines:
-            return _NativeVision()
-        default_engine = config.get("default_engine")
-        selected_key = (
-            default_engine.strip()
-            if isinstance(default_engine, str) and default_engine.strip() in engines
-            else None
-        )
-        ordered: list[tuple[Any, Any]] = []
-        if selected_key is not None:
-            ordered.append((selected_key, engines[selected_key]))
-        for key, value in engines.items():
-            if key != selected_key:
-                ordered.append((key, value))
+        if not isinstance(engines, dict):
+            return {}
+        variants: dict[str, Any] = {}
+        for key, variant in engines.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            variants[key.strip()] = variant
+        return variants
 
-        for key, variant in ordered:
-            if not isinstance(variant, dict):
-                continue
-            engine = str(variant.get("engine") or key or "").strip()
-            if engine != "basalt":
-                continue
-            engine_config = variant.get("basalt")
-            if not isinstance(engine_config, dict):
-                continue
-            config_path = str(engine_config.get("config") or "").strip()
-            if not config_path:
-                continue
-            document, error = self._load_basalt_config_document(config_path, model_name)
-            if error is not None:
-                return _NativeVision(error=error, engine=engine, config_path=config_path)
-            if document is None:
-                return _NativeVision()
-            engine_section = document.get("engine")
-            if not isinstance(engine_section, dict):
-                engine_section = {}
-            models = document.get("models")
-            if not isinstance(models, list):
-                return _NativeVision(
-                    error=f"basalt vision config has no models list: {config_path}",
-                    engine=engine,
-                    config_path=config_path,
-                )
-            entry: dict[str, Any] | None = None
-            for candidate in models:
-                if (
-                    isinstance(candidate, dict)
-                    and str(candidate.get("alias") or "").strip() == model_name
-                ):
-                    entry = candidate
-                    break
-            if entry is None:
-                return _NativeVision()
-            vision = entry.get("vision") if "vision" in entry else engine_section.get("vision")
-            if not self._basalt_vision_enabled(vision):
-                return _NativeVision()
-            pack_path = str(entry.get("model") or "").strip()
-            base_url = str(engine_config.get("base_url") or "").strip()
-            provider_base_url = self._engine_urls.get(engine)
-            if not isinstance(provider_base_url, str):
-                provider_base_url = ""
+    def _default_engine_key(self, config: dict[str, Any]) -> str | None:
+        """The declared engine variant key a BARE model name resolves to."""
+        variants = self._declared_engine_variants(config)
+        if not variants:
+            return None
+        default_engine = config.get("default_engine")
+        if isinstance(default_engine, str) and default_engine.strip() in variants:
+            return default_engine.strip()
+        if len(variants) == 1:
+            return next(iter(variants))
+        return None
+
+    def _capability_key(
+        self, model_name: str, engine: str | None = None
+    ) -> tuple[str, str | None]:
+        """Resolve the per-engine capability key for a model lookup."""
+        config = self.models.get(model_name, {})
+        if not isinstance(config, dict):
+            return (model_name, None)
+        variants = self._declared_engine_variants(config)
+        if not variants:
+            return (model_name, None)
+        normalized = engine.strip() if isinstance(engine, str) else None
+        if normalized and normalized in variants:
+            return (model_name, normalized)
+        default_key = self._default_engine_key(config)
+        if default_key is not None:
+            return (model_name, default_key)
+        return (model_name, None)
+
+    def _resolve_engine_native_vision(
+        self, model_name: str, engine_key: str | None, variant: Any
+    ) -> _NativeVision:
+        """Resolve engine-native image encoder configuration for one variant.
+
+        ``engine_key`` is the variant's routing engine name (its ``engines``
+        key). Only a Basalt variant has native vision: it keeps its ``vision``
+        switch in its own JSON router config, per alias or at the engine
+        level, so the GUI/registry reads that file instead of demanding a
+        separate ``mmproj`` path. The resolved tuple carries every value that
+        selects the backend target (engine, config path, vision mode, model
+        pack path and base URLs) so a target change invalidates cached
+        validation. A referenced config that is missing, unreadable or invalid
+        is returned as ``error`` so sync can report the variant as
+        ``misconfigured``.
+        """
+        if engine_key is None or not isinstance(variant, dict):
+            return _NativeVision()
+        engine = str(variant.get("engine") or engine_key).strip()
+        if engine != "basalt":
+            return _NativeVision()
+        engine_config = variant.get("basalt")
+        if not isinstance(engine_config, dict):
+            return _NativeVision()
+        config_path = str(engine_config.get("config") or "").strip()
+        if not config_path:
+            return _NativeVision()
+        document, error = self._load_basalt_config_document(config_path, model_name)
+        if error is not None:
+            return _NativeVision(error=error, engine=engine, config_path=config_path)
+        if document is None:
+            return _NativeVision()
+        engine_section = document.get("engine")
+        if not isinstance(engine_section, dict):
+            engine_section = {}
+        models = document.get("models")
+        if not isinstance(models, list):
             return _NativeVision(
-                vision=(
-                    engine,
-                    config_path,
-                    str(vision).strip(),
-                    pack_path,
-                    base_url,
-                    provider_base_url.strip(),
-                ),
+                error=f"basalt vision config has no models list: {config_path}",
                 engine=engine,
                 config_path=config_path,
             )
-        return _NativeVision()
+        entry: dict[str, Any] | None = None
+        for candidate in models:
+            if (
+                isinstance(candidate, dict)
+                and str(candidate.get("alias") or "").strip() == model_name
+            ):
+                entry = candidate
+                break
+        if entry is None:
+            return _NativeVision()
+        vision = entry.get("vision") if "vision" in entry else engine_section.get("vision")
+        if not self._basalt_vision_enabled(vision):
+            return _NativeVision()
+        pack_path = str(entry.get("model") or "").strip()
+        base_url = str(engine_config.get("base_url") or "").strip()
+        provider_base_url = self._engine_urls.get(engine)
+        if not isinstance(provider_base_url, str):
+            provider_base_url = ""
+        return _NativeVision(
+            vision=(
+                engine,
+                config_path,
+                str(vision).strip(),
+                pack_path,
+                base_url,
+                provider_base_url.strip(),
+            ),
+            engine=engine,
+            config_path=config_path,
+        )
 
     def _load_basalt_config_document(
         self, config_path: str, model_name: str
@@ -866,116 +889,161 @@ class ModelRegistry:
             str(self._resolve_vision_mmproj(config) or "").strip(),
         )
 
-    def _sync_vision_capabilities(self) -> None:
-        """Refresh cached multimodal capability state from the current config."""
-        previous = getattr(self, "_vision_capabilities", {})
-        refreshed: dict[str, VisionCapability] = {}
+    def _build_vision_capability(
+        self,
+        model_name: str,
+        config: dict[str, Any],
+        engine_key: str | None,
+        variant: Any,
+        existing: VisionCapability | None,
+    ) -> VisionCapability:
+        """Build the capability for one model engine variant from config."""
+        mmproj = self._resolve_vision_mmproj(config)
+        native_vision = self._resolve_engine_native_vision(
+            model_name, engine_key, variant
+        )
 
-        for model_name, config in self.models.items():
-            mmproj = self._resolve_vision_mmproj(config)
-            native_vision = self._resolve_engine_native_vision(model_name, config)
-            existing = previous.get(model_name)
-
-            if not mmproj and native_vision.error is not None:
-                refreshed[model_name] = VisionCapability(
-                    configured=True,
-                    mmproj=None,
-                    mmproj_exists=False,
-                    status="misconfigured",
-                    signature=(
-                        "engine",
-                        native_vision.engine or "",
-                        native_vision.config_path or "",
-                        f"error: {native_vision.error}",
-                    ),
-                    last_error=native_vision.error,
-                    native=True,
-                    engine=native_vision.engine,
-                )
-                continue
-
-            signature = self._vision_signature(
-                config, native_vision.vision if not mmproj else None
+        if not mmproj and native_vision.error is not None:
+            return VisionCapability(
+                configured=True,
+                mmproj=None,
+                mmproj_exists=False,
+                status="misconfigured",
+                signature=(
+                    "engine",
+                    native_vision.engine or engine_key or "",
+                    native_vision.config_path or "",
+                    f"error: {native_vision.error}",
+                ),
+                last_error=native_vision.error,
+                native=True,
+                engine=native_vision.engine,
             )
 
-            if not mmproj and native_vision.vision is not None:
-                engine = native_vision.engine or native_vision.vision[0]
-                if (
-                    existing
-                    and existing.signature == signature
-                    and existing.native
-                    and existing.status in {"supported", "unsupported", "loading", "load_failed"}
-                ):
-                    refreshed[model_name] = VisionCapability(
-                        configured=True,
-                        mmproj=None,
-                        mmproj_exists=False,
-                        status=existing.status,
-                        signature=signature,
-                        last_checked_at=existing.last_checked_at,
-                        last_error=existing.last_error,
-                        native=True,
-                        engine=engine,
-                    )
-                else:
-                    refreshed[model_name] = VisionCapability(
-                        configured=True,
-                        mmproj=None,
-                        mmproj_exists=False,
-                        status="unverified",
-                        signature=signature,
-                        native=True,
-                        engine=engine,
-                    )
-                continue
+        signature = self._vision_signature(
+            config, native_vision.vision if not mmproj else None
+        )
 
-            if not mmproj:
-                refreshed[model_name] = VisionCapability(
-                    configured=False,
+        if not mmproj and native_vision.vision is not None:
+            engine = native_vision.engine or native_vision.vision[0]
+            if (
+                existing
+                and existing.signature == signature
+                and existing.native
+                and existing.status in {"supported", "unsupported", "loading", "load_failed"}
+            ):
+                return VisionCapability(
+                    configured=True,
                     mmproj=None,
                     mmproj_exists=False,
-                    status="text_only",
-                    signature=signature,
-                )
-                continue
-
-            mmproj_exists = Path(mmproj).exists()
-            if not mmproj_exists:
-                refreshed[model_name] = VisionCapability(
-                    configured=True,
-                    mmproj=mmproj,
-                    mmproj_exists=False,
-                    status="misconfigured",
-                    signature=signature,
-                    last_error=f"mmproj file not found: {mmproj}",
-                )
-                continue
-
-            if existing and existing.signature == signature and existing.status in {"supported", "unsupported", "loading", "load_failed"}:
-                refreshed[model_name] = VisionCapability(
-                    configured=True,
-                    mmproj=mmproj,
-                    mmproj_exists=True,
                     status=existing.status,
                     signature=signature,
                     last_checked_at=existing.last_checked_at,
                     last_error=existing.last_error,
+                    native=True,
+                    engine=engine,
                 )
-                continue
-
-            refreshed[model_name] = VisionCapability(
+            return VisionCapability(
                 configured=True,
-                mmproj=mmproj,
-                mmproj_exists=True,
+                mmproj=None,
+                mmproj_exists=False,
                 status="unverified",
+                signature=signature,
+                native=True,
+                engine=engine,
+            )
+
+        if not mmproj:
+            return VisionCapability(
+                configured=False,
+                mmproj=None,
+                mmproj_exists=False,
+                status="text_only",
                 signature=signature,
             )
 
+        mmproj_exists = Path(mmproj).exists()
+        if not mmproj_exists:
+            return VisionCapability(
+                configured=True,
+                mmproj=mmproj,
+                mmproj_exists=False,
+                status="misconfigured",
+                signature=signature,
+                last_error=f"mmproj file not found: {mmproj}",
+            )
+
+        if (
+            existing
+            and existing.signature == signature
+            and existing.status in {"supported", "unsupported", "loading", "load_failed"}
+        ):
+            return VisionCapability(
+                configured=True,
+                mmproj=mmproj,
+                mmproj_exists=True,
+                status=existing.status,
+                signature=signature,
+                last_checked_at=existing.last_checked_at,
+                last_error=existing.last_error,
+            )
+
+        return VisionCapability(
+            configured=True,
+            mmproj=mmproj,
+            mmproj_exists=True,
+            status="unverified",
+            signature=signature,
+        )
+
+    def _sync_vision_capabilities(self) -> None:
+        """Refresh cached multimodal capability state from the current config.
+
+        Capabilities are stored per ``(model, engine)`` for models that declare
+        engine variants, so a validation of one engine's backend is never
+        reused for another. Legacy single-engine models keep one
+        ``(model, None)`` entry and behave exactly as before.
+        """
+        previous = getattr(self, "_vision_capabilities", {})
+        refreshed: dict[tuple[str, str | None], VisionCapability] = {}
+
+        for model_name, config in self.models.items():
+            if not isinstance(config, dict):
+                config = {}
+            variants = self._declared_engine_variants(config)
+            if variants:
+                target_keys: list[str | None] = list(variants)
+                if self._default_engine_key(config) is None:
+                    # No declared default (llama fallback): keep a legacy key
+                    # so a bare request still resolves to a capability.
+                    target_keys.append(None)
+            else:
+                target_keys = [None]
+
+            for engine_key in target_keys:
+                variant = variants.get(engine_key) if engine_key is not None else None
+                refreshed[(model_name, engine_key)] = self._build_vision_capability(
+                    model_name,
+                    config,
+                    engine_key,
+                    variant,
+                    previous.get((model_name, engine_key)),
+                )
+
         self._vision_capabilities = refreshed
 
-    def get_vision_capability(self, model_name: str) -> dict[str, Any]:
-        """Return multimodal capability metadata for a configured model."""
-        capability = self._vision_capabilities.get(model_name)
+    def get_vision_capability(
+        self, model_name: str, engine: str | None = None
+    ) -> dict[str, Any]:
+        """Return multimodal capability metadata for a configured model.
+
+        ``engine`` selects an engine variant (the ``engines`` key / suffix
+        name); omitted, the model's default engine variant is used, preserving
+        the pre-engine-aware behavior for single-engine models.
+        """
+        capability = self._vision_capabilities.get(
+            self._capability_key(model_name, engine)
+        )
         if capability is None:
             return VisionCapability(
                 configured=False,
@@ -986,11 +1054,8 @@ class ModelRegistry:
             ).to_dict()
         return capability.to_dict()
 
-    def reset_vision_validation(self, model_name: str) -> None:
-        """Reset runtime validation after a fresh backend load or switch."""
-        capability = self._vision_capabilities.get(model_name)
-        if capability is None:
-            return
+    @staticmethod
+    def _reset_capability_validation(capability: VisionCapability) -> None:
         if not capability.configured:
             capability.status = "text_only"
             capability.last_error = None
@@ -1005,9 +1070,34 @@ class ModelRegistry:
         capability.last_error = None
         capability.last_checked_at = None
 
-    def mark_vision_validation(self, model_name: str, status: str, error: str | None = None) -> None:
-        """Persist the latest observed runtime multimodal state for a model."""
-        capability = self._vision_capabilities.get(model_name)
+    def reset_vision_validation(
+        self, model_name: str, engine: str | None = None
+    ) -> None:
+        """Reset runtime validation after a fresh backend load or switch.
+
+        Without ``engine`` every cached engine variant of the model is reset;
+        with ``engine`` only that variant is.
+        """
+        if engine is None:
+            keys = [key for key in self._vision_capabilities if key[0] == model_name]
+        else:
+            keys = [self._capability_key(model_name, engine)]
+        for key in keys:
+            capability = self._vision_capabilities.get(key)
+            if capability is not None:
+                self._reset_capability_validation(capability)
+
+    def mark_vision_validation(
+        self,
+        model_name: str,
+        status: str,
+        error: str | None = None,
+        engine: str | None = None,
+    ) -> None:
+        """Persist the latest observed multimodal state for a model engine."""
+        capability = self._vision_capabilities.get(
+            self._capability_key(model_name, engine)
+        )
         if capability is None:
             return
 

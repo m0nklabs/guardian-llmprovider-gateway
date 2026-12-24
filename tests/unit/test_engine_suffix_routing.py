@@ -583,7 +583,9 @@ async def test_image_preflight_gets_the_basalt_engine_backend(monkeypatch):
     )
     captured = {}
 
-    async def fake_preflight(model, request_id, queue_wait_ms, backend_url=None):
+    async def fake_preflight(
+        model, request_id, queue_wait_ms, backend_url=None, engine=None
+    ):
         captured["model"] = model
         captured["backend_url"] = backend_url
         return None
