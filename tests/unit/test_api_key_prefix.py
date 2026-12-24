@@ -1,8 +1,8 @@
-"""The minted-key prefix must name the caller, not the host (guardian#231).
+"""The minted-key prefix is the caller's full application name.
 
 A key whose job is to bound one application's blast radius must not come out
-with the operator's prefix, because then it is indistinguishable from the
-principal's key in the store, in an audit, or in a log that groups by prefix.
+with another application's prefix. The default prefix is the full normalised
+name (operator decision 2026-12-24), superseding the first-segment rule.
 """
 
 from __future__ import annotations
@@ -16,13 +16,17 @@ from scripts import generate_key as generate_key_module
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("a33-agent33", "a33_"),
+        ("a33-agent33", "a33-agent33_"),
+        ("my-app", "my-app_"),
+        ("open-webui", "open-webui_"),
+        ("hermes-tests", "hermes-tests_"),
         ("agent33", "agent33_"),
         ("a33", "a33_"),
-        # The operator's own naming keeps its prefix: no regression for him.
-        ("flip-main", "flip_"),
-        ("Flip-Capture", "flip_"),
-        # A name with no usable leading segment yields nothing to derive from.
+        ("flip-main", "flip-main_"),
+        ("hydroponics", "hydroponics_"),
+        ("ChatBox", "chatbox_"),
+        ("Flip-Capture", "flip-capture_"),
+        # A name with no usable slug yields nothing to derive from.
         ("---", ""),
         ("", ""),
     ],
@@ -36,9 +40,10 @@ def test_explicit_prefix_still_wins():
     assert auth_module._normalize_api_key_prefix("custom", "a33-agent33") == "custom_"
 
 
-def test_no_prefix_and_no_derivable_name_is_refused():
+@pytest.mark.parametrize("name", ["---", ""])
+def test_no_prefix_and_no_derivable_name_is_refused(name):
     with pytest.raises(ValueError, match="prefix is required"):
-        auth_module._normalize_api_key_prefix(None, "---")
+        auth_module._normalize_api_key_prefix(None, name)
 
 
 def test_minting_a_named_key_does_not_use_the_operator_prefix(monkeypatch, tmp_path):
@@ -50,19 +55,26 @@ def test_minting_a_named_key_does_not_use_the_operator_prefix(monkeypatch, tmp_p
 
     key = auth_module.generate_api_key("a33-agent33")
 
-    assert key.startswith("a33_"), key
+    assert key.startswith("a33-agent33_"), key
     assert not key.startswith("flip_")
     assert stored[key]["name"] == "a33-agent33"
 
 
 def test_the_cli_derives_the_same_prefix():
-    assert generate_key_module.normalize_prefix(None, "a33-agent33") == "a33_"
-    assert generate_key_module.normalize_prefix(None, "flip-main") == "flip_"
+    assert generate_key_module.normalize_prefix(None, "a33-agent33") == "a33-agent33_"
+    assert generate_key_module.normalize_prefix(None, "my-app") == "my-app_"
+    assert generate_key_module.normalize_prefix(None, "open-webui") == "open-webui_"
+    assert generate_key_module.normalize_prefix(None, "flip-main") == "flip-main_"
 
 
-def test_the_cli_refuses_a_name_it_cannot_derive_from():
+def test_the_cli_explicit_prefix_still_wins():
+    assert generate_key_module.normalize_prefix("custom", "a33-agent33") == "custom_"
+
+
+@pytest.mark.parametrize("name", ["---", ""])
+def test_the_cli_refuses_a_name_it_cannot_derive_from(name):
     with pytest.raises(SystemExit):
-        generate_key_module.normalize_prefix(None, "---")
+        generate_key_module.normalize_prefix(None, name)
 
 
 @pytest.mark.asyncio
