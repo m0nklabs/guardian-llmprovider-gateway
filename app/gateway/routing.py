@@ -1301,19 +1301,26 @@ async def _serve_local_inference(
                         value = value.replace(old_id, responses_canonical_id)
                 return value
 
+            responses_id_keys = {"id", "item_id", "call_id", "response_id"}
+
+            def _rewrite_responses_id_fields(node) -> None:
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        if isinstance(value, str) and key in responses_id_keys:
+                            node[key] = _replace_upstream_response_ids(value)
+                        elif isinstance(value, (dict, list)):
+                            _rewrite_responses_id_fields(value)
+                elif isinstance(node, list):
+                    for entry in node:
+                        _rewrite_responses_id_fields(entry)
+
             def _rewrite_responses_response_id(payload: dict) -> None:
                 response_obj = payload.get("response")
                 if isinstance(response_obj, dict):
                     old_id = response_obj.get("id")
                     if isinstance(old_id, str) and old_id != responses_canonical_id:
                         responses_known_upstream_ids.add(old_id)
-                        response_obj["id"] = responses_canonical_id
-                item = payload.get("item")
-                if isinstance(item, dict) and isinstance(item.get("id"), str):
-                    item["id"] = _replace_upstream_response_ids(item["id"])
-                value = payload.get("item_id")
-                if isinstance(value, str):
-                    payload["item_id"] = _replace_upstream_response_ids(value)
+                _rewrite_responses_id_fields(payload)
 
             def _renumber_responses_event_line(
                 line: str, *, drop_created: bool = False,
@@ -1400,17 +1407,25 @@ async def _serve_local_inference(
                                     False,
                                 )
                             )
-                            line, responses_event_type = _renumber_responses_event_line(
-                                line, drop_created=created_already_emitted
-                            )
-                            if (
-                                responses_event_type == "response.created"
-                                and created_already_emitted
-                            ):
-                                # The queued phase already emitted a valid
-                                # response.created; do not duplicate it when the
-                                # upstream's own created event arrives.
-                                skip_responses_created = True
+                            if line.startswith("event:"):
+                                event_name = line[len("event:"):].strip()
+                                if event_name == "response.created" and created_already_emitted:
+                                    # Drop the upstream event line together with
+                                    # its duplicate data line so the client never
+                                    # sees an orphan event name.
+                                    skip_responses_created = True
+                            else:
+                                line, responses_event_type = _renumber_responses_event_line(
+                                    line, drop_created=created_already_emitted
+                                )
+                                if (
+                                    responses_event_type == "response.created"
+                                    and created_already_emitted
+                                ):
+                                    # The queued phase already emitted a valid
+                                    # response.created; do not duplicate it when
+                                    # the upstream's own created event arrives.
+                                    skip_responses_created = True
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
                         # that Claude Code expects. Enrich SSE events on the fly.
@@ -1725,7 +1740,14 @@ async def _serve_local_inference(
             if cleanup_cancelled:
                 raise asyncio.CancelledError()
         if cleanup_error is not None:
-            raise cleanup_error
+            # A cleanup failure must not discard an already-built response or
+            # skip the release: log it and let the pending return/exception
+            # proceed (the stream owner closes a streaming response).
+            logger.warning(
+                "Local inference cleanup failed for request %s: %s",
+                clean_log_value(str(request_id)),
+                clean_log_value(str(cleanup_error)),
+            )
 
 
 # ── Queue-visibility stream (#221) ────────────────────────────────────
