@@ -48,6 +48,38 @@ KEEPALIVE_MARKER = b'"delta": {}, "finish_reason": null'
 QUEUE_EVENT_MARKER = b'"type": "queue"'
 
 
+def _expected_responses_object(response_id: str, model: str, created_at: int) -> dict:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "completed_at": None,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "metadata": {},
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1.0,
+        "top_logprobs": 0,
+        "max_output_tokens": None,
+        "previous_response_id": None,
+        "safety_identifier": None,
+        "reasoning": None,
+        "service_tier": "auto",
+        "store": False,
+        "text": {"format": {"type": "text"}},
+        "truncation": "disabled",
+        "background": False,
+        "usage": None,
+    }
+
+
 # ── Queue-level wait events ────────────────────────────────────────────
 
 
@@ -279,16 +311,9 @@ def test_queued_keepalive_events_are_valid_protocol_shaped_events():
             {
                 "type": "response.in_progress",
                 "sequence_number": 3,
-                "response": {
-                    "id": "resp_req-r",
-                    "object": "response",
-                    "created_at": 1700000000,
-                    "status": "in_progress",
-                    "model": "m",
-                    "output": [],
-                    "error": None,
-                    "usage": None,
-                },
+                "response": _expected_responses_object(
+                    "resp_req-r", "m", 1700000000
+                ),
             }
         )
         + "\n\n"
@@ -346,19 +371,16 @@ async def test_responses_sink_suppresses_queue_event_and_emits_valid_keepalives(
     assert first.startswith("event: response.in_progress\ndata: ")
     first_payload = json.loads(first.split("data: ", 1)[1].strip())
     second_payload = json.loads(second.split("data: ", 1)[1].strip())
+    expected_response = _expected_responses_object("resp_req-r", MODEL, sink.created)
+    assert expected_response["metadata"] == {}
+    assert expected_response["temperature"] == 1.0
+    assert expected_response["tools"] == []
+    assert expected_response["parallel_tool_calls"] is True
+    assert expected_response["text"] == {"format": {"type": "text"}}
     assert first_payload == {
         "type": "response.in_progress",
         "sequence_number": 0,
-        "response": {
-            "id": "resp_req-r",
-            "object": "response",
-            "created_at": sink.created,
-            "status": "in_progress",
-            "model": MODEL,
-            "output": [],
-            "error": None,
-            "usage": None,
-        },
+        "response": expected_response,
     }
     assert second_payload["sequence_number"] == 1
     assert second_payload["response"] == first_payload["response"]
@@ -610,15 +632,39 @@ async def test_midstream_silence_emits_responses_event_keepalives():
                 assert data_lines, frame
                 keepalive_frames.append(json.loads(data_lines[-1]))
             assert len(keepalive_frames) >= 2, text
-            assert [f["sequence_number"] for f in keepalive_frames] == list(
-                range(len(keepalive_frames))
-            )
+            # The upstream event and the injected keepalives share one
+            # monotonic sequence_number space.
+            all_event_frames = []
+            for frame in text.split("\n\n"):
+                data_lines = [
+                    line.removeprefix("data: ")
+                    for line in frame.splitlines()
+                    if line.startswith("data: ")
+                ]
+                for data_line in data_lines:
+                    try:
+                        payload = json.loads(data_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict) and str(payload.get("type", "")).startswith(
+                        "response."
+                    ):
+                        all_event_frames.append(payload)
+            assert [f["sequence_number"] for f in all_event_frames] == list(
+                range(len(all_event_frames))
+            ), all_event_frames
+            assert len(all_event_frames) > len(keepalive_frames)
             for payload in keepalive_frames:
                 assert payload["type"] == "response.in_progress"
                 assert payload["response"]["object"] == "response"
                 assert payload["response"]["status"] == "in_progress"
                 assert payload["response"]["model"] == MODEL
                 assert payload["response"]["output"] == []
+                assert payload["response"]["metadata"] == {}
+                assert payload["response"]["temperature"] == 1.0
+                assert payload["response"]["tools"] == []
+                assert payload["response"]["parallel_tool_calls"] is True
+                assert payload["response"]["text"] == {"format": {"type": "text"}}
             assert ": guardian-keepalive" in text
             stall_gate.set()
             await asyncio.wait_for(consumer, timeout=4.0)
@@ -1240,6 +1286,67 @@ async def test_responses_stream_late_failure_emits_valid_responses_error_event(c
     assert queue.waiting_count == 0
 
 
+async def test_responses_upstream_sequence_numbers_are_renumbered_after_injected_events():
+    """Upstream numbering from 0 must not collide with injected queued events."""
+    numbered_lines = [
+        'data: {"type": "response.created", "sequence_number": 0, "response": {"id": "resp_up", "object": "response", "status": "in_progress", "model": "upstream-model", "output": [], "error": null, "usage": null}}',
+        'data: {"type": "response.output_text.delta", "sequence_number": 1, "delta": "hi"}',
+    ]
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True, path="/v1/responses")
+    captured: dict = {}
+    chunks: list[bytes] = []
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue, _sse_factory(numbered_lines, captured), heartbeat=0.05
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("responses", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            iterator = response.body_iterator
+            while not any(b"response.in_progress" in c for c in chunks):
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
+            # At least one injected queued event exists before the upstream
+            # stream (which numbers from 0) begins.
+            queue.finish(blocker)
+            async for chunk in iterator:
+                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
+            text = b"".join(chunks).decode("utf-8")
+            events = []
+            for frame in text.split("\n\n"):
+                data_lines = [
+                    line.removeprefix("data: ")
+                    for line in frame.splitlines()
+                    if line.startswith("data: ")
+                ]
+                for data_line in data_lines:
+                    try:
+                        payload = json.loads(data_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict) and str(
+                        payload.get("type", "")
+                    ).startswith("response."):
+                        events.append(payload)
+            assert len(events) >= 3, events
+            assert [e["sequence_number"] for e in events] == list(range(len(events))), events
+            assert len({e["sequence_number"] for e in events}) == len(events)
+            upstream_created = [e for e in events if e["type"] == "response.created"]
+            assert len(upstream_created) == 1
+            assert upstream_created[0]["sequence_number"] >= 1
+        finally:
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
 async def test_slow_upstream_delivers_each_event_before_the_next_is_produced():
     """The ticket's instrument: each SSE event reaches the client before the next exists."""
     queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
@@ -1512,7 +1619,15 @@ async def test_early_relay_exit_at_phase1_yield_releases_inner_response(caplog):
             queue.finish(blocker)
             for entry in queue.get_status().get("active_requests", []):
                 queue.finish(entry["request_id"])
-    assert caplog.records is not None
+    summaries = [
+        record.getMessage()
+        for record in caplog.records
+        if "stream closed" in record.getMessage()
+    ]
+    assert len(summaries) == 1, summaries
+    assert "end_reason=client_disconnect" in summaries[0], summaries[0]
+    assert "queue_events_emitted=1" in summaries[0], summaries[0]
+    assert "keepalives_emitted=" in summaries[0], summaries[0]
 
 
 async def test_early_response_closed_before_body_starts_releases_inner_response(caplog):
@@ -1568,7 +1683,15 @@ async def test_early_response_closed_before_body_starts_releases_inner_response(
             queue.finish(blocker)
             for entry in queue.get_status().get("active_requests", []):
                 queue.finish(entry["request_id"])
-    assert caplog.records is not None
+    summaries = [
+        record.getMessage()
+        for record in caplog.records
+        if "stream closed" in record.getMessage()
+    ]
+    assert len(summaries) == 1, summaries
+    assert "end_reason=client_disconnect" in summaries[0], summaries[0]
+    assert "queue_events_emitted=1" in summaries[0], summaries[0]
+    assert "keepalives_emitted=" in summaries[0], summaries[0]
 
 
 async def test_early_relay_exit_at_phase2_keepalive_yield_releases_inner_response(caplog):
@@ -1651,7 +1774,15 @@ async def test_early_relay_exit_at_phase2_keepalive_yield_releases_inner_respons
             queue.finish(blocker)
             for entry in queue.get_status().get("active_requests", []):
                 queue.finish(entry["request_id"])
-    assert caplog.records is not None
+    summaries = [
+        record.getMessage()
+        for record in caplog.records
+        if "stream closed" in record.getMessage()
+    ]
+    assert len(summaries) == 1, summaries
+    assert "end_reason=client_disconnect" in summaries[0], summaries[0]
+    assert "queue_events_emitted=1" in summaries[0], summaries[0]
+    assert "keepalives_emitted=" in summaries[0], summaries[0]
 
 
 # ── Late failures after an early SSE start ─────────────────────────────

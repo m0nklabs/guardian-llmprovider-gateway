@@ -1266,10 +1266,36 @@ async def _serve_local_inference(
                     return 0
                 return queue_wait_sink_ref.queue_events_emitted
 
-            def _queued_keepalive_sequence() -> int | None:
-                if queue_wait_sink_ref is None:
-                    return None
-                return queue_wait_sink_ref.next_responses_sequence_number()
+            responses_sequence_fallback = 0
+
+            def _next_responses_sequence() -> int:
+                nonlocal responses_sequence_fallback
+                if queue_wait_sink_ref is not None:
+                    return queue_wait_sink_ref.next_responses_sequence_number()
+                sequence = responses_sequence_fallback
+                responses_sequence_fallback += 1
+                return sequence
+
+            def _renumber_responses_event_line(line: str) -> str:
+                """Give every emitted Responses event a monotonic sequence_number."""
+                if not line.startswith("data: "):
+                    return line
+                payload_text = line[6:].strip()
+                if not payload_text or payload_text == "[DONE]":
+                    return line
+                try:
+                    payload = json.loads(payload_text)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return line
+                if not isinstance(payload, dict):
+                    return line
+                event_type = payload.get("type")
+                if not isinstance(event_type, str):
+                    return line
+                if event_type != "error" and not event_type.startswith("response."):
+                    return line
+                payload["sequence_number"] = _next_responses_sequence()
+                return "data: " + json.dumps(payload)
 
             def _on_stream_summary_logged() -> None:
                 if queue_wait_sink_ref is not None:
@@ -1303,11 +1329,15 @@ async def _serve_local_inference(
                         cancel_event=_inference_queue.get_cancel_event(request_id),
                         keepalives_pre_counted=_queued_keepalive_count,
                         keepalive_path=path,
-                        keepalive_sequence_number=_queued_keepalive_sequence,
                         queue_events_pre_counted=_queued_queue_event_count,
                         on_summary_logged=_on_stream_summary_logged,
                     )
                     async for line in sse_lines:
+                        # Responses events (upstream and injected) share one
+                        # monotonic sequence_number space across the queued
+                        # phase and the relayed stream (#221 review).
+                        if path == "responses":
+                            line = _renumber_responses_event_line(line)
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
                         # that Claude Code expects. Enrich SSE events on the fly.

@@ -284,7 +284,11 @@ This early-open path covers the `/v1/*` streaming routes; Ollama
 After the first real upstream chunk, a silent local `/v1/*` upstream gets an
 event-shaped keepalive each heartbeat (empty OpenAI chunk, Anthropic ping,
 Responses `response.in_progress`) as well as the SSE comment heartbeat for
-intermediaries, so mid-generation silence is covered end to end. Each stream's
+intermediaries, so mid-generation silence is covered end to end. On a local
+`/v1/responses` stream the route owns one monotonic `sequence_number` counter
+for injected and upstream Responses events, so an upstream that numbers from 0
+cannot collide; the injected in-progress `response` object carries the full
+schema field set (shared shape with the Responses bridge skeleton). Each stream's
 completion log line records `end_reason`, `keepalives_emitted` and (for a
 queued stream) `queue_events_emitted`; an early close before the first inner
 chunk still emits exactly one summary.

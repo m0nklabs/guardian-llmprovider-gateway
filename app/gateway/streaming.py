@@ -224,6 +224,41 @@ def build_queue_state_sse_event(
     return f"data: {json.dumps(payload)}\n\n"
 
 
+def _responses_in_progress_object(
+    response_id: str, model: str, created_at: int,
+) -> dict:
+    """Full in-progress Responses object matching the local bridge skeleton."""
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "completed_at": None,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "metadata": {},
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1.0,
+        "top_logprobs": 0,
+        "max_output_tokens": None,
+        "previous_response_id": None,
+        "safety_identifier": None,
+        "reasoning": None,
+        "service_tier": "auto",
+        "store": False,
+        "text": {"format": {"type": "text"}},
+        "truncation": "disabled",
+        "background": False,
+        "usage": None,
+    }
+
+
 def build_queued_keepalive_sse_event(
     path: str,
     *,
@@ -249,16 +284,9 @@ def build_queued_keepalive_sse_event(
         payload = {
             "type": "response.in_progress",
             "sequence_number": int(sequence_number),
-            "response": {
-                "id": f"resp_{request_id or 'queued'}",
-                "object": "response",
-                "created_at": created_ts,
-                "status": "in_progress",
-                "model": model or "",
-                "output": [],
-                "error": None,
-                "usage": None,
-            },
+            "response": _responses_in_progress_object(
+                f"resp_{request_id or 'queued'}", model or "", created_ts
+            ),
         }
         return (
             "event: response.in_progress\n"
@@ -583,7 +611,6 @@ async def iter_sse_lines_with_watchdog(
     cancel_event: asyncio.Event | None = None,
     keepalives_pre_counted: int | Callable[[], int] = 0,
     keepalive_path: str | None = None,
-    keepalive_sequence_number: Callable[[], int | None] | None = None,
     queue_events_pre_counted: int | Callable[[], int] | None = None,
     on_summary_logged: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
@@ -611,16 +638,11 @@ async def iter_sse_lines_with_watchdog(
             return []
         sequence = 0
         if path == "responses":
-            value: int | None = None
-            if keepalive_sequence_number is not None:
-                try:
-                    value = keepalive_sequence_number()
-                except Exception:  # noqa: BLE001 - diagnostics never break a stream
-                    value = None
-            if value is None:
-                value = local_sequence_number
-                local_sequence_number += 1
-            sequence = int(value)
+            # The route's Responses renumbering pass assigns the final
+            # monotonic sequence_number; this is only a placeholder for direct
+            # iterator users.
+            sequence = local_sequence_number
+            local_sequence_number += 1
         event = build_queued_keepalive_sse_event(
             path,
             request_id=request_id,
