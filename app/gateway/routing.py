@@ -34,7 +34,13 @@ from app.engine.manager import ActiveRequestSlot, ModelLoadError
 from app.gateway import caretaker_runtime as _caretaker_runtime
 from app.gateway import engine_routing as _engine_routing
 from app.gateway.normalization import openai_error_response
-from app.gateway.streaming import StreamProgressWatchdog
+from app.gateway.queue_helpers import attach_queue_wait_sink as _attach_queue_wait_sink
+from app.gateway.streaming import (
+    QueueWaitEventSink,
+    StreamProgressWatchdog,
+    build_sse_error_event,
+    log_stream_summary,
+)
 from app.gateway.usage import OwnedStreamingResponse
 from app.local_inference.models import reject_unserved_inference_model
 from app.log_safety import clean_log_value
@@ -557,13 +563,175 @@ async def route_v1_post(path: str, request: Request, client_id: str):
     body = json.dumps(json_body).encode("utf-8")
     # has_image_inputs already computed above
 
+
     request_start_time = time.monotonic()
     # Wall-clock request start for capture (C1): captured BEFORE queue
     # admission so cancelled/terminal events can reference the true request
     # start even when the request waited in the queue.
     _capture_started_wall = _utc_now_iso()
+    return await _dispatch_local_inference(
+        request,
+        path,
+        client_id,
+        requested_model=requested_model,
+        json_body=json_body,
+        body=body,
+        upstream_url=upstream_url,
+        current_model=current_model,
+        engine=engine,
+        explicit_engine=explicit_engine,
+        engine_base_url=engine_base_url,
+        ctx_hint_int=ctx_hint_int,
+        has_image_inputs=has_image_inputs,
+        request_start_time=request_start_time,
+        capture_started_wall=_capture_started_wall,
+        engine_for_activation=_engine_for_activation,
+    )
+
+
+async def _dispatch_local_inference(
+    request: Request,
+    path: str,
+    client_id: str,
+    *,
+    requested_model: str,
+    json_body: dict,
+    body: bytes,
+    upstream_url: str,
+    current_model: str | None,
+    engine: str | None,
+    explicit_engine: str | None,
+    engine_base_url: str | None,
+    ctx_hint_int: int | None,
+    has_image_inputs: bool,
+    request_start_time: float,
+    capture_started_wall: str,
+    engine_for_activation,
+) -> Response:
+    """Run one local inference request, opening the SSE stream during a queue wait (#221).
+
+    A streaming request is normally served synchronously until its response object
+    exists. When the queue does not grant a slot immediately, the request runs as a
+    task instead and the route returns a streaming response that first emits
+    queue-state and keepalive events; the real response is relayed once it exists.
+    Requests that acquire a slot with no wait keep the original code path (and
+    error status codes) untouched.
+    """
+    if not bool(json_body.get("stream", False)):
+        return await _serve_local_inference(
+            request,
+            path,
+            client_id,
+            requested_model=requested_model,
+            json_body=json_body,
+            body=body,
+            upstream_url=upstream_url,
+            current_model=current_model,
+            engine=engine,
+            explicit_engine=explicit_engine,
+            engine_base_url=engine_base_url,
+            ctx_hint_int=ctx_hint_int,
+            has_image_inputs=has_image_inputs,
+            request_start_time=request_start_time,
+            capture_started_wall=capture_started_wall,
+            engine_for_activation=engine_for_activation,
+        )
+
+    sink = QueueWaitEventSink(
+        path=path,
+        heartbeat_interval_s=_stream_heartbeat_interval_s,
+        route=f"/v1/{path}",
+        client_id=client_id,
+        model_name=requested_model,
+    )
+    continuation = asyncio.create_task(
+        _serve_local_inference(
+            request,
+            path,
+            client_id,
+            requested_model=requested_model,
+            json_body=json_body,
+            body=body,
+            upstream_url=upstream_url,
+            current_model=current_model,
+            engine=engine,
+            explicit_engine=explicit_engine,
+            engine_base_url=engine_base_url,
+            ctx_hint_int=ctx_hint_int,
+            has_image_inputs=has_image_inputs,
+            request_start_time=request_start_time,
+            capture_started_wall=capture_started_wall,
+            engine_for_activation=engine_for_activation,
+            queue_wait_sink=sink,
+        )
+    )
+    wait_task = asyncio.create_task(sink.waiting.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {continuation, wait_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+    except BaseException:
+        wait_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await wait_task
+        continuation.cancel()
+        result = None
+        try:
+            result = await continuation
+        except (asyncio.CancelledError, Exception):
+            result = None
+        if isinstance(result, Response):
+            # The cancel arrived while the continuation was already returning
+            # its constructed response; close it so its ownership hook still
+            # releases the slot and queue entry (guardian #221 review).
+            close_body = getattr(result, "_close_body", None)
+            if callable(close_body):
+                with suppress(asyncio.CancelledError, Exception):
+                    await close_body(499)
+            else:
+                aclose = getattr(getattr(result, "body_iterator", None), "aclose", None)
+                if aclose is not None:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await aclose()
+        raise
+    if continuation in done:
+        wait_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await wait_task
+        return await continuation
+    wait_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await wait_task
+    return _queued_stream_response(sink, continuation, request)
+
+
+async def _serve_local_inference(
+    request: Request,
+    path: str,
+    client_id: str,
+    *,
+    requested_model: str,
+    json_body: dict,
+    body: bytes,
+    upstream_url: str,
+    current_model: str | None,
+    engine: str | None,
+    explicit_engine: str | None,
+    engine_base_url: str | None,
+    ctx_hint_int: int | None,
+    has_image_inputs: bool,
+    request_start_time: float,
+    capture_started_wall: str,
+    engine_for_activation,
+    queue_wait_sink=None,
+) -> Response:
+    """Local inference from queue admission to response construction."""
+    _capture_started_wall = capture_started_wall
+
     _capture_policy_result: PolicyResult | None = None
     _capture_ctx: BuildContext | None = None
+    if queue_wait_sink is not None:
+        _attach_queue_wait_sink(request, queue_wait_sink)
 
     try:
         request_id, disconnect_task = await _begin_queued_request(request, client_id, requested_model)
@@ -693,12 +861,12 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             owner=client_id,
                             operation=lambda: _caretaker_runtime.ensure_backend(
                                 model=reload_model,
-                                engine=engine or _engine_for_activation(reload_model),
+                                engine=engine or engine_for_activation(reload_model),
                                 engine_is_explicit=explicit_engine is not None,
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
-                                    engine=engine or _engine_for_activation(reload_model),
+                                    engine=engine or engine_for_activation(reload_model),
                                 ),
                                 context_hint=ctx_hint_int,
                                 local_fallback=lambda: _model_manager.load(
@@ -706,7 +874,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                     enable_vision=_desired_runtime_vision_enabled(
                                         reload_model,
                                         has_image_inputs,
-                                        engine=engine or _engine_for_activation(reload_model),
+                                        engine=engine or engine_for_activation(reload_model),
                                     ),
                                     context_hint=ctx_hint_int,
                                 ),
@@ -738,7 +906,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         _desired_runtime_vision_enabled(
                             desired_model,
                             has_image_inputs,
-                            engine=engine or _engine_for_activation(desired_model),
+                            engine=engine or engine_for_activation(desired_model),
                         )
                         if path in ("chat/completions", "messages")
                         else False
@@ -769,7 +937,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 _desired_runtime_vision_enabled(
                                     desired_model,
                                     has_image_inputs,
-                                    engine=engine or _engine_for_activation(desired_model),
+                                    engine=engine or engine_for_activation(desired_model),
                                 )
                                 if path in ("chat/completions", "messages")
                                 else False
@@ -796,7 +964,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=engine or _engine_for_activation(desired_model),
+                                                engine=engine or engine_for_activation(desired_model),
                                                 engine_is_explicit=explicit_engine is not None,
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
@@ -813,7 +981,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                         def operation():
                                             return _caretaker_runtime.ensure_backend(
                                                 model=desired_model,
-                                                engine=engine or _engine_for_activation(desired_model),
+                                                engine=engine or engine_for_activation(desired_model),
                                                 engine_is_explicit=explicit_engine is not None,
                                                 enable_vision=desired_vision,
                                                 context_hint=ctx_hint_int,
@@ -846,7 +1014,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                             desired_model,
                                             "load_failed",
                                             str(e),
-                                            engine=engine or _engine_for_activation(desired_model),
+                                            engine=engine or engine_for_activation(desired_model),
                                         )
                                     crash = e.crash_record
                                     detail = {
@@ -924,7 +1092,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 request_id,
                 queue_wait_ms,
                 backend_url=vision_backend_url,
-                engine=engine or _engine_for_activation(active_model_for_request),
+                engine=engine or engine_for_activation(active_model_for_request),
             )
             if preflight_error is not None:
                 _slot.release()
@@ -1067,7 +1235,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     _model_manager.mark_vision_validation(
                         active_model_for_request,
                         "supported",
-                        engine=engine or _engine_for_activation(active_model_for_request),
+                        engine=engine or engine_for_activation(active_model_for_request),
                     )
                 else:
                     body_bytes = await resp.aread()
@@ -1084,7 +1252,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         body_bytes,
                         request_id,
                         queue_wait_ms,
-                        engine=engine or _engine_for_activation(active_model_for_request),
+                        engine=engine or engine_for_activation(active_model_for_request),
                     )
                     if mapped is not None:
                         return mapped
@@ -1101,6 +1269,99 @@ async def route_v1_post(path: str, request: Request, client_id: str):
             if _capture_ctx is not None and _capture_policy_result is not None and _capture_policy_result.should_capture:
                 _local_capture_assembler = StreamResponseAssembler()
 
+            queue_wait_sink_ref = queue_wait_sink
+
+            def _queued_keepalive_count() -> int:
+                """Count the keepalives the relay emitted, read when the summary is written."""
+                if queue_wait_sink_ref is None:
+                    return 0
+                return queue_wait_sink_ref.keepalives_emitted
+
+            def _queued_queue_event_count() -> int:
+                if queue_wait_sink_ref is None:
+                    return 0
+                return queue_wait_sink_ref.queue_events_emitted
+
+            responses_sequence_fallback = 0
+
+            def _next_responses_sequence() -> int:
+                nonlocal responses_sequence_fallback
+                if queue_wait_sink_ref is not None:
+                    return queue_wait_sink_ref.next_responses_sequence_number()
+                sequence = responses_sequence_fallback
+                responses_sequence_fallback += 1
+                return sequence
+
+            responses_canonical_id = f"resp_{request_id}"
+            responses_known_upstream_ids: set[str] = set()
+
+            def _replace_upstream_response_ids(value: str) -> str:
+                for old_id in responses_known_upstream_ids:
+                    if old_id and old_id != responses_canonical_id and old_id in value:
+                        value = value.replace(old_id, responses_canonical_id)
+                return value
+
+            responses_id_keys = {"id", "item_id", "call_id", "response_id"}
+
+            def _rewrite_responses_id_fields(node) -> None:
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        if isinstance(value, str) and key in responses_id_keys:
+                            node[key] = _replace_upstream_response_ids(value)
+                        elif isinstance(value, (dict, list)):
+                            _rewrite_responses_id_fields(value)
+                elif isinstance(node, list):
+                    for entry in node:
+                        _rewrite_responses_id_fields(entry)
+
+            def _rewrite_responses_response_id(payload: dict) -> None:
+                response_obj = payload.get("response")
+                if isinstance(response_obj, dict):
+                    old_id = response_obj.get("id")
+                    if isinstance(old_id, str) and old_id != responses_canonical_id:
+                        responses_known_upstream_ids.add(old_id)
+                _rewrite_responses_id_fields(payload)
+
+            def _renumber_responses_event_line(
+                line: str, *, drop_created: bool = False,
+            ) -> tuple[str, str | None]:
+                """Give every emitted Responses event a monotonic sequence_number.
+
+                Also rewrites the response id to this stream's canonical id
+                (``resp_<request_id>``) so injected keepalives and upstream
+                events agree, and returns the event type so the caller can
+                drop a duplicate upstream ``response.created``.
+                """
+                if not line.startswith("data: "):
+                    return line, None
+                payload_text = line[6:].strip()
+                if not payload_text or payload_text == "[DONE]":
+                    return line, None
+                try:
+                    payload = json.loads(payload_text)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return line, None
+                if not isinstance(payload, dict):
+                    return line, None
+                event_type = payload.get("type")
+                if not isinstance(event_type, str):
+                    return line, None
+                if event_type != "error" and not event_type.startswith("response."):
+                    return line, None
+                if event_type.startswith("response."):
+                    _rewrite_responses_response_id(payload)
+                if event_type == "response.created" and drop_created:
+                    # Consumed for capture only: do not burn a sequence number
+                    # the client will never see, but keep the id rewrite and
+                    # record the upstream id for later item_id rewriting.
+                    return "data: " + json.dumps(payload), event_type
+                payload["sequence_number"] = _next_responses_sequence()
+                return "data: " + json.dumps(payload), event_type
+
+            def _on_stream_summary_logged() -> None:
+                if queue_wait_sink_ref is not None:
+                    queue_wait_sink_ref.inner_summary_logged = True
+
             async def stream_passthrough():
                 cancel_cleanup_task = asyncio.create_task(
                     _close_on_request_cancel(
@@ -1115,9 +1376,10 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 # client disconnect) so the row and the history record the
                 # request as cancelled rather than completed.
                 stream_cancelled = False
+                sse_lines = None
                 try:
                     watchdog = StreamProgressWatchdog(timeout_sec)
-                    async for line in _iter_sse_lines_with_watchdog(
+                    sse_lines = _iter_sse_lines_with_watchdog(
                         resp,
                         watchdog,
                         request_id=request_id,
@@ -1126,7 +1388,44 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         model_name=active_model_for_request,
                         heartbeat_interval_s=_stream_heartbeat_interval_s,
                         cancel_event=_inference_queue.get_cancel_event(request_id),
-                    ):
+                        keepalives_pre_counted=_queued_keepalive_count,
+                        keepalive_path=path,
+                        queue_events_pre_counted=_queued_queue_event_count,
+                        on_summary_logged=_on_stream_summary_logged,
+                    )
+                    async for line in sse_lines:
+                        # Responses events (upstream and injected) share one
+                        # monotonic sequence_number space across the queued
+                        # phase and the relayed stream (#221 review).
+                        skip_responses_created = False
+                        if path == "responses":
+                            created_already_emitted = (
+                                queue_wait_sink_ref is not None
+                                and getattr(
+                                    queue_wait_sink_ref,
+                                    "responses_created_emitted",
+                                    False,
+                                )
+                            )
+                            if line.startswith("event:"):
+                                event_name = line[len("event:"):].strip()
+                                if event_name == "response.created" and created_already_emitted:
+                                    # Drop the upstream event line together with
+                                    # its duplicate data line so the client never
+                                    # sees an orphan event name.
+                                    skip_responses_created = True
+                            else:
+                                line, responses_event_type = _renumber_responses_event_line(
+                                    line, drop_created=created_already_emitted
+                                )
+                                if (
+                                    responses_event_type == "response.created"
+                                    and created_already_emitted
+                                ):
+                                    # The queued phase already emitted a valid
+                                    # response.created; do not duplicate it when
+                                    # the upstream's own created event arrives.
+                                    skip_responses_created = True
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
                         # that Claude Code expects. Enrich SSE events on the fly.
@@ -1196,6 +1495,8 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 _local_capture_assembler.add_sse_line(line)
                             except Exception:
                                 pass
+                        if skip_responses_created:
+                            continue
                         yield encoded_line
                 except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
                     stream_cancelled = True
@@ -1245,6 +1546,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     cancel_cleanup_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await cancel_cleanup_task
+                    if sse_lines is not None:
+                        aclose = getattr(sse_lines, "aclose", None)
+                        if aclose is not None:
+                            with suppress(asyncio.CancelledError, Exception):
+                                await aclose()
                     with suppress(asyncio.CancelledError, Exception):
                         await resp.aclose()
                     with suppress(asyncio.CancelledError, Exception):
@@ -1360,7 +1666,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         _model_manager.mark_vision_validation(
                             active_model_for_request,
                             "supported",
-                            engine=engine or _engine_for_activation(active_model_for_request),
+                            engine=engine or engine_for_activation(active_model_for_request),
                         )
                     else:
                         mapped = _map_multimodal_backend_error(
@@ -1369,7 +1675,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             resp.content,
                             request_id,
                             queue_wait_ms,
-                            engine=engine or _engine_for_activation(active_model_for_request),
+                            engine=engine or engine_for_activation(active_model_for_request),
                         )
                         if mapped is not None:
                             return mapped
@@ -1402,7 +1708,473 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     headers=dict(resp.headers) | _queue_headers(request_id, queue_wait_ms),
                 )
     finally:
-        await _stop_background_task(locals().get("disconnect_task"))
+        # Cancellation can land in this cleanup while the function is already
+        # unwinding or returning an already-built response (guardian #221
+        # review). Shield the background-task await, complete the release
+        # bookkeeping on every path, and let a constructed streaming response
+        # be returned so its owner/relay can close it; otherwise re-raise the
+        # cancellation after the release.
+        disconnect_task = locals().get("disconnect_task")
+        cleanup_task = asyncio.ensure_future(_stop_background_task(disconnect_task))
+        cleanup_cancelled = False
+        cleanup_error: BaseException | None = None
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            cleanup_cancelled = True
+        except BaseException as exc:  # noqa: BLE001 - released below, then re-raised
+            cleanup_error = exc
+        if cleanup_cancelled and not cleanup_task.done():
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await cleanup_task
+        elif cleanup_task.done() and not cleanup_task.cancelled():
+            try:
+                cleanup_task.result()
+            except BaseException as exc:  # noqa: BLE001
+                if cleanup_error is None:
+                    cleanup_error = exc
         if not _stream_generator_owns_release:
             _slot.release()
             _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
+            if cleanup_cancelled:
+                raise asyncio.CancelledError()
+        if cleanup_error is not None:
+            # A cleanup failure must not discard an already-built response or
+            # skip the release: log it and let the pending return/exception
+            # proceed (the stream owner closes a streaming response).
+            logger.warning(
+                "Local inference cleanup failed for request %s: %s",
+                clean_log_value(str(request_id)),
+                clean_log_value(str(cleanup_error)),
+            )
+
+
+# ── Queue-visibility stream (#221) ────────────────────────────────────
+
+
+def _http_exception_event_parts(exc: HTTPException) -> tuple[str, str, int]:
+    """Extract ``(message, code, status)`` from a FastAPI HTTPException detail."""
+    detail = exc.detail
+    message = str(detail)
+    code = "stream_error"
+    if isinstance(detail, dict):
+        raw_message = detail.get("message")
+        if isinstance(raw_message, str) and raw_message:
+            message = raw_message
+        elif isinstance(detail.get("error"), str):
+            message = str(detail.get("error"))
+        for key in ("error", "code"):
+            raw = detail.get(key)
+            if isinstance(raw, str) and raw:
+                code = raw
+                break
+    return message, code, int(exc.status_code)
+
+
+def _http_status_end_reason(
+    status_code: int, code: str | None = None, message: str | None = None
+) -> str:
+    """Map a late HTTP refusal (after SSE headers) to a stream end reason."""
+    if message == "client_disconnected":
+        return "client_disconnect"
+    if status_code == 499 or code in ("request_cancelled", "shutting_down"):
+        return "cancelled"
+    return "exception"
+
+
+def _response_error_message(response: Response) -> str:
+    """Best-effort message from a non-streaming error Response produced after SSE start."""
+    body = getattr(response, "body", b"")
+    try:
+        payload = json.loads(body) if isinstance(body, (bytes, bytearray)) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            return error["message"]
+        if isinstance(error, str):
+            return error
+        detail = payload.get("detail")
+        if isinstance(detail, str):
+            return detail
+        if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+            return detail["message"]
+    return "Guardian could not start the stream"
+
+
+def _is_keepalive_chunk(chunk: bytes) -> bool:
+    """Whether an inner-stream chunk carries only a keepalive, not upstream data.
+
+    The relay keeps emitting event-shaped keepalives until a real upstream byte
+    arrives (#221 review): a comment line, a blank separator line, or the
+    Anthropic ``ping`` event (converted from the comment by ``stream_passthrough``)
+    does not end that window.
+    """
+    stripped = chunk.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(b": guardian-keepalive"):
+        return True
+    if stripped.startswith(b"event: ping"):
+        return True
+    first_line = stripped.split(b"\n", 1)[0]
+    if first_line.startswith(b"data: "):
+        try:
+            payload = json.loads(first_line[6:])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if isinstance(payload, dict) and payload.get("type") == "ping":
+            return True
+    return False
+
+
+def _sse_error_event(
+    sink: QueueWaitEventSink,
+    *,
+    message: str,
+    code: str | None = None,
+    error_type: str | None = None,
+    status_code: int | None = None,
+) -> str:
+    """Build a late in-stream error event, monotonic on Responses streams."""
+    sequence_number = (
+        sink.next_responses_sequence_number() if sink.path == "responses" else 0
+    )
+    return build_sse_error_event(
+        sink.path,
+        message=message,
+        code=code,
+        error_type=error_type,
+        status_code=status_code,
+        sequence_number=sequence_number,
+    )
+
+
+class _QueuedStreamRelay:
+    """Own a queued request's early SSE response until the real response is ready (#221).
+
+    Phase 1 yields the queue-state/keepalive events collected by the sink while
+    the request waited. Phase 2 relays the real response once the request runs.
+    A request cancelled or disconnected while queued finalizes with the matching
+    stream end reason, and the summary record carries the queue-phase
+    ``keepalives_emitted`` count.
+    """
+
+    def __init__(
+        self,
+        sink: QueueWaitEventSink,
+        continuation: asyncio.Task,
+        request: Request,
+    ) -> None:
+        self._sink = sink
+        self._continuation = continuation
+        self._request = request
+        self._closed = False
+        self._relayed_stream = False
+        self._logged = False
+        self._inner_response: Response | None = None
+        self._inner_closed = False
+        self._lines = 0
+        self._end_reason = "exception"
+        self._heartbeat_s: float | None = None
+        if sink.heartbeat_interval_s is not None:
+            try:
+                candidate = float(sink.heartbeat_interval_s)
+            except (TypeError, ValueError):
+                candidate = 0.0
+            if candidate > 0:
+                self._heartbeat_s = candidate
+
+    def _deliver(self, text: str) -> bytes:
+        chunk = text.encode("utf-8")
+        self._lines += 1
+        if callable(_update_live_request_usage):
+            try:
+                _update_live_request_usage(self._request, response_bytes_delta=len(chunk))
+            except Exception:  # noqa: BLE001 - telemetry must not break the stream
+                pass
+        return chunk
+
+    async def aiter_bytes(self):
+        sink = self._sink
+        try:
+            # ── Phase 1: events while the request waits for a slot ──────
+            while not sink.wait_finished.is_set() or not sink.events.empty():
+                if sink.wait_finished.is_set():
+                    while not sink.events.empty():
+                        event = sink.events.get_nowait()
+                        if event:
+                            yield self._deliver(event)
+                    break
+                get_task = asyncio.create_task(sink.events.get())
+                finished_task = asyncio.create_task(sink.wait_finished.wait())
+                try:
+                    done, _pending = await asyncio.wait(
+                        {get_task, finished_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    for task in (get_task, finished_task):
+                        if not task.done():
+                            task.cancel()
+                    for task in (get_task, finished_task):
+                        with suppress(asyncio.CancelledError):
+                            await task
+                if get_task in done:
+                    event = get_task.result()
+                    if event:
+                        yield self._deliver(event)
+
+            # ── Phase 2: the real response, now that the request runs ───
+            # No queue-state events after the slot is granted, but model
+            # resolution, backend loading and the upstream connect can still
+            # outlast a client's event-counting idle timeout: keepalive events
+            # continue until the first real upstream line is forwarded (#221
+            # review), then stop.
+            while not self._continuation.done():
+                done, _pending = await asyncio.wait(
+                    {self._continuation}, timeout=self._heartbeat_s
+                )
+                if done:
+                    break
+                yield self._deliver(self._sink.build_keepalive_event())
+            response = await self._continuation
+            self._inner_response = response
+            if isinstance(response, StreamingResponse):
+                self._relayed_stream = True
+                body_iterator = response.body_iterator
+                iterator = body_iterator.__aiter__()
+                pending: asyncio.Future | None = None
+                first_real_seen = False
+                try:
+                    while True:
+                        if not first_real_seen and self._heartbeat_s:
+                            if pending is None:
+                                pending = asyncio.ensure_future(iterator.__anext__())
+                            done, _pending = await asyncio.wait(
+                                {pending}, timeout=self._heartbeat_s
+                            )
+                            if not done:
+                                yield self._deliver(self._sink.build_keepalive_event())
+                                continue
+                            next_task, pending = pending, None
+                            try:
+                                chunk = next_task.result()
+                            except StopAsyncIteration:
+                                break
+                        else:
+                            try:
+                                chunk = await iterator.__anext__()
+                            except StopAsyncIteration:
+                                break
+                        data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                        if not first_real_seen and not _is_keepalive_chunk(data):
+                            first_real_seen = True
+                        self._lines += 1
+                        yield data
+                finally:
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await pending
+                    aclose = getattr(body_iterator, "aclose", None)
+                    if aclose is not None:
+                        with suppress(Exception):
+                            await aclose()
+                self._end_reason = "upstream_done"
+            elif isinstance(response, Response):
+                # A plain Response produced after the SSE headers were committed
+                # (model-switch/preflight/backend refusal): report it in-stream.
+                status_code = int(getattr(response, "status_code", 500))
+                message = _response_error_message(response)
+                self._end_reason = _http_status_end_reason(status_code, message=message)
+                yield self._deliver(
+                    _sse_error_event(
+                        self._sink,
+                        message=message,
+                        code="stream_start_failed",
+                        status_code=status_code,
+                    )
+                )
+            else:
+                raise RuntimeError("unexpected response type after queue wait")
+        except (asyncio.CancelledError, GeneratorExit):
+            self._end_reason = "client_disconnect"
+            await self._abort("client_disconnected")
+            raise
+        except _GuardianRequestCancelled as exc:
+            self._end_reason = (
+                "client_disconnect" if exc.reason == "client_disconnected" else "cancelled"
+            )
+            try:
+                yield self._deliver(
+                    _sse_error_event(
+                        self._sink,
+                        message=str(exc.reason),
+                        code="request_cancelled",
+                        error_type="request_cancelled",
+                    )
+                )
+            except Exception:  # noqa: BLE001 - stream is already being torn down
+                pass
+        except HTTPException as exc:
+            message, code, status_code = _http_exception_event_parts(exc)
+            self._end_reason = _http_status_end_reason(status_code, code, message)
+            try:
+                yield self._deliver(
+                    _sse_error_event(
+                        self._sink,
+                        message=message,
+                        code=code,
+                        status_code=status_code,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - stream is already being torn down
+                pass
+        except Exception:  # noqa: BLE001 - reported in-stream and in the summary
+            self._end_reason = "exception"
+            try:
+                yield self._deliver(
+                    _sse_error_event(
+                        self._sink,
+                        message="Guardian failed while starting the stream",
+                        code="stream_start_failed",
+                    )
+                )
+            except Exception:  # noqa: BLE001 - stream is already being torn down
+                pass
+        finally:
+            await self._finalize()
+
+    async def _abort(self, reason: str) -> None:
+        """Stop the continuation and record the disconnect on the queue entry."""
+        continuation = self._continuation
+        request_id = self._sink.request_id
+        if not self._sink.wait_finished.is_set():
+            # Still queued: stop the waiter first so its cancellation
+            # bookkeeping cannot overwrite the reason recorded below.
+            if not continuation.done():
+                continuation.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await continuation
+            if request_id:
+                with suppress(Exception):
+                    _inference_queue.cancel(request_id, reason=reason)
+            return
+        # Running (or already finished): request cancellation through the queue
+        # first so the response's own bookkeeping records the cancelled outcome.
+        if request_id:
+            with suppress(Exception):
+                _inference_queue.cancel(request_id, reason=reason)
+        if not continuation.done():
+            continuation.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await continuation
+
+    async def _finalize(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        continuation = self._continuation
+        if not continuation.done():
+            await self._abort("client_disconnected")
+        else:
+            with suppress(BaseException):
+                continuation.result()
+        await self._close_inner_response(self._inner_close_status_code())
+        if self._logged:
+            return
+        if self._relayed_stream and getattr(self._sink, "inner_summary_logged", False):
+            return
+        self._logged = True
+        log_stream_summary(
+            request_id=self._sink.request_id,
+            route=f"/v1/{self._sink.path}",
+            client_id=self._sink.client_id,
+            model_name=self._sink.model_name,
+            end_reason=self._end_reason,
+            keepalives_emitted=self._sink.keepalives_emitted,
+            lines=self._lines,
+            queue_events_emitted=self._sink.queue_events_emitted,
+        )
+
+    def _inner_close_status_code(self) -> int:
+        """Status recorded when the inner response has to be closed unrelayed."""
+        if self._end_reason == "client_disconnect":
+            return 499
+        response = self._inner_response
+        status = getattr(response, "status_code", 200)
+        return status if isinstance(status, int) else 200
+
+    async def _close_inner_response(self, status_code: int) -> None:
+        """Close the real response when the relay obtained it but never relayed it.
+
+        The relay iterates ``response.body_iterator`` directly, so the inner
+        ``OwnedStreamingResponse`` never runs its own ASGI close path. An
+        unstarted async generator's ``aclose()`` runs no ``finally``, so without
+        this the inner response's own-close hook (slot release, queue finish,
+        live-row finish, upstream resource close) never runs when the client
+        disconnects between continuation completion and the first inner chunk
+        (guardian #221 blocking review). The hook is idempotent, so closing a
+        response whose generator did run is harmless.
+        """
+        if self._inner_closed:
+            return
+        response = self._inner_response
+        if response is None:
+            continuation = self._continuation
+            if continuation.done() and not continuation.cancelled():
+                try:
+                    result = continuation.result()
+                except BaseException:
+                    result = None
+                if isinstance(result, Response):
+                    self._inner_response = result
+                    response = result
+        if response is None:
+            return
+        self._inner_closed = True
+        close_body = getattr(response, "_close_body", None)
+        if callable(close_body):
+            try:
+                await close_body(status_code)
+            except Exception:  # noqa: BLE001 - best-effort resource close
+                pass
+            return
+        aclose = getattr(getattr(response, "body_iterator", None), "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - best-effort resource close
+                pass
+
+    async def on_body_closed(self, status_code: int) -> None:
+        """OwnedStreamingResponse hook: the body was closed before its first chunk."""
+        if not self._closed and not self._relayed_stream:
+            self._end_reason = "client_disconnect"
+        await self._finalize()
+
+
+def _queued_stream_response(
+    sink: QueueWaitEventSink,
+    continuation: asyncio.Task,
+    request: Request,
+) -> OwnedStreamingResponse:
+    """Build the early SSE response returned while a request still waits in the queue."""
+    relay = _QueuedStreamRelay(sink, continuation, request)
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    if sink.request_id:
+        headers["X-Request-Id"] = sink.request_id
+    return OwnedStreamingResponse(
+        StreamingResponse(
+            relay.aiter_bytes(),
+            status_code=200,
+            media_type="text/event-stream",
+            headers=headers,
+        ),
+        on_close=relay.on_body_closed,
+    )

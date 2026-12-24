@@ -273,6 +273,26 @@ Cloud streaming responses use the same `StreamProgressWatchdog` and
 idle timeouts on reasoning models. The Anthropic bridge path additionally
 emits `event: ping` events for Claude Code's 5-minute idle window.
 
+A **queued** local streaming request is handled differently from an upstream
+stall: while it waits for a queue slot, Guardian opens the SSE response early
+and emits a normal `queue` event (position and reason) plus an event-shaped
+keepalive at the same heartbeat interval; keepalives continue after the slot is
+granted until the first real upstream line, then the real stream is relayed
+(`app/gateway/routing.py`, `app/gateway/streaming.py`, `app/proxy/queue.py`).
+This early-open path covers the `/v1/*` streaming routes; Ollama
+`/api/chat`/`/api/generate` streaming still blocks until a slot is granted.
+After the first real upstream chunk, a silent local `/v1/*` upstream gets an
+event-shaped keepalive each heartbeat (empty OpenAI chunk, Anthropic ping,
+Responses `response.in_progress`) as well as the SSE comment heartbeat for
+intermediaries, so mid-generation silence is covered end to end. On a local
+`/v1/responses` stream the route owns one monotonic `sequence_number` counter
+for injected and upstream Responses events, so an upstream that numbers from 0
+cannot collide; the injected in-progress `response` object carries the full
+schema field set (shared shape with the Responses bridge skeleton). Each stream's
+completion log line records `end_reason`, `keepalives_emitted` and (for a
+queued stream) `queue_events_emitted`; an early close before the first inner
+chunk still emits exactly one summary.
+
 See `@docs/LLM_ROUTER.md` for routing details and `@docs/ANTHROPIC_BRIDGE.md`
 for the Anthropic↔OpenAI translation layer.
 

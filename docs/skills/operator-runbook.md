@@ -258,6 +258,23 @@ All streaming paths now pass `heartbeat_interval_s` to the watchdog
 `STREAM_HEARTBEAT_INTERVAL_S` is set on every `_iter_sse_lines_with_watchdog`
 call site (local model + cloud + ollama endpoints).
 
+A **queued** streaming request should not be silent: `app/gateway/routing.py`
+opens the SSE response while queued and emits a `queue` event
+(position/reason) plus event-shaped keepalive events at that same interval
+(issue #221). Queue-state events stop when the queue grants the slot; the
+keepalive events continue through model setup/upstream connect until the first
+real upstream line. After the first real upstream chunk, a silent local `/v1/*`
+upstream still emits an event-shaped keepalive each heartbeat (valid empty
+OpenAI chunk, Anthropic `ping`, Responses `response.in_progress`), plus the
+comment heartbeat for intermediaries, so mid-generation silence is covered
+too; an early close before the first inner chunk still logs one summary with
+`end_reason`, `keepalives_emitted` and `queue_events_emitted`. This covers
+`/v1/*` streaming routes; Ollama `/api/chat`/`/api/generate` streaming still
+blocks until a slot is granted. If a client still times out while queued,
+check the `stream closed …` summary line:
+`end_reason` (`upstream_done | client_disconnect | cancelled | exception |
+stalled`) and `keepalives_emitted` (queue-phase events included).
+
 ### `503 provider_unavailable`
 
 A cloud provider's API key env var is unset or empty. Check `.env`:

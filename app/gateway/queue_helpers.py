@@ -28,6 +28,9 @@ _get_queue_owner_id = None  # callable(request, client_id) -> str | None
 _update_live_request_usage = None  # callable(request, **kwargs) -> None
 STREAM_CLOSE_TIMEOUT_S: float = 5.0
 
+#: ``request.state`` attribute carrying the optional queue-wait event sink (#221).
+QUEUE_WAIT_SINK_ATTR = "guardian_queue_wait_sink"
+
 
 def init(inference_queue, get_queue_owner_id, update_live_request_usage, close_timeout_s: float) -> None:
     """Inject the queue singleton and helper callables. Called once at startup."""
@@ -36,6 +39,24 @@ def init(inference_queue, get_queue_owner_id, update_live_request_usage, close_t
     _get_queue_owner_id = get_queue_owner_id
     _update_live_request_usage = update_live_request_usage
     STREAM_CLOSE_TIMEOUT_S = close_timeout_s
+
+
+def attach_queue_wait_sink(request, sink) -> None:
+    """Attach the queue-wait event sink the streaming response listens on (#221)."""
+    state = getattr(request, "state", None)
+    if state is not None:
+        try:
+            setattr(state, QUEUE_WAIT_SINK_ATTR, sink)
+        except Exception:  # noqa: BLE001 - a read-only state must not break admission
+            pass
+
+
+def get_queue_wait_sink(request):
+    """Return the attached queue-wait event sink, or ``None``."""
+    state = getattr(request, "state", None)
+    if state is None:
+        return None
+    return getattr(state, QUEUE_WAIT_SINK_ATTR, None)
 
 
 # ── Cancel exception ─────────────────────────────────────────────────
@@ -205,12 +226,30 @@ async def begin_queued_request(request: Request, client_id: str, model: str) -> 
     _drain.get_coordinator().bind_queue_request_id(request_id)
     _update_live_request_usage(request, queue_request_id=request_id, phase="queued")
     disconnect_task = asyncio.create_task(watch_request_disconnect(request, request_id, normalized_client_id))
+    wait_sink = get_queue_wait_sink(request)
+    if wait_sink is not None:
+        wait_sink.bind_request_id(request_id)
     try:
-        await _inference_queue.wait_for_turn(request_id)
+        if wait_sink is not None:
+            await _inference_queue.wait_for_turn(
+                request_id,
+                heartbeat_interval_s=wait_sink.heartbeat_interval_s,
+                on_event=wait_sink.emit,
+            )
+        else:
+            await _inference_queue.wait_for_turn(request_id)
     except QueueRequestCancelled as exc:
         _update_live_request_usage(request, queue_request_id=request_id, phase="cancelled")
         await stop_background_task(disconnect_task)
         raise GuardianRequestCancelled(request_id, exc.reason) from exc
+    except asyncio.CancelledError:
+        # The streaming response was abandoned while queued: the disconnect
+        # watcher is this request's background task and must not be leaked.
+        await stop_background_task(disconnect_task)
+        raise
+    finally:
+        if wait_sink is not None:
+            wait_sink.finish_wait()
     _update_live_request_usage(
         request,
         queue_request_id=request_id,

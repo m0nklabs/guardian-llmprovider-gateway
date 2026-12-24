@@ -799,15 +799,39 @@ def translate_chat_error_to_responses(status_code: int, payload: Any) -> dict[st
 def _stream_skeleton_response(
     response_id: str, model: str, created_at: int,
 ) -> dict[str, Any]:
-    """Build the in-progress Response skeleton for created/in_progress events."""
+    """Build the in-progress Response skeleton for created/in_progress events.
+
+    Carries the fields a strict Responses schema expects on the Response
+    object (not only the original minimal id/object/status/model/output set),
+    matching the injected keepalive skeleton in ``app/gateway/streaming.py``.
+    """
     return {
         "id": response_id,
         "object": "response",
         "created_at": created_at,
+        "completed_at": None,
         "status": "in_progress",
         "model": model,
         "output": [],
         "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "metadata": {},
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1.0,
+        "top_logprobs": 0,
+        "max_output_tokens": None,
+        "previous_response_id": None,
+        "safety_identifier": None,
+        "reasoning": None,
+        "service_tier": "auto",
+        "store": False,
+        "text": {"format": {"type": "text"}},
+        "truncation": "disabled",
+        "background": False,
         "usage": None,
     }
 

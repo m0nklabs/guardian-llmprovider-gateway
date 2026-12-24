@@ -133,6 +133,10 @@ streaming paths** — local models, cloud pass-through (OpenAI format), and the
 Anthropic bridge. On `/v1/messages` paths, keepalive comments are converted to
 proper Anthropic `event: ping` with `{"type": "ping"}` data.
 
+A queued `/v1/messages` request also gets Anthropic `event: ping` events at the
+heartbeat interval while it waits for a queue slot (alongside the protocol-
+neutral `queue` event), so the wait is visible before llama-server is contacted.
+
 For cloud pass-through streams (e.g. `z-ai/glm-5.2` via OpenRouter), the raw
 keepalive comments reach the client directly — this is what prevents
 client-side idle timeouts on reasoning models with long inter-token gaps.
