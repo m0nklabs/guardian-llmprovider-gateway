@@ -703,7 +703,9 @@ Runtime behavior:
 - if the same model needs a text-to-vision or vision-to-text runtime flip,
   Guardian reloads that same model with the new runtime mode
 - streaming holds the queue slot until the SSE stream closes
-- all streaming paths (local + cloud) emit `: guardian-keepalive` SSE comments every 15s during upstream silence to prevent client idle timeouts; the Anthropic bridge path additionally emits `event: ping` events
+- a streaming request that waits for a slot opens its SSE stream early and emits a normal `queue` event (`{"type": "queue", "request_id", "position", "reason", "waiting_s"}`) plus an event-shaped keepalive at the heartbeat interval while it waits; both stop once the request starts running. Non-streaming requests keep blocking admission and ordinary HTTP status codes
+- all streaming paths (local + cloud) emit `: guardian-keepalive` SSE comments every 15s during upstream silence to keep intermediaries from idling out; the Anthropic bridge path additionally emits `event: ping` events, and a queued `/v1/messages` or `/v1/responses` stream receives its protocol's own ping/`response.in_progress` keepalive events
+- every stream's completion log record (`stream closed …`) carries `end_reason` (`upstream_done`, `client_disconnect`, `cancelled`, `exception`, or `stalled` when Guardian's watchdog fired) and `keepalives_emitted` (including events emitted while queued)
 
 #### `POST /v1/responses`
 

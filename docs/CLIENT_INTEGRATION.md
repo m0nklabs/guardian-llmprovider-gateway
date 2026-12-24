@@ -149,10 +149,25 @@ slots.
 2. Guardian validates the requested model against the served model registry before queue admission.
 3. Guardian rejects the request immediately if the same API key already owns a queued or running GPU request.
 4. If admission succeeds and the slot is free, inference starts immediately.
-5. If the slot is occupied, the request **blocks** until the current inference completes.
+5. If the slot is occupied, a non-streaming request blocks until the current inference completes. A streaming request opens its SSE response immediately and reports the wait with a `queue` event plus event-shaped keepalives at the heartbeat interval (see [Queue visibility on a streaming request](#queue-visibility-on-a-streaming-request)).
 6. The response is delivered using the normal OpenAI/Ollama response format.
 
-The queue is transparent to clients that don't care about it. Responses are **100% OpenAI/Ollama-compatible** — no queue metadata is injected into the response body or SSE stream.
+The queue stays transparent to clients that don't care about it: non-streaming responses are **100% OpenAI/Ollama-compatible**, and a streaming request that acquires the slot without waiting receives no queue metadata at all. Only a streaming request that genuinely waits gets queue visibility, in normal SSE event form:
+
+```
+data: {"type": "queue", "request_id": "…", "position": 1, "reason": "slot_busy", "waiting_s": 0.0}
+
+data: {"choices": [{"delta": {}, "index": 0}]}
+```
+
+### Queue visibility on a streaming request
+
+While a streaming request waits for a slot, Guardian emits:
+
+- a `queue` event (normal `data:` event, not a comment) when the wait starts and whenever `position` or `reason` changes. `position` is the 1-based place in the waiting list; `reason` is one of `slot_busy` (an active generation holds the slot), `owner_active` (the same API key already has a running request), `ahead_in_queue` (earlier queued requests are ahead), `draining` (shutdown drain) or `unknown`;
+- an event-shaped keepalive at the existing heartbeat interval (`proxy.stream_heartbeat_seconds`, 15 s by default) so a client whose idle timeout counts events does not abort: the OpenAI-compatible empty delta `{"choices":[{"delta":{},"index":0}]}`, an Anthropic `event: ping` on `/v1/messages`, or `event: response.in_progress` on `/v1/responses`.
+
+Both stop as soon as the queue grants the slot and the request starts running; the SSE comment heartbeat (`: guardian-keepalive`) remains for intermediaries. Because the early response commits the HTTP status before the upstream is contacted, a failure after a genuine queue wait (for example a model-switch refusal) is delivered as an in-stream `error` SSE event rather than an HTTP status. A request that never waits keeps the ordinary HTTP error status.
 
 ### Admission Rules and Rejection Contracts
 
@@ -580,7 +595,7 @@ async function pollQueueStatus(
 
 ### Building Block: Streaming
 
-Add `"stream": true` to any request. Queue headers (`X-Queue-Wait-Ms`, `X-Request-Id`) arrive on the initial HTTP response before any SSE chunks.
+Add `"stream": true` to any request. Queue headers (`X-Queue-Wait-Ms`, `X-Request-Id`) arrive on the initial HTTP response before any SSE chunks when the request starts without waiting; a queued streaming request receives `X-Request-Id` on the early response (the wait itself is reported by the `queue` SSE event, and `X-Queue-Wait-Ms` is reconciled once it starts).
 
 #### Python (httpx streaming)
 

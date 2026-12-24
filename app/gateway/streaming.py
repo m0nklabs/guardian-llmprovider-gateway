@@ -151,6 +151,168 @@ def build_sse_keepalive_comment(request_id: str | None = None) -> str:
     return f": guardian-keepalive{suffix}"
 
 
+# ── Queue wait visibility (#221) ────────────────────────────────────
+
+QUEUE_SSE_EVENT_TYPE = "queue"
+QUEUED_KEEPALIVE_OPENAI_PAYLOAD = {"choices": [{"delta": {}, "index": 0}]}
+
+
+def build_queue_state_sse_event(state: dict) -> str:
+    """Format a queue-state payload as a normal SSE ``data:`` event (#221).
+
+    The stable JSON shape is ``{"type": "queue", "request_id", "position",
+    "reason", "waiting_s"}``: a client can see where its request is waiting and
+    why, instead of an apparently dead stream.
+    """
+    payload = {
+        "type": QUEUE_SSE_EVENT_TYPE,
+        "request_id": state.get("request_id"),
+        "position": state.get("position"),
+        "reason": state.get("reason"),
+        "waiting_s": state.get("waiting_s"),
+    }
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def build_queued_keepalive_sse_event(path: str) -> str:
+    """Format an event-shaped keepalive for a queued streaming request (#221).
+
+    Event-parsing clients drop SSE comment lines (``: guardian-keepalive``), so
+    a queued request gets a real event at the existing heartbeat interval:
+    the OpenAI-compatible empty delta, an Anthropic ``ping`` for
+    ``/v1/messages``, or a Responses ``response.in_progress`` hint.
+    """
+    if path == "messages":
+        return f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+    if path == "responses":
+        return (
+            "event: response.in_progress\n"
+            f"data: {json.dumps({'type': 'response.in_progress'})}\n\n"
+        )
+    return f"data: {json.dumps(QUEUED_KEEPALIVE_OPENAI_PAYLOAD)}\n\n"
+
+
+def build_sse_error_event(
+    path: str,
+    *,
+    message: str,
+    code: str | None = None,
+    error_type: str | None = None,
+    status_code: int | None = None,
+) -> str:
+    """Format an in-stream error event for a stream that already sent its headers."""
+    safe_message = str(message)
+    if path == "messages":
+        payload = {
+            "type": "error",
+            "error": {"type": error_type or "api_error", "message": safe_message},
+        }
+        return f"event: error\ndata: {json.dumps(payload)}\n\n"
+    error: dict[str, object] = {
+        "message": safe_message,
+        "type": error_type or "api_error",
+        "code": code or "stream_error",
+    }
+    if status_code is not None:
+        error["status"] = status_code
+    return f"data: {json.dumps({'error': error})}\n\n"
+
+
+class QueueWaitEventSink:
+    """Buffers the queue-wait SSE events for a streaming request (#221).
+
+    ``InferenceQueue.wait_for_turn`` calls :meth:`emit` while a request is
+    queued; routing races :attr:`waiting` against the request completing so a
+    genuine wait opens the SSE response immediately and drains :attr:`events`.
+    :attr:`wait_finished` is set by the queue helper when the request leaves the
+    queued state, so no queue event/keepalive is emitted after it starts running.
+    """
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        heartbeat_interval_s: float | None,
+        route: str | None = None,
+        client_id: str | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        self.path = path
+        self.heartbeat_interval_s = heartbeat_interval_s
+        self.route = route
+        self.client_id = client_id
+        self.model_name = model_name
+        self.request_id: str | None = None
+        self.events: asyncio.Queue[str] = asyncio.Queue()
+        self.waiting = asyncio.Event()
+        self.wait_finished = asyncio.Event()
+        self.keepalives_emitted = 0
+        self.queue_events_emitted = 0
+
+    def bind_request_id(self, request_id: str) -> None:
+        self.request_id = request_id
+
+    async def emit(self, event: dict) -> None:
+        event_type = event.get("type")
+        if event_type == QUEUE_SSE_EVENT_TYPE:
+            payload = dict(event)
+            payload.setdefault("request_id", self.request_id)
+            self.queue_events_emitted += 1
+            await self.events.put(build_queue_state_sse_event(payload))
+            self.waiting.set()
+        elif event_type == "keepalive":
+            self.keepalives_emitted += 1
+            await self.events.put(build_queued_keepalive_sse_event(self.path))
+
+    def finish_wait(self) -> None:
+        self.wait_finished.set()
+
+
+def log_stream_summary(
+    *,
+    request_id: str | None,
+    route: str | None,
+    client_id: str | None,
+    model_name: str | None,
+    end_reason: str,
+    keepalives_emitted: int,
+    lines: int,
+    queue_events_emitted: int | None = None,
+) -> None:
+    """Log the one-line stream completion record; diagnostics never break a stream."""
+    try:
+        # Every value in the context can originate with a client, so each goes
+        # through the repo's sanitizer: a raw newline in a model name would forge
+        # a second log record (CodeQL log-injection, and why log_safety exists).
+        if queue_events_emitted is None:
+            logger.info(
+                "stream closed request_id=%s route=%s client=%s model=%s "
+                "end_reason=%s keepalives_emitted=%d lines=%d",
+                clean_log_value(request_id or "-"),
+                clean_log_value(route or "-"),
+                clean_log_value(client_id or "-"),
+                clean_log_value(model_name or "-"),
+                end_reason,
+                keepalives_emitted,
+                lines,
+            )
+        else:
+            logger.info(
+                "stream closed request_id=%s route=%s client=%s model=%s "
+                "end_reason=%s keepalives_emitted=%d queue_events_emitted=%d lines=%d",
+                clean_log_value(request_id or "-"),
+                clean_log_value(route or "-"),
+                clean_log_value(client_id or "-"),
+                clean_log_value(model_name or "-"),
+                end_reason,
+                keepalives_emitted,
+                queue_events_emitted,
+                lines,
+            )
+    except Exception:  # noqa: BLE001 - diagnostics are never load-bearing
+        pass
+
+
 # ── Anthropic SSE enrichment ────────────────────────────────────────
 
 
@@ -279,6 +441,7 @@ async def iter_sse_lines_with_watchdog(
     model_name: str | None = None,
     heartbeat_interval_s: float | None = None,
     cancel_event: asyncio.Event | None = None,
+    keepalives_pre_counted: int = 0,
 ) -> AsyncIterator[str]:
     """Yield SSE lines while enforcing a dynamic stall timeout and optional downstream keepalives."""
     queue: asyncio.Queue[tuple[str, Any | None]] = asyncio.Queue()
@@ -287,7 +450,9 @@ async def iter_sse_lines_with_watchdog(
     # Diagnostics for a stream that ends without saying why. Two fields decide the question
     # that three wrong hypotheses could not (#221): how many keepalives this stream emitted,
     # and which of the four ways it ended. Without them a stall can only be argued about.
-    keepalive_count = 0
+    # A queue-visibility stream counts the events it already delivered while the
+    # request waited, so the one summary record reports the whole stream's total.
+    keepalive_count = max(int(keepalives_pre_counted), 0)
     line_count = 0
     end_reason = "unknown"
 
@@ -416,21 +581,12 @@ async def iter_sse_lines_with_watchdog(
         pump_task.cancel()
         with suppress(asyncio.CancelledError):
             await pump_task
-        # Diagnostics must never break a stream: a logging failure is swallowed whole.
-        try:
-            # Every one of those four values can originate with a client, so each goes
-            # through the repo's sanitizer: a raw newline in a model name would forge a
-            # second log record (CodeQL log-injection, and the reason log_safety exists).
-            logger.info(
-                "stream closed request_id=%s route=%s client=%s model=%s "
-                "end_reason=%s keepalives_emitted=%d lines=%d",
-                clean_log_value(request_id or "-"),
-                clean_log_value(route or "-"),
-                clean_log_value(client_id or "-"),
-                clean_log_value(model_name or "-"),
-                end_reason,
-                keepalive_count,
-                line_count,
-            )
-        except Exception:  # noqa: BLE001 - diagnostics are never load-bearing
-            pass
+        log_stream_summary(
+            request_id=request_id,
+            route=route,
+            client_id=client_id,
+            model_name=model_name,
+            end_reason=end_reason,
+            keepalives_emitted=keepalive_count,
+            lines=line_count,
+        )

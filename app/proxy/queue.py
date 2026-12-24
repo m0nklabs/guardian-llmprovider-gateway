@@ -23,6 +23,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from app.log_safety import clean_log_value
@@ -311,6 +312,50 @@ class InferenceQueue:
                 return True
         return False
 
+    def wait_reason(self, entry: QueueEntry, position: int | None = None) -> str:
+        """Return the stable reason why *entry* is still waiting for a slot.
+
+        The vocabulary is part of the queue-state SSE event contract (#221):
+        ``slot_busy`` (an active generation holds the slot), ``owner_active``
+        (the same API key already has a running request), ``ahead_in_queue``
+        (earlier queued requests are ahead), ``draining`` (shutdown drain) or
+        ``unknown`` while the state is not yet attributable.
+        """
+        if self._draining:
+            return "draining"
+        if len(self._active) >= self.max_concurrent:
+            return "slot_busy"
+        if self._owner_has_active_request(entry.owner_id):
+            return "owner_active"
+        if position is not None and position > 1:
+            return "ahead_in_queue"
+        return "unknown"
+
+    def queue_wait_state(self, request_id: str, now: float | None = None) -> dict | None:
+        """Return the observable wait state for a still-queued request (#221).
+
+        ``None`` when the request is not waiting (never submitted, already
+        running, or finalized). The payload is the queue-state SSE event body:
+        ``type``, ``request_id``, 1-based waiting ``position``, stable
+        ``reason`` and elapsed ``waiting_s``.
+        """
+        entry = self._get_entry(request_id)
+        if entry is None or entry.status != "queued":
+            return None
+        position: int | None = None
+        if request_id in self._waiting:
+            position = self._waiting.index(request_id) + 1
+        elif request_id in self._active:
+            position = 0
+        now = now or time.time()
+        return {
+            "type": "queue",
+            "request_id": request_id,
+            "position": position,
+            "reason": self.wait_reason(entry, position),
+            "waiting_s": round(max(now - entry.enqueued_at, 0.0), 1),
+        }
+
     def submit(
         self,
         client_id: str,
@@ -374,8 +419,25 @@ class InferenceQueue:
         self._signal_change()
         return request_id
 
-    async def wait_for_turn(self, request_id: str) -> str:
-        """Block until the request reaches the front of the queue and can run."""
+    async def wait_for_turn(
+        self,
+        request_id: str,
+        *,
+        heartbeat_interval_s: float | None = None,
+        on_event: Callable[[dict], Awaitable[None] | None] | None = None,
+    ) -> str:
+        """Block until the request reaches the front of the queue and can run.
+
+        When ``on_event`` is supplied, the wait becomes observable to a
+        streaming caller (#221): a queue-state event (type ``queue`` with the
+        1-based waiting ``position`` and a stable ``reason``) is emitted when
+        the request starts waiting and again whenever that position/reason
+        changes, and a keepalive event (type ``keepalive``) is emitted every
+        ``heartbeat_interval_s`` seconds while the request is still waiting.
+        No event is emitted once the request acquires its slot: the caller can
+        stop servicing the stream's queue phase when this method returns.
+        """
+        last_wait_state: tuple[object, object] | None = None
         while True:
             entry = self._get_entry(request_id)
             if entry is None:
@@ -420,14 +482,36 @@ class InferenceQueue:
                     self._signal_change()
                     return request_id
 
+            heartbeat_s: float | None = None
+            if on_event is not None and heartbeat_interval_s is not None:
+                try:
+                    candidate = float(heartbeat_interval_s)
+                except (TypeError, ValueError):
+                    candidate = 0.0
+                if candidate > 0:
+                    heartbeat_s = candidate
+
+            if on_event is not None:
+                state = self.queue_wait_state(request_id)
+                if state is not None:
+                    state_key = (state.get("position"), state.get("reason"))
+                    if state_key != last_wait_state:
+                        last_wait_state = state_key
+                        emitted = on_event(state)
+                        if emitted is not None and hasattr(emitted, "__await__"):
+                            await emitted
+
             wait_event = self._change_event
             wait_task = asyncio.create_task(wait_event.wait())
             cancel_task = asyncio.create_task(entry.cancel_event.wait())
+            wait_timeout_s: float | None = remaining
+            if heartbeat_s is not None and (wait_timeout_s is None or heartbeat_s < wait_timeout_s):
+                wait_timeout_s = heartbeat_s
             try:
                 try:
                     done, pending = await asyncio.wait(
                         {wait_task, cancel_task},
-                        timeout=remaining,
+                        timeout=wait_timeout_s,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 except asyncio.CancelledError:
@@ -442,6 +526,13 @@ class InferenceQueue:
                         pass
                 if cancel_task in done and entry.cancel_event.is_set():
                     self.cancel(request_id, reason=entry.cancel_reason or "cancelled")
+                elif not done and on_event is not None and heartbeat_s is not None:
+                    # A heartbeat tick while the request is still waiting: keep an
+                    # event-counting client alive. The wait budget (if any) is
+                    # re-checked at the top of the loop.
+                    emitted = on_event({"type": "keepalive"})
+                    if emitted is not None and hasattr(emitted, "__await__"):
+                        await emitted
             finally:
                 if not wait_task.done():
                     wait_task.cancel()
