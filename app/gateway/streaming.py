@@ -286,13 +286,29 @@ def build_sse_error_event(
     code: str | None = None,
     error_type: str | None = None,
     status_code: int | None = None,
+    sequence_number: int = 0,
 ) -> str:
-    """Format an in-stream error event for a stream that already sent its headers."""
+    """Format an in-stream error event for a stream that already sent its headers.
+
+    On ``/v1/responses`` this is a valid Responses ``error`` stream event
+    (``event: error`` with ``type: "error"``, ``code``, ``message``, ``param``
+    and ``sequence_number``) instead of the OpenAI ``data: {"error": ...}``
+    shape that a strict Responses parser would not recognise.
+    """
     safe_message = str(message)
     if path == "messages":
         payload = {
             "type": "error",
             "error": {"type": error_type or "api_error", "message": safe_message},
+        }
+        return f"event: error\ndata: {json.dumps(payload)}\n\n"
+    if path == "responses":
+        payload = {
+            "type": "error",
+            "code": code or "stream_error",
+            "message": safe_message,
+            "param": None,
+            "sequence_number": int(sequence_number),
         }
         return f"event: error\ndata: {json.dumps(payload)}\n\n"
     error: dict[str, object] = {
@@ -341,13 +357,18 @@ class QueueWaitEventSink:
     def bind_request_id(self, request_id: str) -> None:
         self.request_id = request_id
 
+    def next_responses_sequence_number(self) -> int:
+        """Return the next monotonic Responses stream event sequence number."""
+        sequence = self.responses_sequence_number
+        self.responses_sequence_number += 1
+        return sequence
+
     def build_keepalive_event(self) -> str:
         """Return and count the next event-shaped keepalive for this stream."""
         self.keepalives_emitted += 1
         sequence_number = 0
         if self.path == "responses":
-            sequence_number = self.responses_sequence_number
-            self.responses_sequence_number += 1
+            sequence_number = self.next_responses_sequence_number()
         return build_queued_keepalive_sse_event(
             self.path,
             request_id=self.request_id,
@@ -701,12 +722,15 @@ async def iter_sse_lines_with_watchdog(
         # queue phase and the post-grant pre-upstream keepalives) as a counter, so
         # the one summary record reports the whole stream's total. The counter is
         # read here, after the relay has stopped emitting.
-        pre_counted = (
-            keepalives_pre_counted()
-            if callable(keepalives_pre_counted)
-            else keepalives_pre_counted
-        )
-        total_keepalives = max(int(pre_counted or 0), 0) + keepalive_count
+        try:
+            pre_counted = (
+                keepalives_pre_counted()
+                if callable(keepalives_pre_counted)
+                else keepalives_pre_counted
+            )
+            total_keepalives = max(int(pre_counted or 0), 0) + keepalive_count
+        except Exception:  # noqa: BLE001 - diagnostics never break a closing stream
+            total_keepalives = keepalive_count
         log_stream_summary(
             request_id=request_id,
             route=route,

@@ -1649,6 +1649,28 @@ def _is_keepalive_chunk(chunk: bytes) -> bool:
     return False
 
 
+def _sse_error_event(
+    sink: QueueWaitEventSink,
+    *,
+    message: str,
+    code: str | None = None,
+    error_type: str | None = None,
+    status_code: int | None = None,
+) -> str:
+    """Build a late in-stream error event, monotonic on Responses streams."""
+    sequence_number = (
+        sink.next_responses_sequence_number() if sink.path == "responses" else 0
+    )
+    return build_sse_error_event(
+        sink.path,
+        message=message,
+        code=code,
+        error_type=error_type,
+        status_code=status_code,
+        sequence_number=sequence_number,
+    )
+
+
 class _QueuedStreamRelay:
     """Own a queued request's early SSE response until the real response is ready (#221).
 
@@ -1671,6 +1693,8 @@ class _QueuedStreamRelay:
         self._closed = False
         self._relayed_stream = False
         self._logged = False
+        self._inner_response: Response | None = None
+        self._inner_closed = False
         self._lines = 0
         self._end_reason = "exception"
         self._heartbeat_s: float | None = None
@@ -1735,6 +1759,7 @@ class _QueuedStreamRelay:
                     break
                 yield self._deliver(self._sink.build_keepalive_event())
             response = await self._continuation
+            self._inner_response = response
             if isinstance(response, StreamingResponse):
                 self._relayed_stream = True
                 body_iterator = response.body_iterator
@@ -1784,8 +1809,8 @@ class _QueuedStreamRelay:
                 message = _response_error_message(response)
                 self._end_reason = _http_status_end_reason(status_code, message=message)
                 yield self._deliver(
-                    build_sse_error_event(
-                        self._sink.path,
+                    _sse_error_event(
+                        self._sink,
                         message=message,
                         code="stream_start_failed",
                         status_code=status_code,
@@ -1803,8 +1828,8 @@ class _QueuedStreamRelay:
             )
             try:
                 yield self._deliver(
-                    build_sse_error_event(
-                        self._sink.path,
+                    _sse_error_event(
+                        self._sink,
                         message=str(exc.reason),
                         code="request_cancelled",
                         error_type="request_cancelled",
@@ -1817,8 +1842,8 @@ class _QueuedStreamRelay:
             self._end_reason = _http_status_end_reason(status_code, code, message)
             try:
                 yield self._deliver(
-                    build_sse_error_event(
-                        self._sink.path,
+                    _sse_error_event(
+                        self._sink,
                         message=message,
                         code=code,
                         status_code=status_code,
@@ -1830,8 +1855,8 @@ class _QueuedStreamRelay:
             self._end_reason = "exception"
             try:
                 yield self._deliver(
-                    build_sse_error_event(
-                        self._sink.path,
+                    _sse_error_event(
+                        self._sink,
                         message="Guardian failed while starting the stream",
                         code="stream_start_failed",
                     )
@@ -1876,6 +1901,7 @@ class _QueuedStreamRelay:
         else:
             with suppress(BaseException):
                 continuation.result()
+        await self._close_inner_response(self._inner_close_status_code())
         if self._relayed_stream or self._logged:
             return
         self._logged = True
@@ -1889,6 +1915,56 @@ class _QueuedStreamRelay:
             lines=self._lines,
             queue_events_emitted=self._sink.queue_events_emitted,
         )
+
+    def _inner_close_status_code(self) -> int:
+        """Status recorded when the inner response has to be closed unrelayed."""
+        if self._end_reason == "client_disconnect":
+            return 499
+        response = self._inner_response
+        status = getattr(response, "status_code", 200)
+        return status if isinstance(status, int) else 200
+
+    async def _close_inner_response(self, status_code: int) -> None:
+        """Close the real response when the relay obtained it but never relayed it.
+
+        The relay iterates ``response.body_iterator`` directly, so the inner
+        ``OwnedStreamingResponse`` never runs its own ASGI close path. An
+        unstarted async generator's ``aclose()`` runs no ``finally``, so without
+        this the inner response's own-close hook (slot release, queue finish,
+        live-row finish, upstream resource close) never runs when the client
+        disconnects between continuation completion and the first inner chunk
+        (guardian #221 blocking review). The hook is idempotent, so closing a
+        response whose generator did run is harmless.
+        """
+        if self._inner_closed:
+            return
+        response = self._inner_response
+        if response is None:
+            continuation = self._continuation
+            if continuation.done() and not continuation.cancelled():
+                try:
+                    result = continuation.result()
+                except BaseException:
+                    result = None
+                if isinstance(result, Response):
+                    self._inner_response = result
+                    response = result
+        if response is None:
+            return
+        self._inner_closed = True
+        close_body = getattr(response, "_close_body", None)
+        if callable(close_body):
+            try:
+                await close_body(status_code)
+            except Exception:  # noqa: BLE001 - best-effort resource close
+                pass
+            return
+        aclose = getattr(getattr(response, "body_iterator", None), "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - best-effort resource close
+                pass
 
     async def on_body_closed(self, status_code: int) -> None:
         """OwnedStreamingResponse hook: the body was closed before its first chunk."""

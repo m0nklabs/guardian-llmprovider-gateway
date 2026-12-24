@@ -298,6 +298,30 @@ def test_queued_keepalive_events_are_valid_protocol_shaped_events():
         assert event.endswith("\n\n")
 
 
+def test_responses_error_event_is_a_valid_responses_stream_event():
+    event = streaming.build_sse_error_event(
+        "responses",
+        message="queue_timeout",
+        code="request_cancelled",
+        sequence_number=4,
+    )
+    assert event == (
+        "event: error\ndata: "
+        + json.dumps(
+            {
+                "type": "error",
+                "code": "request_cancelled",
+                "message": "queue_timeout",
+                "param": None,
+                "sequence_number": 4,
+            }
+        )
+        + "\n\n"
+    )
+    payload = json.loads(event.split("data: ", 1)[1].strip())
+    assert set(payload) == {"type", "code", "message", "param", "sequence_number"}
+
+
 async def test_responses_sink_suppresses_queue_event_and_emits_valid_keepalives():
     sink = streaming.QueueWaitEventSink(
         path="responses",
@@ -427,6 +451,42 @@ async def test_stream_summary_reads_a_callable_pre_count_at_finally(caplog):
     assert "keepalives_emitted=4" in summaries[0], summaries[0]
 
 
+async def test_stream_summary_survives_a_failing_pre_count_callable(caplog):
+    """A broken diagnostics counter must never break the shared SSE iterator."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+
+    class _Response:
+        def __init__(self):
+            self.request = server.httpx.Request(
+                "POST", "http://127.0.0.1:11440/v1/chat/completions"
+            )
+
+        async def aiter_lines(self):
+            yield "data: one"
+
+    class _BadCount:
+        def __int__(self):
+            raise RuntimeError("bad int conversion")
+
+    def boom():
+        return _BadCount()
+
+    lines = [
+        line
+        async for line in streaming.iter_sse_lines_with_watchdog(
+            _Response(),
+            streaming.StreamProgressWatchdog(base_timeout_s=60.0),
+            request_id="req-bad-counter",
+            keepalives_pre_counted=boom,
+        )
+    ]
+    assert lines == ["data: one"]
+    summaries = [r.getMessage() for r in caplog.records if "stream closed" in r.getMessage()]
+    assert len(summaries) == 1
+    assert "end_reason=upstream_done" in summaries[0]
+    assert "keepalives_emitted=0" in summaries[0]
+
+
 # ── Integration: real route, real queue, fake backend ─────────────────
 
 
@@ -451,6 +511,7 @@ def _patches(
     image_inputs: bool = False,
     run_operation=None,
     ensure_backend=None,
+    backend=None,
 ):
     def noop(*args, **kwargs):
         return None
@@ -500,7 +561,10 @@ def _patches(
         patch.object(gw_routing, "_stream_heartbeat_interval_s", heartbeat),
         patch.object(queue_helpers, "_inference_queue", queue),
         patch.object(queue_helpers, "_update_live_request_usage", noop),
-        patch("httpx.AsyncClient", partial(_BackendClient, response=_UpstreamStream())),
+        patch(
+            "httpx.AsyncClient",
+            backend if backend is not None else partial(_BackendClient, response=_UpstreamStream()),
+        ),
     ]
     if run_operation is not None:
         patches.append(patch.object(gw_routing, "_run_guardian_operation", run_operation))
@@ -786,6 +850,58 @@ async def test_responses_stream_queued_wait_emits_only_valid_responses_events():
     assert queue.waiting_count == 0
 
 
+async def test_responses_stream_late_failure_emits_valid_responses_error_event(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=0.12, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True, path="/v1/responses")
+    captured: dict = {}
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), heartbeat=0.04):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("responses", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            chunks = await asyncio.wait_for(_collect(response), timeout=5.0)
+            joined = b"".join(chunks)
+            assert b'"type": "queue"' not in joined, chunks
+            error_chunks = [c for c in chunks if c.startswith(b"event: error\ndata: ")]
+            assert len(error_chunks) == 1, chunks
+            keepalive_payloads = [
+                json.loads(c.split(b"data: ", 1)[1].strip())
+                for c in chunks
+                if c.startswith(b"event: response.in_progress\ndata: ")
+            ]
+            assert keepalive_payloads, chunks
+            assert [p["sequence_number"] for p in keepalive_payloads] == list(
+                range(len(keepalive_payloads))
+            )
+            error_payload = json.loads(
+                error_chunks[0].split(b"data: ", 1)[1].strip()
+            )
+            assert error_payload == {
+                "type": "error",
+                "code": "request_cancelled",
+                "message": "queue_timeout",
+                "param": None,
+                "sequence_number": len(keepalive_payloads),
+            }
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert "end_reason=cancelled" in summaries[0], summaries[0]
+        finally:
+            queue.finish(blocker)
+    assert queue.waiting_count == 0
+
+
 async def test_slow_upstream_delivers_each_event_before_the_next_is_produced():
     """The ticket's instrument: each SSE event reaches the client before the next exists."""
     queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
@@ -992,6 +1108,212 @@ async def test_client_disconnect_while_queued_cancels_request_and_reports_end_re
         finally:
             queue.finish(blocker)
     assert queue.active_count == 0
+
+
+# ── Early relay exit after the continuation finished ──────────────────
+
+
+async def test_early_relay_exit_at_phase1_yield_releases_inner_response(caplog):
+    """Client gone before the first inner chunk: the inner stream must still close.
+
+    Regression for the blocking leak: the relay obtained (or can obtain) the real
+    response but never closes it; ``aclose()`` on an unstarted async generator runs
+    no ``finally``, so the engine slot and queue entry stayed held forever.
+    """
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    upstream_sent = asyncio.Event()
+    backend = partial(
+        _BackendClient, response=_UpstreamStream(), on_send=upstream_sent.set
+    )
+    baseline_active = server.model_manager.active_requests
+    iterator = None
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), backend=backend):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            iterator = response.body_iterator
+            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+            assert QUEUE_EVENT_MARKER in first_chunk, first_chunk
+
+            # Slot granted and the continuation completes while the relay is
+            # parked at the Phase-1 queue-event yield.
+            queue.finish(blocker)
+            assert await _wait_until(upstream_sent.is_set)
+            assert await _wait_until(lambda: queue.waiting_count == 0)
+            await asyncio.sleep(0.05)
+            assert queue.active_count == 1
+            assert server.model_manager.active_requests == baseline_active + 1
+
+            # Client disconnects before any inner chunk is pulled.
+            await iterator.aclose()
+            iterator = None
+
+            assert await _wait_until(
+                lambda: queue.active_count == 0 and queue.waiting_count == 0
+            ), queue.get_status()
+            assert server.model_manager.active_requests == baseline_active, (
+                "engine slot leaked after early relay exit: "
+                f"active_requests={server.model_manager.active_requests}"
+            )
+            status = queue.get_status(client_id=CLIENT)
+            assert status["your_status"] in ("completed", "cancelled"), status
+        finally:
+            if iterator is not None:
+                with suppress(BaseException):
+                    await iterator.aclose()
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+    assert caplog.records is not None
+
+
+async def test_early_response_closed_before_body_starts_releases_inner_response(caplog):
+    """Early response returned, body never pulled, client gone: capacity must not leak."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    upstream_sent = asyncio.Event()
+    backend = partial(
+        _BackendClient, response=_UpstreamStream(), on_send=upstream_sent.set
+    )
+    baseline_active = server.model_manager.active_requests
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), backend=backend):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+
+            # Slot granted and the continuation completes before the body starts.
+            queue.finish(blocker)
+            assert await _wait_until(upstream_sent.is_set)
+            assert await _wait_until(lambda: queue.waiting_count == 0)
+            await asyncio.sleep(0.05)
+            assert queue.active_count == 1
+            assert server.model_manager.active_requests == baseline_active + 1
+
+            # The ASGI call ends before the first body chunk: OwnedStreamingResponse
+            # runs its close path on the unstarted relay generator.
+            await response._close_body(499)
+
+            assert await _wait_until(
+                lambda: queue.active_count == 0 and queue.waiting_count == 0
+            ), queue.get_status()
+            assert server.model_manager.active_requests == baseline_active, (
+                "engine slot leaked after closing an unstarted early response: "
+                f"active_requests={server.model_manager.active_requests}"
+            )
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert any("end_reason=client_disconnect" in s for s in summaries), summaries
+        finally:
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+    assert caplog.records is not None
+
+
+async def test_early_relay_exit_at_phase2_keepalive_yield_releases_inner_response(caplog):
+    """Same capacity leak with the continuation completing during a Phase-2 keepalive."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    upstream_sent = asyncio.Event()
+    backend = partial(
+        _BackendClient, response=_UpstreamStream(), on_send=upstream_sent.set
+    )
+    calls = 0
+    post_grant_gate = asyncio.Event()
+
+    async def slow_current_model():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            await post_grant_gate.wait()
+        return MODEL
+
+    baseline_active = server.model_manager.active_requests
+    iterator = None
+
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            _sse_factory(SSE_LINES, captured),
+            heartbeat=0.2,
+            get_current_model=slow_current_model,
+            backend=backend,
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            iterator = response.body_iterator
+            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+            assert QUEUE_EVENT_MARKER in first_chunk, first_chunk
+
+            queue.finish(blocker)
+            assert await _wait_until(lambda: queue.active_count == 1)
+            assert await _wait_until(lambda: queue.waiting_count == 0)
+            # The continuation is blocked in post-grant model setup; the relay
+            # is in Phase 2 and yields a keepalive event.
+            keepalive_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+            assert KEEPALIVE_MARKER in keepalive_chunk, keepalive_chunk
+            assert not upstream_sent.is_set()
+
+            # The continuation completes while the relay is parked at the
+            # Phase-2 keepalive yield; no inner chunk has been pulled.
+            post_grant_gate.set()
+            assert await _wait_until(upstream_sent.is_set)
+            await asyncio.sleep(0.05)
+            assert queue.active_count == 1
+            assert server.model_manager.active_requests == baseline_active + 1
+
+            await iterator.aclose()
+            iterator = None
+
+            assert await _wait_until(
+                lambda: queue.active_count == 0 and queue.waiting_count == 0
+            ), queue.get_status()
+            assert server.model_manager.active_requests == baseline_active, (
+                "engine slot leaked after early relay exit: "
+                f"active_requests={server.model_manager.active_requests}"
+            )
+            status = queue.get_status(client_id=CLIENT)
+            assert status["your_status"] in ("completed", "cancelled"), status
+        finally:
+            post_grant_gate.set()
+            if iterator is not None:
+                with suppress(BaseException):
+                    await iterator.aclose()
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+    assert caplog.records is not None
 
 
 # ── Late failures after an early SSE start ─────────────────────────────
