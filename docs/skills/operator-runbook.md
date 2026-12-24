@@ -261,7 +261,9 @@ call site (local model + cloud + ollama endpoints).
 A **queued** streaming request should not be silent: `app/gateway/routing.py`
 opens the SSE response while queued and emits a `queue` event
 (position/reason) plus event-shaped keepalive events at that same interval
-(issue #221). Those events stop when the queue grants the slot. If a client
+(issue #221). Queue-state events stop when the queue grants the slot; the
+keepalive events continue through model setup/upstream connect until the first
+real upstream line. If a client
 still times out while queued, check the `stream closed …` summary line:
 `end_reason` (`upstream_done | client_disconnect | cancelled | exception |
 stalled`) and `keepalives_emitted` (queue-phase events included).

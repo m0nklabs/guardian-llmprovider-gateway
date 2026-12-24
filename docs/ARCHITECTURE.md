@@ -276,10 +276,11 @@ emits `event: ping` events for Claude Code's 5-minute idle window.
 A **queued** local streaming request is handled differently from an upstream
 stall: while it waits for a queue slot, Guardian opens the SSE response early
 and emits a normal `queue` event (position and reason) plus an event-shaped
-keepalive at the same heartbeat interval, then relays the real stream once the
-slot is granted (`app/gateway/routing.py`, `app/gateway/streaming.py`,
-`app/proxy/queue.py`). The comment heartbeat remains for intermediaries. Each
-stream's completion log line records `end_reason` and `keepalives_emitted`.
+keepalive at the same heartbeat interval; keepalives continue after the slot is
+granted until the first real upstream line, then the real stream is relayed
+(`app/gateway/routing.py`, `app/gateway/streaming.py`, `app/proxy/queue.py`).
+The comment heartbeat remains for intermediaries. Each stream's completion log
+line records `end_reason` and `keepalives_emitted`.
 
 See `@docs/LLM_ROUTER.md` for routing details and `@docs/ANTHROPIC_BRIDGE.md`
 for the Anthropic↔OpenAI translation layer.

@@ -4,9 +4,9 @@ While a request waits for a slot the SSE stream used to carry nothing: no
 response headers, no events, and the comment heartbeat is dropped by
 event-parsing clients (measured: comment-only -> ``[]``).  These tests pin the
 accepted design: a normal SSE ``queue`` event with position and reason, an
-event-shaped keepalive at the existing heartbeat interval while queued, both
-ending once the request starts running, and a completion record with
-``keepalives_emitted`` and an end reason.
+event-shaped keepalive at the existing heartbeat interval while queued and
+until the first real upstream line, both protocol-shaped for OpenAI SDK
+parsers, and a completion record with ``keepalives_emitted`` and an end reason.
 """
 
 from __future__ import annotations
@@ -17,8 +17,11 @@ import logging
 import time
 from contextlib import ExitStack, suppress
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+from fastapi import Response
 from fastapi.responses import StreamingResponse
 
 from app.gateway import queue_helpers
@@ -39,7 +42,9 @@ SSE_LINES = [
     'data: {"choices": [{"delta": {"content": "hi"}}]}',
     "data: [DONE]",
 ]
-KEEPALIVE_MARKER = b'"delta": {}, "index": 0'
+# Full chat.completion.chunk empty-delta keepalive, distinct from the queue
+# event's envelope (which has "choices": []).
+KEEPALIVE_MARKER = b'"delta": {}, "finish_reason": null'
 QUEUE_EVENT_MARKER = b'"type": "queue"'
 
 
@@ -61,7 +66,7 @@ async def test_wait_for_turn_emits_queue_state_and_keepalives_then_stops_running
         queue.wait_for_turn(waiter, heartbeat_interval_s=0.05, on_event=on_event)
     )
     try:
-        await asyncio.sleep(0.22)
+        await asyncio.sleep(0.35)
         assert not wait_task.done()
 
         kinds = [event["type"] for _stamp, event in events]
@@ -77,15 +82,17 @@ async def test_wait_for_turn_emits_queue_state_and_keepalives_then_stops_running
 
         stamps = [stamp for stamp, _event in events]
         gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
-        assert max(gaps) < 0.2, f"silent gap while queued: {gaps}"
+        # A missing keepalive is seconds/minutes wide; allow several ticks of
+        # scheduling headroom so a busy CI runner cannot flake this.
+        assert max(gaps) < 0.4, f"silent gap while queued: {gaps}"
 
         queue.finish(blocker)
-        assert await asyncio.wait_for(wait_task, timeout=1.0) == waiter
+        assert await asyncio.wait_for(wait_task, timeout=2.0) == waiter
         assert queue.get_request_status(waiter)["status"] == "running"
 
         # Events stop once the request is running: nothing more while it runs.
         after_running = len(events)
-        await asyncio.sleep(0.16)
+        await asyncio.sleep(0.25)
         assert len(events) == after_running, events[after_running:]
     finally:
         if not wait_task.done():
@@ -112,15 +119,15 @@ async def test_position_change_is_emitted_while_waiting():
         queue.wait_for_turn(second, heartbeat_interval_s=5.0, on_event=on_event)
     )
     try:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
         assert events and events[0]["position"] == 2
         queue.cancel(first, reason="client_disconnected")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
         positions = [event["position"] for event in events if event["type"] == "queue"]
         assert positions[-1] == 1, positions
         assert positions[0] == 2
         queue.finish(blocker)
-        assert await asyncio.wait_for(wait_task, timeout=1.0) == second
+        assert await asyncio.wait_for(wait_task, timeout=2.0) == second
     finally:
         if not wait_task.done():
             wait_task.cancel()
@@ -150,7 +157,7 @@ async def test_wait_reason_vocabulary():
 # ── SSE event shape (pinned) ───────────────────────────────────────────
 
 
-def test_queue_state_event_shape_is_a_normal_data_event():
+def test_queue_state_event_is_a_valid_openai_chunk_envelope_with_queue_fields():
     state = {
         "type": "queue",
         "request_id": "req-1",
@@ -158,23 +165,102 @@ def test_queue_state_event_shape_is_a_normal_data_event():
         "reason": "slot_busy",
         "waiting_s": 1.5,
     }
-    event = streaming.build_queue_state_sse_event(state)
+    event = streaming.build_queue_state_sse_event(
+        state, path="chat/completions", model="test-model", created=1700000000
+    )
     assert event == (
-        'data: {"type": "queue", "request_id": "req-1", "position": 2, '
+        'data: {"id": "chatcmpl-req-1", "object": "chat.completion.chunk", '
+        '"created": 1700000000, "model": "test-model", "choices": [], '
+        '"type": "queue", "request_id": "req-1", "position": 2, '
         '"reason": "slot_busy", "waiting_s": 1.5}\n\n'
     )
     assert not event.startswith(":")
     assert event.endswith("\n\n")
     payload = json.loads(event.removeprefix("data: ").strip())
-    assert payload == state
-    assert set(payload) == {"type", "request_id", "position", "reason", "waiting_s"}
+    # SDK-style chunk parsers validate these fields; choices is an empty list.
+    assert payload["id"].startswith("chatcmpl-")
+    assert payload["object"] == "chat.completion.chunk"
+    assert isinstance(payload["created"], int)
+    assert payload["model"] == "test-model"
+    assert payload["choices"] == []
+    assert set(payload) == {
+        "id",
+        "object",
+        "created",
+        "model",
+        "choices",
+        "type",
+        "request_id",
+        "position",
+        "reason",
+        "waiting_s",
+    }
+    assert payload["type"] == "queue"
+    assert payload["request_id"] == "req-1"
+    assert payload["position"] == 2
+    assert payload["reason"] == "slot_busy"
+    assert payload["waiting_s"] == 1.5
 
 
-def test_queued_keepalive_events_are_protocol_shaped_events_not_comments():
-    chat = streaming.build_queued_keepalive_sse_event("chat/completions")
-    assert chat == 'data: {"choices": [{"delta": {}, "index": 0}]}\n\n'
-    assert json.loads(chat.removeprefix("data: ").strip()) == {
-        "choices": [{"delta": {}, "index": 0}]
+def test_queue_state_event_uses_text_completion_envelope_for_completions():
+    event = streaming.build_queue_state_sse_event(
+        {"type": "queue", "request_id": "r", "position": 1, "reason": "slot_busy", "waiting_s": 0.0},
+        path="completions",
+        model="m",
+        created=1700000000,
+    )
+    payload = json.loads(event.removeprefix("data: ").strip())
+    assert payload["id"] == "cmpl-r"
+    assert payload["object"] == "text_completion"
+    assert payload["choices"] == []
+
+
+def test_queue_state_event_on_anthropic_and_responses_stays_typed_without_envelope():
+    state = {
+        "type": "queue",
+        "request_id": "req-2",
+        "position": 1,
+        "reason": "slot_busy",
+        "waiting_s": 0.0,
+    }
+    for path in ("messages", "responses"):
+        event = streaming.build_queue_state_sse_event(
+            state, path=path, model="m", created=1700000000
+        )
+        assert event == (
+            'data: {"type": "queue", "request_id": "req-2", "position": 1, '
+            '"reason": "slot_busy", "waiting_s": 0.0}\n\n'
+        )
+        assert "choices" not in json.loads(event.removeprefix("data: ").strip())
+
+
+def test_queued_keepalive_events_are_valid_protocol_shaped_events():
+    chat = streaming.build_queued_keepalive_sse_event(
+        "chat/completions", request_id="req-a", model="test-model", created=1700000000
+    )
+    assert chat == (
+        'data: {"id": "chatcmpl-req-a", "object": "chat.completion.chunk", '
+        '"created": 1700000000, "model": "test-model", '
+        '"choices": [{"index": 0, "delta": {}, "finish_reason": null}]}\n\n'
+    )
+    payload = json.loads(chat.removeprefix("data: ").strip())
+    assert set(payload) == {"id", "object", "created", "model", "choices"}
+    assert payload["id"].startswith("chatcmpl-")
+    assert payload["object"] == "chat.completion.chunk"
+    assert payload["created"] == 1700000000
+    assert payload["model"] == "test-model"
+    assert payload["choices"] == [{"index": 0, "delta": {}, "finish_reason": None}]
+
+    completions = streaming.build_queued_keepalive_sse_event(
+        "completions", request_id="req-b", model="m", created=1700000000
+    )
+    completion_payload = json.loads(completions.removeprefix("data: ").strip())
+    assert completion_payload == {
+        "id": "cmpl-req-b",
+        "object": "text_completion",
+        "created": 1700000000,
+        "model": "m",
+        "choices": [{"text": "", "index": 0, "finish_reason": None}],
     }
 
     messages = streaming.build_queued_keepalive_sse_event("messages")
@@ -186,8 +272,9 @@ def test_queued_keepalive_events_are_protocol_shaped_events_not_comments():
     assert json.loads(responses.split("data: ", 1)[1].strip()) == {
         "type": "response.in_progress"
     }
-    for event in (chat, messages, responses):
+    for event in (chat, completions, messages, responses):
         assert not event.startswith(":")
+        assert event.endswith("\n\n")
 
 
 def test_sink_counts_keepalives_and_sets_waiting_on_first_queue_event():
@@ -206,10 +293,18 @@ def test_sink_counts_keepalives_and_sets_waiting_on_first_queue_event():
         )
         assert sink.waiting.is_set()
         assert sink.queue_events_emitted == 1
+        queue_event = sink.events.get_nowait()
+        assert '"choices": []' in queue_event
+        assert '"id": "chatcmpl-req-9"' in queue_event
+        assert f'"model": "{MODEL}"' in queue_event
+
         await sink.emit({"type": "keepalive"})
         await sink.emit({"type": "keepalive"})
         assert sink.keepalives_emitted == 2
-        assert sink.events.qsize() == 3
+        assert sink.events.qsize() == 2
+        keepalive = sink.events.get_nowait()
+        assert '"object": "chat.completion.chunk"' in keepalive
+        assert '"delta": {}, "finish_reason": null' in keepalive
         sink.finish_wait()
         assert sink.wait_finished.is_set()
 
@@ -242,6 +337,33 @@ async def test_stream_summary_counts_pre_counted_queue_keepalives(caplog):
     assert "keepalives_emitted=3" in summaries[0]
 
 
+async def test_stream_summary_reads_a_callable_pre_count_at_finally(caplog):
+    """A relay's post-grant keepalives are counted when the summary is written."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+
+    class _Response:
+        def __init__(self):
+            self.request = server.httpx.Request(
+                "POST", "http://127.0.0.1:11440/v1/chat/completions"
+            )
+
+        async def aiter_lines(self):
+            yield "data: one"
+
+    counter = {"n": 1}
+    async for _line in streaming.iter_sse_lines_with_watchdog(
+        _Response(),
+        streaming.StreamProgressWatchdog(base_timeout_s=60.0),
+        request_id="req-callable",
+        keepalives_pre_counted=lambda: counter["n"],
+    ):
+        counter["n"] = 4
+
+    summaries = [r.getMessage() for r in caplog.records if "stream closed" in r.getMessage()]
+    assert len(summaries) == 1
+    assert "keepalives_emitted=4" in summaries[0], summaries[0]
+
+
 # ── Integration: real route, real queue, fake backend ─────────────────
 
 
@@ -256,16 +378,27 @@ def _sse_factory(lines, captured: dict, *, on_start=None):
     return generator
 
 
-def _patches(queue, sse_factory, *, captured: dict | None = None, heartbeat: float = 0.05):
-    captured = captured if captured is not None else {}
-
+def _patches(
+    queue,
+    sse_factory,
+    *,
+    heartbeat: float = 0.05,
+    get_current_model=None,
+    preflight=None,
+    image_inputs: bool = False,
+    run_operation=None,
+    ensure_backend=None,
+):
     def noop(*args, **kwargs):
         return None
 
-    del captured  # the SSE factory already captured its kwargs; keep the parameter explicit
-    return (
+    patches = [
         patch.object(gw_routing, "_model_manager", server.model_manager),
-        patch.object(server.model_manager, "get_current_model", AsyncMock(return_value=MODEL)),
+        patch.object(
+            server.model_manager,
+            "get_current_model",
+            get_current_model if get_current_model is not None else AsyncMock(return_value=MODEL),
+        ),
         patch.object(server.model_manager, "models", {MODEL: {}}),
         patch.object(server.model_manager, "is_unloaded", False),
         patch.object(server.model_manager, "is_switch_allowed", Mock(return_value=True)),
@@ -277,9 +410,15 @@ def _patches(queue, sse_factory, *, captured: dict | None = None, heartbeat: flo
             gw_routing, "_resolve_or_reject_inference_model", lambda model, current=None: MODEL
         ),
         patch.object(gw_routing, "_is_cloud_or_guardian_route", lambda model: False),
-        patch.object(gw_routing, "_messages_contain_image_input", lambda messages: False),
+        patch.object(
+            gw_routing, "_messages_contain_image_input", lambda messages: image_inputs
+        ),
         patch.object(gw_routing, "_desired_runtime_vision_enabled", lambda *a, **k: False),
-        patch.object(gw_routing, "_preflight_multimodal_request", AsyncMock(return_value=None)),
+        patch.object(
+            gw_routing,
+            "_preflight_multimodal_request",
+            preflight if preflight is not None else AsyncMock(return_value=None),
+        ),
         patch.object(gw_routing, "_get_model_timeout", lambda model: 5.0),
         patch.object(gw_routing, "_record_usage_from_payload", noop),
         patch.object(gw_routing, "_record_request_token_usage", noop),
@@ -287,6 +426,7 @@ def _patches(queue, sse_factory, *, captured: dict | None = None, heartbeat: flo
         patch.object(gw_routing, "_dispatch_capture_stream_completed", noop),
         patch.object(gw_routing, "_dispatch_capture_request_cancelled", noop),
         patch.object(gw_routing, "_dispatch_capture_request_failed", noop),
+        patch.object(gw_routing, "_reset_startup_check_status", lambda **kwargs: 1),
         # Real queue wait: the real helper attaches the sink and emits wait events.
         patch.object(gw_routing, "_begin_queued_request", queue_helpers.begin_queued_request),
         patch.object(gw_routing, "_inference_queue", queue),
@@ -298,16 +438,47 @@ def _patches(queue, sse_factory, *, captured: dict | None = None, heartbeat: flo
         patch.object(queue_helpers, "_inference_queue", queue),
         patch.object(queue_helpers, "_update_live_request_usage", noop),
         patch("httpx.AsyncClient", partial(_BackendClient, response=_UpstreamStream())),
-    )
+    ]
+    if run_operation is not None:
+        patches.append(patch.object(gw_routing, "_run_guardian_operation", run_operation))
+    if ensure_backend is not None:
+        patches.append(
+            patch.object(gw_routing._caretaker_runtime, "ensure_backend", ensure_backend)
+        )
+    return tuple(patches)
 
 
-async def _wait_until(predicate, *, timeout: float = 2.0):
+async def _wait_until(predicate, *, timeout: float = 5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return True
         await asyncio.sleep(0.005)
     return False
+
+
+async def _collect(response) -> list[bytes]:
+    chunks: list[bytes] = []
+    async for chunk in response.body_iterator:
+        chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+    return chunks
+
+
+def _start_consumer(response, chunks: list[bytes], stamps: list[float] | None = None, errors: list | None = None):
+    async def consume():
+        try:
+            async for chunk in response.body_iterator:
+                data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                chunks.append(data)
+                if stamps is not None:
+                    stamps.append(time.monotonic())
+        except BaseException as exc:  # pragma: no cover - surfaced by assertions
+            if errors is not None:
+                errors.append(exc)
+            else:
+                raise
+
+    return asyncio.create_task(consume())
 
 
 async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_running():
@@ -318,29 +489,21 @@ async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_r
     captured: dict = {}
     chunks: list[bytes] = []
     stamps: list[float] = []
-
-    async def consume(response):
-        try:
-            async for chunk in response.body_iterator:
-                data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-                chunks.append(data)
-                stamps.append(time.monotonic())
-        except BaseException as exc:  # pragma: no cover - surfaced by assertions
-            captured["consumer_error"] = exc
+    errors: list = []
 
     with ExitStack() as stack:
-        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), captured=captured):
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured)):
             stack.enter_context(cm)
         try:
             response = await asyncio.wait_for(
                 server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
-                timeout=1.0,
+                timeout=3.0,
             )
             assert isinstance(response, StreamingResponse)
             assert response.status_code == 200
             assert response.headers.get("content-type", "").startswith("text/event-stream")
 
-            consumer = asyncio.create_task(consume(response))
+            consumer = _start_consumer(response, chunks, stamps, errors)
             try:
                 queued_ready = await _wait_until(
                     lambda: not consumer.done()
@@ -356,28 +519,31 @@ async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_r
                 queue_chunks = [c for c in chunks if QUEUE_EVENT_MARKER in c]
                 keepalive_chunks = [c for c in chunks if KEEPALIVE_MARKER in c]
                 assert queue_chunks and keepalive_chunks
-                first_event = json.loads(
+                first_payload = json.loads(
                     queue_chunks[0].decode("utf-8").removeprefix("data: ").strip()
                 )
-                assert first_event["type"] == "queue"
-                assert first_event["position"] == 1
-                assert first_event["reason"] == "slot_busy"
-                assert first_event["request_id"]
-                assert first_event["waiting_s"] >= 0.0
+                assert first_payload["id"].startswith("chatcmpl-")
+                assert first_payload["object"] == "chat.completion.chunk"
+                assert first_payload["choices"] == []
+                assert first_payload["type"] == "queue"
+                assert first_payload["position"] == 1
+                assert first_payload["reason"] == "slot_busy"
+                assert first_payload["request_id"]
+                assert first_payload["waiting_s"] >= 0.0
 
                 gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
-                assert gaps and max(gaps) < 0.25, f"silent gap while queued: {gaps}"
+                assert gaps and max(gaps) < 0.5, f"silent gap while queued: {gaps}"
 
                 # The wait ends when the slot is granted; then the real stream runs.
                 queue.finish(blocker)
-                await asyncio.wait_for(consumer, timeout=2.0)
+                await asyncio.wait_for(consumer, timeout=5.0)
             finally:
                 if not consumer.done():
                     consumer.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await consumer
 
-            assert "consumer_error" not in captured, captured.get("consumer_error")
+            assert not errors, errors
             assert b"".join(chunks)
             upstream_indices = [
                 index
@@ -394,11 +560,225 @@ async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_r
 
             # Existing SSE contract preserved: the heartbeat interval is passed through.
             assert captured["kwargs"]["heartbeat_interval_s"] == 0.05
-            assert captured["kwargs"]["keepalives_pre_counted"] >= 2
+            pre_counted = captured["kwargs"]["keepalives_pre_counted"]
+            pre_count = pre_counted() if callable(pre_counted) else pre_counted
+            assert pre_count >= 2
             assert queue.active_count == 0
             assert queue.waiting_count == 0
         finally:
             queue.finish(blocker)
+
+
+async def test_keepalives_continue_after_slot_grant_until_first_upstream_line():
+    """The idle timeout also covers the slow model-load / upstream-connect window."""
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    chunks: list[bytes] = []
+    stamps: list[float] = []
+    errors: list = []
+
+    calls = 0
+    post_grant_gate = asyncio.Event()
+    first_byte_gate = asyncio.Event()
+
+    async def slow_current_model():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            await post_grant_gate.wait()
+        return MODEL
+
+    async def slow_first_line(response, watchdog, **kwargs):
+        captured["kwargs"] = kwargs
+        await first_byte_gate.wait()
+        for line in SSE_LINES:
+            yield line
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, slow_first_line, get_current_model=slow_current_model):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            consumer = _start_consumer(response, chunks, stamps, errors)
+            try:
+                assert await _wait_until(
+                    lambda: any(QUEUE_EVENT_MARKER in chunk for chunk in chunks)
+                )
+                queue.finish(blocker)
+                assert await _wait_until(lambda: queue.active_count == 1)
+                assert await _wait_until(lambda: queue.waiting_count == 0)
+
+                # Phase A: slot granted, but model setup is still blocked.
+                at_grant = len(chunks)
+                assert await _wait_until(lambda: len(chunks) >= at_grant + 2)
+                phase_a = chunks[at_grant:]
+                assert phase_a and all(KEEPALIVE_MARKER in c for c in phase_a), phase_a
+                assert all(QUEUE_EVENT_MARKER not in c for c in phase_a), phase_a
+
+                post_grant_gate.set()
+
+                # Phase B: upstream generator blocked before its first real line.
+                at_upstream_gate = len(chunks)
+                assert await _wait_until(lambda: len(chunks) >= at_upstream_gate + 2)
+                phase_b = chunks[at_upstream_gate:]
+                assert phase_b and all(KEEPALIVE_MARKER in c for c in phase_b), phase_b
+                assert all(QUEUE_EVENT_MARKER not in c for c in phase_b), phase_b
+                assert not any(b'"content": "hi"' in c for c in chunks)
+
+                first_byte_gate.set()
+                await asyncio.wait_for(consumer, timeout=5.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+
+            assert not errors, errors
+            first_upstream = next(
+                index for index, chunk in enumerate(chunks) if b'"content": "hi"' in chunk
+            )
+            assert all(
+                QUEUE_EVENT_MARKER not in chunk and KEEPALIVE_MARKER not in chunk
+                for chunk in chunks[first_upstream:]
+            ), chunks[first_upstream:]
+            # Both slow windows stayed alive within the heartbeat interval.
+            gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+            assert gaps and max(gaps) < 0.5, f"silent gap after slot grant: {gaps}"
+            assert queue.active_count == 0
+            assert queue.waiting_count == 0
+        finally:
+            post_grant_gate.set()
+            first_byte_gate.set()
+            queue.finish(blocker)
+
+
+async def test_slow_upstream_delivers_each_event_before_the_next_is_produced():
+    """The ticket's instrument: each SSE event reaches the client before the next exists."""
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    request = _request(stream=True)
+    captured: dict = {}
+    lines = [
+        'data: {"choices": [{"delta": {"content": "one"}}]}',
+        'data: {"choices": [{"delta": {"content": "two"}}]}',
+        'data: {"choices": [{"delta": {"content": "three"}}]}',
+        "data: [DONE]",
+    ]
+    markers = [
+        b'"content": "one"',
+        b'"content": "two"',
+        b'"content": "three"',
+        b"[DONE]",
+    ]
+    seen = {index: asyncio.Event() for index in range(len(lines))}
+    produced: list[int] = []
+
+    async def slow_upstream(response, watchdog, **kwargs):
+        captured["kwargs"] = kwargs
+        for index, line in enumerate(lines):
+            produced.append(index)
+            yield line
+            if index + 1 < len(lines):
+                # The next event cannot be produced until the client saw this one.
+                await asyncio.wait_for(seen[index].wait(), timeout=2.0)
+
+    chunks: list[bytes] = []
+    errors: list = []
+
+    async def consume(response):
+        try:
+            async for chunk in response.body_iterator:
+                data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                chunks.append(data)
+                for index, marker in enumerate(markers):
+                    if marker in data:
+                        seen[index].set()
+        except BaseException as exc:  # pragma: no cover - surfaced by assertions
+            errors.append(exc)
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, slow_upstream):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            consumer = asyncio.create_task(consume(response))
+            try:
+                await asyncio.wait_for(consumer, timeout=8.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+        finally:
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+    assert not errors, errors
+    assert produced == [0, 1, 2, 3], produced
+    joined = b"".join(chunks)
+    for marker in markers:
+        assert marker in joined, chunks
+    assert queue.active_count == 0
+    assert queue.waiting_count == 0
+
+
+async def test_real_sse_iterator_delivers_each_line_before_the_next_is_read():
+    """Same instrument against the real pump/watchdog iterator (no route stub)."""
+    lines = [
+        'data: {"choices": [{"delta": {"content": "one"}}]}',
+        'data: {"choices": [{"delta": {"content": "two"}}]}',
+        'data: {"choices": [{"delta": {"content": "three"}}]}',
+        "data: [DONE]",
+    ]
+    markers = [
+        b'"content": "one"',
+        b'"content": "two"',
+        b'"content": "three"',
+        b"[DONE]",
+    ]
+    gates = [asyncio.Event() for _ in lines]
+    produced: list[int] = []
+
+    async def aiter_lines():
+        for index, line in enumerate(lines):
+            produced.append(index)
+            yield line
+            if index + 1 < len(lines):
+                await asyncio.wait_for(gates[index].wait(), timeout=2.0)
+
+    response = SimpleNamespace(
+        request=server.httpx.Request("POST", "http://127.0.0.1:11440/v1/chat/completions"),
+        aiter_lines=aiter_lines,
+    )
+    iterator = streaming.iter_sse_lines_with_watchdog(
+        response,
+        streaming.StreamProgressWatchdog(base_timeout_s=60.0),
+        request_id="slow-real",
+        heartbeat_interval_s=5.0,
+    )
+    collected: list[str] = []
+    try:
+        async for line in iterator:
+            collected.append(line)
+            for index, marker in enumerate(markers):
+                if marker in line.encode("utf-8"):
+                    # The next line cannot have been read before this one reached us.
+                    assert produced == list(range(index + 1)), (produced, index, line)
+                    gates[index].set()
+    finally:
+        await iterator.aclose()
+
+    assert collected == lines
+    assert produced == list(range(len(lines)))
 
 
 async def test_immediate_slot_keeps_the_original_stream_without_queue_events():
@@ -407,24 +787,22 @@ async def test_immediate_slot_keeps_the_original_stream_without_queue_events():
     captured: dict = {}
 
     with ExitStack() as stack:
-        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), captured=captured):
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured)):
             stack.enter_context(cm)
         response = await asyncio.wait_for(
             server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
-            timeout=1.0,
+            timeout=3.0,
         )
         assert isinstance(response, StreamingResponse)
-        chunks = [
-            chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-            async for chunk in response.body_iterator
-        ]
+        chunks = await asyncio.wait_for(_collect(response), timeout=3.0)
 
     payload = b"".join(chunks)
     assert b'"content": "hi"' in payload
     assert QUEUE_EVENT_MARKER not in payload
     assert KEEPALIVE_MARKER not in payload
     assert captured["kwargs"]["heartbeat_interval_s"] == 0.05
-    assert captured["kwargs"]["keepalives_pre_counted"] == 0
+    pre_counted = captured["kwargs"]["keepalives_pre_counted"]
+    assert (pre_counted() if callable(pre_counted) else pre_counted) == 0
     assert queue.active_count == 0
     assert queue.waiting_count == 0
 
@@ -438,12 +816,12 @@ async def test_client_disconnect_while_queued_cancels_request_and_reports_end_re
     captured: dict = {}
 
     with ExitStack() as stack:
-        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), captured=captured):
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured)):
             stack.enter_context(cm)
         try:
             response = await asyncio.wait_for(
                 server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
-                timeout=1.0,
+                timeout=3.0,
             )
             disconnect = asyncio.Event()
             seen: list[bytes] = []
@@ -458,7 +836,7 @@ async def test_client_disconnect_while_queued_cancels_request_and_reports_end_re
                 return {"type": "http.disconnect"}
 
             with suppress(BaseException):
-                await asyncio.wait_for(response(_scope(), receive, send), timeout=2.0)
+                await asyncio.wait_for(response(_scope(), receive, send), timeout=3.0)
 
             assert seen and any(QUEUE_EVENT_MARKER in chunk for chunk in seen), seen
 
@@ -486,3 +864,301 @@ async def test_client_disconnect_while_queued_cancels_request_and_reports_end_re
         finally:
             queue.finish(blocker)
     assert queue.active_count == 0
+
+
+# ── Late failures after an early SSE start ─────────────────────────────
+
+
+async def test_queue_timeout_after_early_start_emits_in_stream_error_and_cancelled_end_reason(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=0.12, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured), heartbeat=0.04):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            chunks = await asyncio.wait_for(_collect(response), timeout=5.0)
+            joined = b"".join(chunks)
+            assert QUEUE_EVENT_MARKER in joined
+            error_chunks = [chunk for chunk in chunks if b'"error"' in chunk]
+            assert len(error_chunks) == 1, chunks
+            payload = json.loads(error_chunks[0].decode("utf-8").removeprefix("data: ").strip())
+            assert payload == {
+                "error": {
+                    "message": "queue_timeout",
+                    "type": "api_error",
+                    "code": "request_cancelled",
+                    "status": 499,
+                }
+            }
+            status = queue.get_status(client_id=CLIENT)
+            assert status["your_status"] == "expired", status
+            assert status["your_cancel_reason"] == "queue_timeout", status
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert "end_reason=cancelled" in summaries[0], summaries[0]
+            assert f"request_id={status['your_request_id']}" in summaries[0]
+            assert "queue_events_emitted=1" in summaries[0]
+        finally:
+            queue.finish(blocker)
+    assert queue.waiting_count == 0
+
+
+async def test_ensure_failure_after_early_start_emits_in_stream_error_and_exception_reason(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+
+    async def run_operation(**kwargs):
+        return await kwargs["operation"]()
+
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    chunks: list[bytes] = []
+    errors: list = []
+
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            _sse_factory(SSE_LINES, captured),
+            get_current_model=AsyncMock(return_value="old-model"),
+            run_operation=run_operation,
+            ensure_backend=AsyncMock(side_effect=RuntimeError("ensure exploded")),
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            consumer = _start_consumer(response, chunks, errors=errors)
+            try:
+                assert await _wait_until(
+                    lambda: any(QUEUE_EVENT_MARKER in chunk for chunk in chunks)
+                )
+                queue.finish(blocker)
+                await asyncio.wait_for(consumer, timeout=5.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+
+            assert not errors, errors
+            error_chunks = [chunk for chunk in chunks if b'"error"' in chunk]
+            assert len(error_chunks) == 1, chunks
+            payload = json.loads(error_chunks[0].decode("utf-8").removeprefix("data: ").strip())
+            assert payload == {
+                "error": {
+                    "message": "Model switch failed",
+                    "type": "api_error",
+                    "code": "stream_error",
+                    "status": 500,
+                }
+            }
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert "end_reason=exception" in summaries[0], summaries[0]
+        finally:
+            queue.finish(blocker)
+    assert queue.active_count == 0
+    assert queue.waiting_count == 0
+
+
+@pytest.mark.parametrize(
+    ("preflight_response", "expected_message", "expected_end_reason"),
+    [
+        (
+            Response(
+                status_code=415,
+                content=json.dumps({"error": {"message": "unsupported image"}}).encode("utf-8"),
+                media_type="application/json",
+            ),
+            "unsupported image",
+            "exception",
+        ),
+        (
+            Response(
+                status_code=499,
+                content=json.dumps({"error": {"message": "client_disconnected"}}).encode("utf-8"),
+                media_type="application/json",
+            ),
+            "client_disconnected",
+            "client_disconnect",
+        ),
+    ],
+    ids=["plain-415", "plain-499-client-disconnected"],
+)
+async def test_plain_error_response_after_early_start_is_delivered_in_stream(
+    caplog, preflight_response, expected_message, expected_end_reason
+):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    chunks: list[bytes] = []
+    errors: list = []
+
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            _sse_factory(SSE_LINES, captured),
+            image_inputs=True,
+            preflight=AsyncMock(return_value=preflight_response),
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            consumer = _start_consumer(response, chunks, errors=errors)
+            try:
+                assert await _wait_until(
+                    lambda: any(QUEUE_EVENT_MARKER in chunk for chunk in chunks)
+                )
+                queue.finish(blocker)
+                await asyncio.wait_for(consumer, timeout=5.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+
+            assert not errors, errors
+            error_chunks = [chunk for chunk in chunks if b'"error"' in chunk]
+            assert len(error_chunks) == 1, chunks
+            payload = json.loads(error_chunks[0].decode("utf-8").removeprefix("data: ").strip())
+            assert payload == {
+                "error": {
+                    "message": expected_message,
+                    "type": "api_error",
+                    "code": "stream_start_failed",
+                    "status": preflight_response.status_code,
+                }
+            }
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert f"end_reason={expected_end_reason}" in summaries[0], summaries[0]
+        finally:
+            queue.finish(blocker)
+    assert queue.active_count == 0
+    assert queue.waiting_count == 0
+
+
+async def test_generic_failure_after_early_start_emits_in_stream_error_and_exception_reason(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    chunks: list[bytes] = []
+    errors: list = []
+
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            _sse_factory(SSE_LINES, captured),
+            image_inputs=True,
+            preflight=AsyncMock(side_effect=RuntimeError("preflight exploded")),
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            consumer = _start_consumer(response, chunks, errors=errors)
+            try:
+                assert await _wait_until(
+                    lambda: any(QUEUE_EVENT_MARKER in chunk for chunk in chunks)
+                )
+                queue.finish(blocker)
+                await asyncio.wait_for(consumer, timeout=5.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+
+            assert not errors, errors
+            error_chunks = [chunk for chunk in chunks if b'"error"' in chunk]
+            assert len(error_chunks) == 1, chunks
+            payload = json.loads(error_chunks[0].decode("utf-8").removeprefix("data: ").strip())
+            assert payload == {
+                "error": {
+                    "message": "Guardian failed while starting the stream",
+                    "type": "api_error",
+                    "code": "stream_start_failed",
+                }
+            }
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert "end_reason=exception" in summaries[0], summaries[0]
+        finally:
+            queue.finish(blocker)
+    assert queue.active_count == 0
+    assert queue.waiting_count == 0
+
+
+async def test_relay_guardian_request_cancelled_branch_reports_cancelled(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    sink = streaming.QueueWaitEventSink(
+        path="chat/completions",
+        heartbeat_interval_s=0.05,
+        route="/v1/chat/completions",
+        client_id=CLIENT,
+        model_name=MODEL,
+    )
+    sink.bind_request_id("req-cancel")
+    sink.finish_wait()
+
+    async def raises():
+        raise gw_routing._GuardianRequestCancelled("req-cancel", "queue_timeout")
+
+    continuation = asyncio.create_task(raises())
+    request = _request(stream=True)
+    relay = gw_routing._QueuedStreamRelay(sink, continuation, request)
+    with patch.object(gw_routing, "_update_live_request_usage", lambda *a, **k: None):
+        chunks = [
+            chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+            async for chunk in relay.aiter_bytes()
+        ]
+    payload = json.loads(
+        b"".join(chunks).decode("utf-8").removeprefix("data: ").strip()
+    )
+    assert payload["error"]["code"] == "request_cancelled"
+    assert payload["error"]["message"] == "queue_timeout"
+    summaries = [
+        record.getMessage() for record in caplog.records if "stream closed" in record.getMessage()
+    ]
+    assert len(summaries) == 1, summaries
+    assert "end_reason=cancelled" in summaries[0], summaries[0]

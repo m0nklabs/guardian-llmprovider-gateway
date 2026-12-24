@@ -50,7 +50,7 @@ If you maintain a Guardian client, treat this as the minimum contract:
 2. Populate model selectors from `GET /v1/models` or `GET /api/tags`; do not assume a model is served just because a client config mentions it. Use the positive `context_length` or `meta.n_ctx` from `/v1/models` for each model's context budget.
 3. Cloud models can be requested by raw upstream name (e.g. `anthropic/claude-sonnet-4.5`, `nvidia/nemotron-4-nano-30b`) — Guardian recognises them by namespace prefix, key-independently. These do **not** appear in `GET /v1/models` (only explicitly configured models are listed). See `@docs/LLM_ROUTER.md`.
 4. Treat only GPU-backed inference routes as queued; metadata and queue-status routes remain directly callable. Cloud requests bypass the local GPU queue.
-5. Capture `X-Request-Id` and `X-Queue-Wait-Ms` from inference responses.
+5. Capture `X-Request-Id` (and `X-Queue-Wait-Ms` when present) from inference responses.
 6. Handle `404 model_not_served` as a first-class client state, not a generic retryable failure.
 7. If a client needs independent running GPU concurrency, give it a separate API key instead of reusing a shared key.
 
@@ -152,22 +152,22 @@ slots.
 5. If the slot is occupied, a non-streaming request blocks until the current inference completes. A streaming request opens its SSE response immediately and reports the wait with a `queue` event plus event-shaped keepalives at the heartbeat interval (see [Queue visibility on a streaming request](#queue-visibility-on-a-streaming-request)).
 6. The response is delivered using the normal OpenAI/Ollama response format.
 
-The queue stays transparent to clients that don't care about it: non-streaming responses are **100% OpenAI/Ollama-compatible**, and a streaming request that acquires the slot without waiting receives no queue metadata at all. Only a streaming request that genuinely waits gets queue visibility, in normal SSE event form:
+The queue stays transparent to clients that don't care about it: non-streaming responses are **100% OpenAI/Ollama-compatible**, and a streaming request that acquires the slot without waiting receives no queue metadata at all. Only a streaming request that genuinely waits gets queue visibility, shaped so OpenAI-compatible SDK parsers do not choke on it (a full chunk envelope on OpenAI endpoints):
 
 ```
-data: {"type": "queue", "request_id": "…", "position": 1, "reason": "slot_busy", "waiting_s": 0.0}
+data: {"id": "chatcmpl-…", "object": "chat.completion.chunk", "created": 1766600000, "model": "qwen3.6-35b", "choices": [], "type": "queue", "request_id": "…", "position": 1, "reason": "slot_busy", "waiting_s": 0.0}
 
-data: {"choices": [{"delta": {}, "index": 0}]}
+data: {"id": "chatcmpl-…", "object": "chat.completion.chunk", "created": 1766600000, "model": "qwen3.6-35b", "choices": [{"index": 0, "delta": {}, "finish_reason": null}]}
 ```
 
 ### Queue visibility on a streaming request
 
 While a streaming request waits for a slot, Guardian emits:
 
-- a `queue` event (normal `data:` event, not a comment) when the wait starts and whenever `position` or `reason` changes. `position` is the 1-based place in the waiting list; `reason` is one of `slot_busy` (an active generation holds the slot), `owner_active` (the same API key already has a running request), `ahead_in_queue` (earlier queued requests are ahead), `draining` (shutdown drain) or `unknown`;
-- an event-shaped keepalive at the existing heartbeat interval (`proxy.stream_heartbeat_seconds`, 15 s by default) so a client whose idle timeout counts events does not abort: the OpenAI-compatible empty delta `{"choices":[{"delta":{},"index":0}]}`, an Anthropic `event: ping` on `/v1/messages`, or `event: response.in_progress` on `/v1/responses`.
+- a `queue` event (normal `data:` event, not a comment) when the wait starts and whenever `position` or `reason` changes. `position` is the 1-based place in the waiting list; `reason` is one of `slot_busy` (an active generation holds the slot), `owner_active` (the same API key already has a running request), `ahead_in_queue` (earlier queued requests are ahead), `draining` (shutdown drain) or `unknown`. On the OpenAI endpoints (`/v1/chat/completions`, `/v1/completions`) the event also carries a valid chunk envelope (`id`, `object`, `created`, `model`) with `choices: []`, so SDK-style parsers accept it as an empty chunk and the queue fields remain readable. On `/v1/messages` and `/v1/responses` the event stays the bare typed `{"type": "queue", …, "request_id", "position", "reason", "waiting_s"}` payload;
+- an event-shaped keepalive at the existing heartbeat interval (`proxy.stream_heartbeat_seconds`, 15 s by default) so a client whose idle timeout counts events does not abort: a full OpenAI `chat.completion.chunk` with `choices: [{"index": 0, "delta": {}, "finish_reason": null}]` (a `text_completion` chunk on `/v1/completions`), an Anthropic `event: ping` on `/v1/messages`, or `event: response.in_progress` on `/v1/responses`. Keepalive events continue after the slot is granted until the first real upstream line is forwarded — model switching, backend loading and the upstream connect can outlast a client timeout too — and then stop.
 
-Both stop as soon as the queue grants the slot and the request starts running; the SSE comment heartbeat (`: guardian-keepalive`) remains for intermediaries. Because the early response commits the HTTP status before the upstream is contacted, a failure after a genuine queue wait (for example a model-switch refusal) is delivered as an in-stream `error` SSE event rather than an HTTP status. A request that never waits keeps the ordinary HTTP error status.
+Queue-state events stop as soon as the queue grants the slot; keepalive events stop at the first real upstream line. The SSE comment heartbeat (`: guardian-keepalive`) remains for intermediaries. Because the early response commits the HTTP status before the upstream is contacted, a failure after a genuine queue wait (for example a model-switch refusal) is delivered as an in-stream `error` SSE event (`{"error": {"message", "type", "code", "status"}}`) rather than an HTTP status. A request that never waits keeps the ordinary HTTP error status.
 
 ### Admission Rules and Rejection Contracts
 
@@ -256,7 +256,7 @@ Every inference response includes two extra HTTP headers:
 | `X-Request-Id` | UUID string | Unique identifier for this request in the queue |
 | `X-Queue-Wait-Ms` | Integer | Milliseconds this request waited before processing started |
 
-These headers are present on both streaming and non-streaming responses. Standard OpenAI client libraries ignore unknown headers, so this is fully backward compatible.
+These headers are present on non-streaming responses and on streaming responses that started without a queue wait. A streaming request that had to wait gets an early SSE response whose headers carry `X-Request-Id` only — the HTTP headers are committed before `X-Queue-Wait-Ms` is known, and the wait is reported by the `queue` SSE event and `/v1/queue/status` instead. Standard OpenAI client libraries ignore unknown headers, so this is fully backward compatible.
 
 **Example response headers:**
 
@@ -595,7 +595,7 @@ async function pollQueueStatus(
 
 ### Building Block: Streaming
 
-Add `"stream": true` to any request. Queue headers (`X-Queue-Wait-Ms`, `X-Request-Id`) arrive on the initial HTTP response before any SSE chunks when the request starts without waiting; a queued streaming request receives `X-Request-Id` on the early response (the wait itself is reported by the `queue` SSE event, and `X-Queue-Wait-Ms` is reconciled once it starts).
+Add `"stream": true` to any request. Queue headers (`X-Queue-Wait-Ms`, `X-Request-Id`) arrive on the initial HTTP response before any SSE chunks when the request starts without waiting. A queued streaming request receives the early SSE response with `X-Request-Id` only; it does not receive `X-Queue-Wait-Ms` (the queue wait is reported by the `queue` SSE event's `waiting_s`/`position`, and `/v1/queue/status` carries the current wait).
 
 #### Python (httpx streaming)
 

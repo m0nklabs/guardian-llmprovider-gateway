@@ -1253,9 +1253,13 @@ async def _serve_local_inference(
             if _capture_ctx is not None and _capture_policy_result is not None and _capture_policy_result.should_capture:
                 _local_capture_assembler = StreamResponseAssembler()
 
-            queue_keepalive_count = (
-                queue_wait_sink.keepalives_emitted if queue_wait_sink is not None else 0
-            )
+            queue_wait_sink_ref = queue_wait_sink
+
+            def _queued_keepalive_count() -> int:
+                """Count the keepalives the relay emitted, read when the summary is written."""
+                if queue_wait_sink_ref is None:
+                    return 0
+                return queue_wait_sink_ref.keepalives_emitted
 
             async def stream_passthrough():
                 cancel_cleanup_task = asyncio.create_task(
@@ -1282,7 +1286,7 @@ async def _serve_local_inference(
                         model_name=active_model_for_request,
                         heartbeat_interval_s=_stream_heartbeat_interval_s,
                         cancel_event=_inference_queue.get_cancel_event(request_id),
-                        keepalives_pre_counted=queue_keepalive_count,
+                        keepalives_pre_counted=_queued_keepalive_count,
                     ):
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
@@ -1619,6 +1623,32 @@ def _response_error_message(response: Response) -> str:
     return "Guardian could not start the stream"
 
 
+def _is_keepalive_chunk(chunk: bytes) -> bool:
+    """Whether an inner-stream chunk carries only a keepalive, not upstream data.
+
+    The relay keeps emitting event-shaped keepalives until a real upstream byte
+    arrives (#221 review): a comment line, a blank separator line, or the
+    Anthropic ``ping`` event (converted from the comment by ``stream_passthrough``)
+    does not end that window.
+    """
+    stripped = chunk.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(b": guardian-keepalive"):
+        return True
+    if stripped.startswith(b"event: ping"):
+        return True
+    first_line = stripped.split(b"\n", 1)[0]
+    if first_line.startswith(b"data: "):
+        try:
+            payload = json.loads(first_line[6:])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if isinstance(payload, dict) and payload.get("type") == "ping":
+            return True
+    return False
+
+
 class _QueuedStreamRelay:
     """Own a queued request's early SSE response until the real response is ready (#221).
 
@@ -1643,6 +1673,14 @@ class _QueuedStreamRelay:
         self._logged = False
         self._lines = 0
         self._end_reason = "exception"
+        self._heartbeat_s: float | None = None
+        if sink.heartbeat_interval_s is not None:
+            try:
+                candidate = float(sink.heartbeat_interval_s)
+            except (TypeError, ValueError):
+                candidate = 0.0
+            if candidate > 0:
+                self._heartbeat_s = candidate
 
     def _deliver(self, text: str) -> bytes:
         chunk = text.encode("utf-8")
@@ -1684,17 +1722,56 @@ class _QueuedStreamRelay:
                         yield self._deliver(event)
 
             # ── Phase 2: the real response, now that the request runs ───
+            # No queue-state events after the slot is granted, but model
+            # resolution, backend loading and the upstream connect can still
+            # outlast a client's event-counting idle timeout: keepalive events
+            # continue until the first real upstream line is forwarded (#221
+            # review), then stop.
+            while not self._continuation.done():
+                done, _pending = await asyncio.wait(
+                    {self._continuation}, timeout=self._heartbeat_s
+                )
+                if done:
+                    break
+                yield self._deliver(self._sink.build_keepalive_event())
             response = await self._continuation
             if isinstance(response, StreamingResponse):
                 self._relayed_stream = True
                 body_iterator = response.body_iterator
+                iterator = body_iterator.__aiter__()
+                pending: asyncio.Future | None = None
+                first_real_seen = False
                 try:
-                    async for chunk in body_iterator:
-                        if isinstance(chunk, str):
-                            chunk = chunk.encode("utf-8")
+                    while True:
+                        if not first_real_seen and self._heartbeat_s:
+                            if pending is None:
+                                pending = asyncio.ensure_future(iterator.__anext__())
+                            done, _pending = await asyncio.wait(
+                                {pending}, timeout=self._heartbeat_s
+                            )
+                            if not done:
+                                yield self._deliver(self._sink.build_keepalive_event())
+                                continue
+                            next_task, pending = pending, None
+                            try:
+                                chunk = next_task.result()
+                            except StopAsyncIteration:
+                                break
+                        else:
+                            try:
+                                chunk = await iterator.__anext__()
+                            except StopAsyncIteration:
+                                break
+                        data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                        if not first_real_seen and not _is_keepalive_chunk(data):
+                            first_real_seen = True
                         self._lines += 1
-                        yield chunk
+                        yield data
                 finally:
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await pending
                     aclose = getattr(body_iterator, "aclose", None)
                     if aclose is not None:
                         with suppress(Exception):
@@ -1704,11 +1781,12 @@ class _QueuedStreamRelay:
                 # A plain Response produced after the SSE headers were committed
                 # (model-switch/preflight/backend refusal): report it in-stream.
                 status_code = int(getattr(response, "status_code", 500))
-                self._end_reason = _http_status_end_reason(status_code)
+                message = _response_error_message(response)
+                self._end_reason = _http_status_end_reason(status_code, message=message)
                 yield self._deliver(
                     build_sse_error_event(
                         self._sink.path,
-                        message=_response_error_message(response),
+                        message=message,
                         code="stream_start_failed",
                         status_code=status_code,
                     )
