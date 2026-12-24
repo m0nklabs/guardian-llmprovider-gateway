@@ -266,6 +266,7 @@ def build_queued_keepalive_sse_event(
     model: str | None = None,
     created: int | None = None,
     sequence_number: int = 0,
+    event_type: str | None = None,
 ) -> str:
     """Format an event-shaped keepalive for a queued streaming request (#221).
 
@@ -281,15 +282,16 @@ def build_queued_keepalive_sse_event(
         return f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
     if path == "responses":
         created_ts = int(time.time()) if created is None else int(created)
+        response_type = event_type or "response.in_progress"
         payload = {
-            "type": "response.in_progress",
+            "type": response_type,
             "sequence_number": int(sequence_number),
             "response": _responses_in_progress_object(
                 f"resp_{request_id or 'queued'}", model or "", created_ts
             ),
         }
         return (
-            "event: response.in_progress\n"
+            f"event: {response_type}\n"
             f"data: {json.dumps(payload)}\n\n"
         )
     created_ts = int(time.time()) if created is None else int(created)
@@ -381,6 +383,7 @@ class QueueWaitEventSink:
         self.queue_events_emitted = 0
         self.created = int(time.time())
         self.responses_sequence_number = 0
+        self.responses_created_emitted = False
         self.inner_summary_logged = False
 
     def bind_request_id(self, request_id: str) -> None:
@@ -393,17 +396,27 @@ class QueueWaitEventSink:
         return sequence
 
     def build_keepalive_event(self) -> str:
-        """Return and count the next event-shaped keepalive for this stream."""
+        """Return and count the next event-shaped keepalive for this stream.
+
+        The first Responses keepalive is a ``response.created`` event (so a
+        queued client never sees ``response.in_progress`` before the stream's
+        response was created); later ones are ``response.in_progress``.
+        """
         self.keepalives_emitted += 1
         sequence_number = 0
+        event_type: str | None = None
         if self.path == "responses":
             sequence_number = self.next_responses_sequence_number()
+            if not self.responses_created_emitted:
+                self.responses_created_emitted = True
+                event_type = "response.created"
         return build_queued_keepalive_sse_event(
             self.path,
             request_id=self.request_id,
             model=self.model_name,
             created=self.created,
             sequence_number=sequence_number,
+            event_type=event_type,
         )
 
     async def emit(self, event: dict) -> None:

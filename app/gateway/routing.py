@@ -675,8 +675,24 @@ async def _dispatch_local_inference(
         with suppress(asyncio.CancelledError):
             await wait_task
         continuation.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await continuation
+        result = None
+        try:
+            result = await continuation
+        except (asyncio.CancelledError, Exception):
+            result = None
+        if isinstance(result, Response):
+            # The cancel arrived while the continuation was already returning
+            # its constructed response; close it so its ownership hook still
+            # releases the slot and queue entry (guardian #221 review).
+            close_body = getattr(result, "_close_body", None)
+            if callable(close_body):
+                with suppress(asyncio.CancelledError, Exception):
+                    await close_body(499)
+            else:
+                aclose = getattr(getattr(result, "body_iterator", None), "aclose", None)
+                if aclose is not None:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await aclose()
         raise
     if continuation in done:
         wait_task.cancel()
@@ -1276,26 +1292,64 @@ async def _serve_local_inference(
                 responses_sequence_fallback += 1
                 return sequence
 
-            def _renumber_responses_event_line(line: str) -> str:
-                """Give every emitted Responses event a monotonic sequence_number."""
+            responses_canonical_id = f"resp_{request_id}"
+            responses_known_upstream_ids: set[str] = set()
+
+            def _replace_upstream_response_ids(value: str) -> str:
+                for old_id in responses_known_upstream_ids:
+                    if old_id and old_id != responses_canonical_id and old_id in value:
+                        value = value.replace(old_id, responses_canonical_id)
+                return value
+
+            def _rewrite_responses_response_id(payload: dict) -> None:
+                response_obj = payload.get("response")
+                if isinstance(response_obj, dict):
+                    old_id = response_obj.get("id")
+                    if isinstance(old_id, str) and old_id != responses_canonical_id:
+                        responses_known_upstream_ids.add(old_id)
+                        response_obj["id"] = responses_canonical_id
+                item = payload.get("item")
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    item["id"] = _replace_upstream_response_ids(item["id"])
+                value = payload.get("item_id")
+                if isinstance(value, str):
+                    payload["item_id"] = _replace_upstream_response_ids(value)
+
+            def _renumber_responses_event_line(
+                line: str, *, drop_created: bool = False,
+            ) -> tuple[str, str | None]:
+                """Give every emitted Responses event a monotonic sequence_number.
+
+                Also rewrites the response id to this stream's canonical id
+                (``resp_<request_id>``) so injected keepalives and upstream
+                events agree, and returns the event type so the caller can
+                drop a duplicate upstream ``response.created``.
+                """
                 if not line.startswith("data: "):
-                    return line
+                    return line, None
                 payload_text = line[6:].strip()
                 if not payload_text or payload_text == "[DONE]":
-                    return line
+                    return line, None
                 try:
                     payload = json.loads(payload_text)
                 except (TypeError, ValueError, json.JSONDecodeError):
-                    return line
+                    return line, None
                 if not isinstance(payload, dict):
-                    return line
+                    return line, None
                 event_type = payload.get("type")
                 if not isinstance(event_type, str):
-                    return line
+                    return line, None
                 if event_type != "error" and not event_type.startswith("response."):
-                    return line
+                    return line, None
+                if event_type.startswith("response."):
+                    _rewrite_responses_response_id(payload)
+                if event_type == "response.created" and drop_created:
+                    # Consumed for capture only: do not burn a sequence number
+                    # the client will never see, but keep the id rewrite and
+                    # record the upstream id for later item_id rewriting.
+                    return "data: " + json.dumps(payload), event_type
                 payload["sequence_number"] = _next_responses_sequence()
-                return "data: " + json.dumps(payload)
+                return "data: " + json.dumps(payload), event_type
 
             def _on_stream_summary_logged() -> None:
                 if queue_wait_sink_ref is not None:
@@ -1336,8 +1390,27 @@ async def _serve_local_inference(
                         # Responses events (upstream and injected) share one
                         # monotonic sequence_number space across the queued
                         # phase and the relayed stream (#221 review).
+                        skip_responses_created = False
                         if path == "responses":
-                            line = _renumber_responses_event_line(line)
+                            created_already_emitted = (
+                                queue_wait_sink_ref is not None
+                                and getattr(
+                                    queue_wait_sink_ref,
+                                    "responses_created_emitted",
+                                    False,
+                                )
+                            )
+                            line, responses_event_type = _renumber_responses_event_line(
+                                line, drop_created=created_already_emitted
+                            )
+                            if (
+                                responses_event_type == "response.created"
+                                and created_already_emitted
+                            ):
+                                # The queued phase already emitted a valid
+                                # response.created; do not duplicate it when the
+                                # upstream's own created event arrives.
+                                skip_responses_created = True
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
                         # that Claude Code expects. Enrich SSE events on the fly.
@@ -1407,6 +1480,8 @@ async def _serve_local_inference(
                                 _local_capture_assembler.add_sse_line(line)
                             except Exception:
                                 pass
+                        if skip_responses_created:
+                            continue
                         yield encoded_line
                 except (asyncio.CancelledError, _GuardianRequestCancelled, httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
                     stream_cancelled = True
@@ -1618,10 +1693,39 @@ async def _serve_local_inference(
                     headers=dict(resp.headers) | _queue_headers(request_id, queue_wait_ms),
                 )
     finally:
-        await _stop_background_task(locals().get("disconnect_task"))
+        # Cancellation can land in this cleanup while the function is already
+        # unwinding or returning an already-built response (guardian #221
+        # review). Shield the background-task await, complete the release
+        # bookkeeping on every path, and let a constructed streaming response
+        # be returned so its owner/relay can close it; otherwise re-raise the
+        # cancellation after the release.
+        disconnect_task = locals().get("disconnect_task")
+        cleanup_task = asyncio.ensure_future(_stop_background_task(disconnect_task))
+        cleanup_cancelled = False
+        cleanup_error: BaseException | None = None
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            cleanup_cancelled = True
+        except BaseException as exc:  # noqa: BLE001 - released below, then re-raised
+            cleanup_error = exc
+        if cleanup_cancelled and not cleanup_task.done():
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await cleanup_task
+        elif cleanup_task.done() and not cleanup_task.cancelled():
+            try:
+                cleanup_task.result()
+            except BaseException as exc:  # noqa: BLE001
+                if cleanup_error is None:
+                    cleanup_error = exc
         if not _stream_generator_owns_release:
             _slot.release()
             _inference_queue.finish(request_id, outcome=_request_outcome(request_id))
+            if cleanup_cancelled:
+                raise asyncio.CancelledError()
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 # ── Queue-visibility stream (#221) ────────────────────────────────────

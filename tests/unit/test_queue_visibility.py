@@ -368,7 +368,9 @@ async def test_responses_sink_suppresses_queue_event_and_emits_valid_keepalives(
     assert sink.events.qsize() == 2
     first = sink.events.get_nowait()
     second = sink.events.get_nowait()
-    assert first.startswith("event: response.in_progress\ndata: ")
+    assert first.startswith("event: response.created\ndata: ")
+    assert second.startswith("event: response.in_progress\ndata: ")
+    assert sink.responses_created_emitted is True
     first_payload = json.loads(first.split("data: ", 1)[1].strip())
     second_payload = json.loads(second.split("data: ", 1)[1].strip())
     expected_response = _expected_responses_object("resp_req-r", MODEL, sink.created)
@@ -378,10 +380,11 @@ async def test_responses_sink_suppresses_queue_event_and_emits_valid_keepalives(
     assert expected_response["parallel_tool_calls"] is True
     assert expected_response["text"] == {"format": {"type": "text"}}
     assert first_payload == {
-        "type": "response.in_progress",
+        "type": "response.created",
         "sequence_number": 0,
         "response": expected_response,
     }
+    assert second_payload["type"] == "response.in_progress"
     assert second_payload["sequence_number"] == 1
     assert second_payload["response"] == first_payload["response"]
 
@@ -835,6 +838,82 @@ async def test_pre_first_chunk_close_logs_one_summary_with_queue_counts(caplog):
                 queue.finish(entry["request_id"])
 
 
+async def test_cancel_while_continuation_sits_in_cleanup_finally_releases_slot(caplog):
+    """Cancellation inside the local cleanup finally must not leak the slot/queue."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    captured: dict = {}
+    baseline_active = server.model_manager.active_requests
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+    stop_calls = 0
+    original_stop = gw_routing._stop_background_task
+
+    async def blocked_stop(task):
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls == 1:
+            stop_entered.set()
+            await release_stop.wait()
+        else:
+            await original_stop(task)
+
+    iterator = None
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured)):
+            stack.enter_context(cm)
+        stack.enter_context(patch.object(gw_routing, "_stop_background_task", blocked_stop))
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            iterator = response.body_iterator
+            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+            assert QUEUE_EVENT_MARKER in first_chunk, first_chunk
+
+            # The continuation acquires the slot, constructs the inner response
+            # and sits in _serve_local_inference's finally cleanup.
+            queue.finish(blocker)
+            assert await _wait_until(stop_entered.is_set)
+            assert await _wait_until(lambda: queue.waiting_count == 0)
+            assert queue.active_count == 1
+            assert server.model_manager.active_requests == baseline_active + 1
+
+            # Client disconnect -> relay _abort cancels the continuation while it
+            # is inside that finally await.
+            await iterator.aclose()
+            iterator = None
+
+            assert await _wait_until(
+                lambda: queue.active_count == 0 and queue.waiting_count == 0
+            ), queue.get_status()
+            assert server.model_manager.active_requests == baseline_active, (
+                "engine slot leaked after cancellation inside cleanup finally: "
+                f"active_requests={server.model_manager.active_requests}"
+            )
+            status = queue.get_status(client_id=CLIENT)
+            assert status["your_status"] in ("completed", "cancelled"), status
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            assert "end_reason=client_disconnect" in summaries[0], summaries[0]
+        finally:
+            release_stop.set()
+            if iterator is not None:
+                with suppress(BaseException):
+                    await iterator.aclose()
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
 # ── Integration: real route, real queue, fake backend ─────────────────
 
 
@@ -1194,20 +1273,26 @@ async def test_responses_stream_queued_wait_emits_only_valid_responses_events():
                 queued_chunks = [c for c in chunks if b'"content"' not in c]
                 assert queued_chunks, chunks
                 assert all(b'"type": "queue"' not in c for c in chunks), chunks
+                assert queued_chunks[0].startswith(b"event: response.created\ndata: ")
                 assert all(
                     c.startswith(b"event: response.in_progress\ndata: ")
-                    for c in queued_chunks
+                    for c in queued_chunks[1:]
                 ), queued_chunks
                 parsed = [
                     json.loads(c.split(b"data: ", 1)[1].strip()) for c in queued_chunks
                 ]
+                request_id = response.headers.get("x-request-id")
+                assert request_id
+                canonical_id = f"resp_{request_id}"
                 for sequence, payload in enumerate(parsed):
-                    assert payload["type"] == "response.in_progress"
+                    assert payload["type"] == (
+                        "response.created" if sequence == 0 else "response.in_progress"
+                    )
                     assert payload["sequence_number"] == sequence
                     assert payload["response"]["object"] == "response"
                     assert payload["response"]["status"] == "in_progress"
                     assert payload["response"]["model"] == MODEL
-                    assert payload["response"]["id"].startswith("resp_")
+                    assert payload["response"]["id"] == canonical_id
                     assert payload["response"]["output"] == []
 
                 queue.finish(blocker)
@@ -1258,9 +1343,12 @@ async def test_responses_stream_late_failure_emits_valid_responses_error_event(c
             keepalive_payloads = [
                 json.loads(c.split(b"data: ", 1)[1].strip())
                 for c in chunks
-                if c.startswith(b"event: response.in_progress\ndata: ")
+                if c.startswith(b"event: response.created\ndata: ")
+                or c.startswith(b"event: response.in_progress\ndata: ")
             ]
             assert keepalive_payloads, chunks
+            assert keepalive_payloads[0]["type"] == "response.created"
+            assert all(p["type"] == "response.in_progress" for p in keepalive_payloads[1:])
             assert [p["sequence_number"] for p in keepalive_payloads] == list(
                 range(len(keepalive_payloads))
             )
@@ -1286,11 +1374,12 @@ async def test_responses_stream_late_failure_emits_valid_responses_error_event(c
     assert queue.waiting_count == 0
 
 
-async def test_responses_upstream_sequence_numbers_are_renumbered_after_injected_events():
-    """Upstream numbering from 0 must not collide with injected queued events."""
+async def test_responses_upstream_events_are_renumbered_and_reid_after_injected_events():
+    """Upstream numbering from 0 and its own id must not collide with injected events."""
     numbered_lines = [
         'data: {"type": "response.created", "sequence_number": 0, "response": {"id": "resp_up", "object": "response", "status": "in_progress", "model": "upstream-model", "output": [], "error": null, "usage": null}}',
-        'data: {"type": "response.output_text.delta", "sequence_number": 1, "delta": "hi"}',
+        'data: {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_resp_up_1", "output_index": 0, "content_index": 0, "delta": "hi"}',
+        'data: {"type": "response.completed", "sequence_number": 2, "response": {"id": "resp_up", "object": "response", "status": "completed", "model": "upstream-model", "output": [], "error": null, "usage": null}}',
     ]
     queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
     blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
@@ -1309,12 +1398,15 @@ async def test_responses_upstream_sequence_numbers_are_renumbered_after_injected
                 timeout=3.0,
             )
             assert isinstance(response, StreamingResponse)
+            request_id = response.headers.get("x-request-id")
+            assert request_id
+            canonical_id = f"resp_{request_id}"
             iterator = response.body_iterator
             while not any(b"response.in_progress" in c for c in chunks):
                 chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
                 chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
-            # At least one injected queued event exists before the upstream
-            # stream (which numbers from 0) begins.
+            # Injected created + in_progress exist before the upstream stream
+            # (which numbers from 0 and uses its own response id) begins.
             queue.finish(blocker)
             async for chunk in iterator:
                 chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
@@ -1335,12 +1427,24 @@ async def test_responses_upstream_sequence_numbers_are_renumbered_after_injected
                         payload.get("type", "")
                     ).startswith("response."):
                         events.append(payload)
-            assert len(events) >= 3, events
+            assert len(events) >= 4, events
+            assert events[0]["type"] == "response.created", events
             assert [e["sequence_number"] for e in events] == list(range(len(events))), events
             assert len({e["sequence_number"] for e in events}) == len(events)
-            upstream_created = [e for e in events if e["type"] == "response.created"]
-            assert len(upstream_created) == 1
-            assert upstream_created[0]["sequence_number"] >= 1
+            created_events = [e for e in events if e["type"] == "response.created"]
+            assert len(created_events) == 1
+            assert created_events[0] is events[0]
+            # Every response object and the item_id that embedded the upstream
+            # id now agree with the injected keepalive's canonical id.
+            for event in events:
+                if isinstance(event.get("response"), dict):
+                    assert event["response"]["id"] == canonical_id, event
+                if "item_id" in event:
+                    assert event["item_id"] == f"msg_{canonical_id}_1", event
+            assert "resp_up" not in text, text
+            completed = [e for e in events if e["type"] == "response.completed"]
+            assert len(completed) == 1
+            assert completed[0]["response"]["id"] == canonical_id
         finally:
             queue.finish(blocker)
             for entry in queue.get_status().get("active_requests", []):
