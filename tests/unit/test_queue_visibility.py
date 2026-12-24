@@ -42,8 +42,8 @@ SSE_LINES = [
     'data: {"choices": [{"delta": {"content": "hi"}}]}',
     "data: [DONE]",
 ]
-# Full chat.completion.chunk empty-delta keepalive, distinct from the queue
-# event's envelope (which has "choices": []).
+# Full chat.completion.chunk empty-delta choice shared by keepalives and queue
+# events; queue events are identified by QUEUE_EVENT_MARKER, not by choices.
 KEEPALIVE_MARKER = b'"delta": {}, "finish_reason": null'
 QUEUE_EVENT_MARKER = b'"type": "queue"'
 
@@ -265,19 +265,23 @@ def test_queue_state_event_is_a_valid_openai_chunk_envelope_with_queue_fields():
     )
     assert event == (
         'data: {"id": "chatcmpl-req-1", "object": "chat.completion.chunk", '
-        '"created": 1700000000, "model": "test-model", "choices": [], '
+        '"created": 1700000000, "model": "test-model", '
+        '"choices": [{"index": 0, "delta": {}, "finish_reason": null}], '
         '"type": "queue", "request_id": "req-1", "position": 2, '
         '"reason": "slot_busy", "waiting_s": 1.5}\n\n'
     )
     assert not event.startswith(":")
     assert event.endswith("\n\n")
     payload = json.loads(event.removeprefix("data: ").strip())
-    # SDK-style chunk parsers validate these fields; choices is an empty list.
+    # SDK-style loops index choices[0]; the same single empty choice as the
+    # keepalive keeps them from raising IndexError on a queue event.
     assert payload["id"].startswith("chatcmpl-")
     assert payload["object"] == "chat.completion.chunk"
     assert isinstance(payload["created"], int)
     assert payload["model"] == "test-model"
-    assert payload["choices"] == []
+    assert payload["choices"] == [
+        {"index": 0, "delta": {}, "finish_reason": None}
+    ]
     assert set(payload) == {
         "id",
         "object",
@@ -307,7 +311,7 @@ def test_queue_state_event_uses_text_completion_envelope_for_completions():
     payload = json.loads(event.removeprefix("data: ").strip())
     assert payload["id"] == "cmpl-r"
     assert payload["object"] == "text_completion"
-    assert payload["choices"] == []
+    assert payload["choices"] == [{"text": "", "index": 0, "finish_reason": None}]
 
 
 def test_queue_state_event_on_anthropic_is_typed_and_responses_is_suppressed():
@@ -469,7 +473,8 @@ def test_sink_counts_keepalives_and_sets_waiting_on_first_queue_event():
         assert sink.waiting.is_set()
         assert sink.queue_events_emitted == 1
         queue_event = sink.events.get_nowait()
-        assert '"choices": []' in queue_event
+        assert '"choices": [{"index": 0, "delta": {}, "finish_reason": null}]' in queue_event
+        assert '"type": "queue"' in queue_event
         assert '"id": "chatcmpl-req-9"' in queue_event
         assert f'"model": "{MODEL}"' in queue_event
 
@@ -1230,7 +1235,14 @@ async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_r
                 queued_ready = await _wait_until(
                     lambda: not consumer.done()
                     and any(QUEUE_EVENT_MARKER in chunk for chunk in chunks)
-                    and len([c for c in chunks if KEEPALIVE_MARKER in c]) >= 2
+                    and len(
+                        [
+                            c
+                            for c in chunks
+                            if KEEPALIVE_MARKER in c and QUEUE_EVENT_MARKER not in c
+                        ]
+                    )
+                    >= 2
                 )
                 assert queued_ready, (
                     f"queued client saw no queue-state+keepalive events: {chunks!r}"
@@ -1239,14 +1251,20 @@ async def test_queued_streaming_request_emits_queue_state_and_keepalives_until_r
                 assert queue.active_count == 1  # the blocker still owns the slot
 
                 queue_chunks = [c for c in chunks if QUEUE_EVENT_MARKER in c]
-                keepalive_chunks = [c for c in chunks if KEEPALIVE_MARKER in c]
+                keepalive_chunks = [
+                    c
+                    for c in chunks
+                    if KEEPALIVE_MARKER in c and QUEUE_EVENT_MARKER not in c
+                ]
                 assert queue_chunks and keepalive_chunks
                 first_payload = json.loads(
                     queue_chunks[0].decode("utf-8").removeprefix("data: ").strip()
                 )
                 assert first_payload["id"].startswith("chatcmpl-")
                 assert first_payload["object"] == "chat.completion.chunk"
-                assert first_payload["choices"] == []
+                assert first_payload["choices"] == [
+                    {"index": 0, "delta": {}, "finish_reason": None}
+                ]
                 assert first_payload["type"] == "queue"
                 assert first_payload["position"] == 1
                 assert first_payload["reason"] == "slot_busy"

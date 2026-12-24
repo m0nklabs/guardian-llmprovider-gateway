@@ -182,6 +182,13 @@ def _openai_chunk_envelope(
     }
 
 
+def _empty_openai_choices(path: str) -> list:
+    """A single empty choice so SDK loops indexing choices[0] never raise."""
+    if path == "completions":
+        return [{"text": "", "index": 0, "finish_reason": None}]
+    return [{"index": 0, "delta": {}, "finish_reason": None}]
+
+
 def build_queue_state_sse_event(
     state: dict,
     *,
@@ -193,13 +200,14 @@ def build_queue_state_sse_event(
 
     The stable queue fields are ``{"type": "queue", "request_id", "position",
     "reason", "waiting_s"}``. On OpenAI endpoints the event also carries the
-    full ``chat.completion.chunk``/``text_completion`` envelope with
-    ``choices: []``, so SDK-style parsers that validate the chunk shape accept
-    the event as an empty chunk instead of rejecting a missing ``choices``
-    field. Anthropic streams keep the bare typed event. ``/v1/responses`` gets
-    no queue-state event at all (empty string): strict Responses parsers reject
-    unknown event types, so that path only emits valid in-progress keepalives
-    (see :func:`build_queued_keepalive_sse_event`).
+    full ``chat.completion.chunk``/``text_completion`` envelope with a single
+    empty choice (the same ``choices[0]`` shape as the keepalive, so a client
+    loop indexing ``choices[0].delta.content`` cannot raise ``IndexError``),
+    and the queue fields remain readable for identification. Anthropic streams
+    keep the bare typed event. ``/v1/responses`` gets no queue-state event at
+    all (empty string): strict Responses parsers reject unknown event types, so
+    that path only emits valid in-progress keepalives (see
+    :func:`build_queued_keepalive_sse_event`).
     """
     queue_fields = {
         "type": QUEUE_SSE_EVENT_TYPE,
@@ -218,7 +226,7 @@ def build_queue_state_sse_event(
             request_id=state.get("request_id"),
             model=model,
             created=int(time.time()) if created is None else int(created),
-            choices=[],
+            choices=_empty_openai_choices(path),
         )
         payload.update(queue_fields)
     return f"data: {json.dumps(payload)}\n\n"
@@ -295,10 +303,7 @@ def build_queued_keepalive_sse_event(
             f"data: {json.dumps(payload)}\n\n"
         )
     created_ts = int(time.time()) if created is None else int(created)
-    if path == "completions":
-        choices = [{"text": "", "index": 0, "finish_reason": None}]
-    else:
-        choices = [{"index": 0, "delta": {}, "finish_reason": None}]
+    choices = _empty_openai_choices(path)
     payload = _openai_chunk_envelope(
         path,
         request_id=request_id,
