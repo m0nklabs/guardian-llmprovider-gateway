@@ -172,7 +172,9 @@ class ModelManager:
         # resolve_reload_target / get_public_model_map) re-sync these mirrors via
         # _sync_registry_mirror() so a hot config edit never leaves them stale.
         self.models = self.registry.models
-        self._vision_capabilities: dict[str, VisionCapability] = self.registry._vision_capabilities
+        self._vision_capabilities: dict[
+            tuple[str, str | None], VisionCapability
+        ] = self.registry._vision_capabilities
         self.server_process: int | None = None # Systemd manages main process, but we might control it via systemctl
         self.server_url = "http://127.0.0.1:11440"
         self.crash_history: list[CrashRecord] = []
@@ -293,14 +295,24 @@ class ModelManager:
         finally:
             self._sync_registry_mirror()
 
-    def get_vision_capability(self, model_name: str) -> dict[str, Any]:
-        return self.registry.get_vision_capability(model_name)
+    def get_vision_capability(
+        self, model_name: str, engine: str | None = None
+    ) -> dict[str, Any]:
+        return self.registry.get_vision_capability(model_name, engine=engine)
 
-    def reset_vision_validation(self, model_name: str) -> None:
-        self.registry.reset_vision_validation(model_name)
+    def reset_vision_validation(
+        self, model_name: str, engine: str | None = None
+    ) -> None:
+        self.registry.reset_vision_validation(model_name, engine=engine)
 
-    def mark_vision_validation(self, model_name: str, status: str, error: str | None = None) -> None:
-        self.registry.mark_vision_validation(model_name, status, error)
+    def mark_vision_validation(
+        self,
+        model_name: str,
+        status: str,
+        error: str | None = None,
+        engine: str | None = None,
+    ) -> None:
+        self.registry.mark_vision_validation(model_name, status, error, engine=engine)
 
     def adopt_daemon_state(self, payload: dict[str, Any], *, model: str | None = None) -> None:
         """Adopt what the caretaker says the loaded process actually runs with.

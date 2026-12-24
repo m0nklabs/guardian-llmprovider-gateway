@@ -698,6 +698,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
+                                    engine=engine or _engine_for_activation(reload_model),
                                 ),
                                 context_hint=ctx_hint_int,
                                 local_fallback=lambda: _model_manager.load(
@@ -705,6 +706,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                     enable_vision=_desired_runtime_vision_enabled(
                                         reload_model,
                                         has_image_inputs,
+                                        engine=engine or _engine_for_activation(reload_model),
                                     ),
                                     context_hint=ctx_hint_int,
                                 ),
@@ -733,7 +735,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 desired_model = requested_model or current_model
                 if desired_model in _model_manager.models:
                     desired_vision = (
-                        _desired_runtime_vision_enabled(desired_model, has_image_inputs)
+                        _desired_runtime_vision_enabled(
+                            desired_model,
+                            has_image_inputs,
+                            engine=engine or _engine_for_activation(desired_model),
+                        )
                         if path in ("chat/completions", "messages")
                         else False
                     )
@@ -760,7 +766,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             current_model = await _model_manager.get_current_model()
                             desired_model = requested_model or current_model
                             desired_vision = (
-                                _desired_runtime_vision_enabled(desired_model, has_image_inputs)
+                                _desired_runtime_vision_enabled(
+                                    desired_model,
+                                    has_image_inputs,
+                                    engine=engine or _engine_for_activation(desired_model),
+                                )
                                 if path in ("chat/completions", "messages")
                                 else False
                             )
@@ -832,7 +842,12 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                     _switch_ensure_verified_pending = True
                                 except ModelLoadError as e:
                                     if has_image_inputs and desired_model:
-                                        _model_manager.mark_vision_validation(desired_model, "load_failed", str(e))
+                                        _model_manager.mark_vision_validation(
+                                            desired_model,
+                                            "load_failed",
+                                            str(e),
+                                            engine=engine or _engine_for_activation(desired_model),
+                                        )
                                     crash = e.crash_record
                                     detail = {
                                         "error": f"Model '{desired_model}' failed to load",
@@ -899,10 +914,17 @@ async def route_v1_post(path: str, request: Request, client_id: str):
         _set_request_usage_metadata(request, model=active_model_for_request)
         if path in ("chat/completions", "messages", "responses") and has_image_inputs:
             queue_wait_ms = _inference_queue.get_queue_wait_ms(request_id)
+            vision_backend_url = _llama_server_url
+            if engine_base_url:
+                resolved_backend = _engine_routing.engine_target_url(engine_base_url)
+                if resolved_backend:
+                    vision_backend_url = resolved_backend
             preflight_error = await _preflight_multimodal_request(
                 active_model_for_request,
                 request_id,
                 queue_wait_ms,
+                backend_url=vision_backend_url,
+                engine=engine or _engine_for_activation(active_model_for_request),
             )
             if preflight_error is not None:
                 _slot.release()
@@ -1042,7 +1064,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
             if has_image_inputs:
                 queue_wait_ms = _inference_queue.get_queue_wait_ms(request_id)
                 if 200 <= resp.status_code < 400:
-                    _model_manager.mark_vision_validation(active_model_for_request, "supported")
+                    _model_manager.mark_vision_validation(
+                        active_model_for_request,
+                        "supported",
+                        engine=engine or _engine_for_activation(active_model_for_request),
+                    )
                 else:
                     body_bytes = await resp.aread()
                     headers = {
@@ -1058,6 +1084,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         body_bytes,
                         request_id,
                         queue_wait_ms,
+                        engine=engine or _engine_for_activation(active_model_for_request),
                     )
                     if mapped is not None:
                         return mapped
@@ -1330,7 +1357,11 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     capture_dispatched = True
                 if has_image_inputs:
                     if 200 <= resp.status_code < 400:
-                        _model_manager.mark_vision_validation(active_model_for_request, "supported")
+                        _model_manager.mark_vision_validation(
+                            active_model_for_request,
+                            "supported",
+                            engine=engine or _engine_for_activation(active_model_for_request),
+                        )
                     else:
                         mapped = _map_multimodal_backend_error(
                             active_model_for_request,
@@ -1338,6 +1369,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             resp.content,
                             request_id,
                             queue_wait_ms,
+                            engine=engine or _engine_for_activation(active_model_for_request),
                         )
                         if mapped is not None:
                             return mapped
