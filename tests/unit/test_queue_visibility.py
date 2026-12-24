@@ -169,6 +169,69 @@ async def test_position_change_is_emitted_while_waiting():
         queue.finish(second)
 
 
+async def test_keepalives_are_not_starved_by_other_clients_signal_churn():
+    """Other clients' submit/cancel wakes must not restart the heartbeat timer."""
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=60, history_ttl=300)
+    blocker = queue.submit("blocker", "model-x", owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    waiter = queue.submit("waiter", "model-x", owner_id="key:waiter")
+    events: list[tuple[float, dict]] = []
+
+    async def on_event(event: dict) -> None:
+        events.append((time.monotonic(), dict(event)))
+
+    wait_task = asyncio.create_task(
+        queue.wait_for_turn(waiter, heartbeat_interval_s=0.15, on_event=on_event)
+    )
+    churn_others: list[str] = []
+    stop_churn = False
+
+    async def churn() -> None:
+        index = 0
+        while not stop_churn:
+            other = queue.submit(
+                f"other-{index}", "model-x", owner_id=f"key:other-{index}"
+            )
+            churn_others.append(other)
+            await asyncio.sleep(0.02)
+            queue.cancel(other, reason="client_disconnected")
+            await asyncio.sleep(0.02)
+            index += 1
+
+    churn_task = asyncio.create_task(churn())
+    try:
+        await asyncio.sleep(0.55)
+        kinds = [event["type"] for _stamp, event in events]
+        assert kinds[0] == "queue", kinds
+        # The waiter's position/reason never changes while the others churn,
+        # so only keepalive events can keep the client alive.
+        assert kinds.count("queue") == 1, kinds
+        keepalives = [
+            stamp for stamp, event in events if event["type"] == "keepalive"
+        ]
+        assert len(keepalives) >= 3, events
+        stamps = [stamp for stamp, _event in events]
+        gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+        assert max(gaps) < 0.4, f"starved keepalive gaps: {gaps}"
+        assert queue.get_request_status(waiter)["status"] == "queued"
+        queue.finish(blocker)
+        assert await asyncio.wait_for(wait_task, timeout=2.0) == waiter
+        assert queue.get_request_status(waiter)["status"] == "running"
+    finally:
+        stop_churn = True
+        churn_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await churn_task
+        if not wait_task.done():
+            wait_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await wait_task
+        queue.finish(blocker)
+        queue.finish(waiter)
+        for other in churn_others:
+            queue.cancel(other, reason="test_cleanup")
+
+
 async def test_wait_reason_vocabulary():
     queue = InferenceQueue(max_concurrent=2, queue_timeout=60, history_ttl=300)
     active = queue.submit("busy", "model-x", owner_id="key:busy")

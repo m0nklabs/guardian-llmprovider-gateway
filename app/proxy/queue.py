@@ -438,6 +438,7 @@ class InferenceQueue:
         stop servicing the stream's queue phase when this method returns.
         """
         last_wait_state: tuple[object, object] | None = None
+        last_emit_at = time.monotonic()
         while True:
             entry = self._get_entry(request_id)
             if entry is None:
@@ -500,13 +501,31 @@ class InferenceQueue:
                         emitted = on_event(state)
                         if emitted is not None and hasattr(emitted, "__await__"):
                             await emitted
+                        last_emit_at = time.monotonic()
+
+            if (
+                on_event is not None
+                and heartbeat_s is not None
+                and time.monotonic() - last_emit_at >= heartbeat_s
+            ):
+                emitted = on_event({"type": "keepalive"})
+                if emitted is not None and hasattr(emitted, "__await__"):
+                    await emitted
+                last_emit_at = time.monotonic()
 
             wait_event = self._change_event
             wait_task = asyncio.create_task(wait_event.wait())
             cancel_task = asyncio.create_task(entry.cancel_event.wait())
             wait_timeout_s: float | None = remaining
-            if heartbeat_s is not None and (wait_timeout_s is None or heartbeat_s < wait_timeout_s):
-                wait_timeout_s = heartbeat_s
+            if heartbeat_s is not None:
+                heartbeat_remaining_s = max(
+                    heartbeat_s - (time.monotonic() - last_emit_at), 0.0
+                )
+                if (
+                    wait_timeout_s is None
+                    or heartbeat_remaining_s < wait_timeout_s
+                ):
+                    wait_timeout_s = heartbeat_remaining_s
             try:
                 try:
                     done, pending = await asyncio.wait(
@@ -526,13 +545,20 @@ class InferenceQueue:
                         pass
                 if cancel_task in done and entry.cancel_event.is_set():
                     self.cancel(request_id, reason=entry.cancel_reason or "cancelled")
-                elif not done and on_event is not None and heartbeat_s is not None:
-                    # A heartbeat tick while the request is still waiting: keep an
-                    # event-counting client alive. The wait budget (if any) is
-                    # re-checked at the top of the loop.
+                elif (
+                    on_event is not None
+                    and heartbeat_s is not None
+                    and time.monotonic() - last_emit_at >= heartbeat_s
+                ):
+                    # A heartbeat tick while the request is still waiting: keep
+                    # an event-counting client alive even when another client's
+                    # submit/finish/cancel woke this wait before the timeout.
+                    # The wait budget (if any) is re-checked at the top of the
+                    # loop.
                     emitted = on_event({"type": "keepalive"})
                     if emitted is not None and hasattr(emitted, "__await__"):
                         await emitted
+                    last_emit_at = time.monotonic()
             finally:
                 if not wait_task.done():
                     wait_task.cancel()
