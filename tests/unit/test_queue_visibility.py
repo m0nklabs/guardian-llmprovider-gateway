@@ -487,6 +487,308 @@ async def test_stream_summary_survives_a_failing_pre_count_callable(caplog):
     assert "keepalives_emitted=0" in summaries[0]
 
 
+# ── Mid-generation silence (heartbeat after the first real upstream chunk) ──
+
+
+async def test_midstream_silence_emits_openai_event_keepalives_and_comments(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    request = _request(stream=True)
+    stall_gate = asyncio.Event()
+    upstream = _StalledSSEStream(
+        ['data: {"choices": [{"delta": {"reasoning_content": "thinking"}}]}'],
+        stall_after=0,
+        stall_event=stall_gate,
+    )
+    chunks: list[bytes] = []
+    errors: list = []
+    consumer = None
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            None,
+            heartbeat=0.06,
+            backend=partial(_BackendClient, response=upstream),
+            real_iterator=True,
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            consumer = _start_consumer(response, chunks, errors=errors)
+            assert await _wait_until(
+                lambda: sum(
+                    1 for c in chunks if KEEPALIVE_MARKER in c
+                ) >= 2,
+                timeout=4.0,
+            ), b"".join(chunks)
+            first_real = next(
+                i for i, c in enumerate(chunks) if b'"reasoning_content": "thinking"' in c
+            )
+            keepalive_chunks = [
+                c for c in chunks[first_real + 1 :] if KEEPALIVE_MARKER in c
+            ]
+            assert len(keepalive_chunks) >= 2, chunks
+            for chunk in keepalive_chunks:
+                assert chunk.startswith(b"data: "), chunk
+                payload = json.loads(chunk.removeprefix(b"data: ").strip())
+                assert payload["id"].startswith("chatcmpl-")
+                assert payload["object"] == "chat.completion.chunk"
+                assert isinstance(payload["created"], int)
+                assert payload["model"] == MODEL
+                assert payload["choices"] == [
+                    {"index": 0, "delta": {}, "finish_reason": None}
+                ]
+            comments = [
+                c for c in chunks[first_real + 1 :] if c.startswith(b": guardian-keepalive")
+            ]
+            assert len(comments) >= 2, "comment heartbeat for intermediaries must remain"
+            stall_gate.set()
+            await asyncio.wait_for(consumer, timeout=4.0)
+            assert not errors, errors
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert any("end_reason=upstream_done" in s for s in summaries), summaries
+        finally:
+            stall_gate.set()
+            if consumer is not None and not consumer.done():
+                consumer.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await consumer
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
+async def test_midstream_silence_emits_responses_event_keepalives():
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    request = _request(stream=True, path="/v1/responses")
+    stall_gate = asyncio.Event()
+    upstream = _StalledSSEStream(
+        ['data: {"type": "response.output_text.delta", "delta": "hi"}'],
+        stall_after=0,
+        stall_event=stall_gate,
+    )
+    chunks: list[bytes] = []
+    errors: list = []
+    consumer = None
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            None,
+            heartbeat=0.06,
+            backend=partial(_BackendClient, response=upstream),
+            real_iterator=True,
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("responses", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            consumer = _start_consumer(response, chunks, errors=errors)
+            assert await _wait_until(
+                lambda: b"".join(chunks).count(b"event: response.in_progress") >= 2,
+                timeout=4.0,
+            ), b"".join(chunks)
+            text = b"".join(chunks).decode("utf-8")
+            keepalive_frames = []
+            for frame in text.split("\n\n"):
+                if "event: response.in_progress" not in frame:
+                    continue
+                data_lines = [
+                    line.removeprefix("data: ")
+                    for line in frame.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert data_lines, frame
+                keepalive_frames.append(json.loads(data_lines[-1]))
+            assert len(keepalive_frames) >= 2, text
+            assert [f["sequence_number"] for f in keepalive_frames] == list(
+                range(len(keepalive_frames))
+            )
+            for payload in keepalive_frames:
+                assert payload["type"] == "response.in_progress"
+                assert payload["response"]["object"] == "response"
+                assert payload["response"]["status"] == "in_progress"
+                assert payload["response"]["model"] == MODEL
+                assert payload["response"]["output"] == []
+            assert ": guardian-keepalive" in text
+            stall_gate.set()
+            await asyncio.wait_for(consumer, timeout=4.0)
+            assert not errors, errors
+        finally:
+            stall_gate.set()
+            if consumer is not None and not consumer.done():
+                consumer.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await consumer
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
+async def test_midstream_silence_emits_anthropic_ping_keepalives():
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    request = _request(stream=True, path="/v1/messages")
+    stall_gate = asyncio.Event()
+    upstream = _StalledSSEStream(
+        ['data: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}'],
+        stall_after=0,
+        stall_event=stall_gate,
+    )
+    chunks: list[bytes] = []
+    errors: list = []
+    consumer = None
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            None,
+            heartbeat=0.06,
+            backend=partial(_BackendClient, response=upstream),
+            real_iterator=True,
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("messages", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            consumer = _start_consumer(response, chunks, errors=errors)
+            assert await _wait_until(
+                lambda: b"".join(chunks).count(b"event: ping") >= 2, timeout=4.0
+            ), b"".join(chunks)
+            text = b"".join(chunks).decode("utf-8")
+            pings = []
+            for frame in text.split("\n\n"):
+                if "event: ping" not in frame:
+                    continue
+                data_lines = [
+                    line.removeprefix("data: ")
+                    for line in frame.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert data_lines, frame
+                payload = json.loads(data_lines[-1])
+                assert payload == {"type": "ping"}
+                pings.append(payload)
+            assert len(pings) >= 2, text
+            stall_gate.set()
+            await asyncio.wait_for(consumer, timeout=4.0)
+            assert not errors, errors
+        finally:
+            stall_gate.set()
+            if consumer is not None and not consumer.done():
+                consumer.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await consumer
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
+async def test_normal_upstream_stream_injects_no_silence_keepalives(caplog):
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    request = _request(stream=True)
+    upstream = _StalledSSEStream(SSE_LINES)
+    chunks: list[bytes] = []
+    errors: list = []
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            None,
+            heartbeat=0.08,
+            backend=partial(_BackendClient, response=upstream),
+            real_iterator=True,
+        ):
+            stack.enter_context(cm)
+        response = await asyncio.wait_for(
+            server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+            timeout=3.0,
+        )
+        assert isinstance(response, StreamingResponse)
+        consumer = _start_consumer(response, chunks, errors=errors)
+        await asyncio.wait_for(consumer, timeout=4.0)
+    assert not errors, errors
+    joined = b"".join(chunks)
+    assert b'"content": "hi"' in joined
+    assert b"guardian-keepalive" not in joined, joined
+    assert KEEPALIVE_MARKER not in joined, joined
+    summaries = [
+        record.getMessage()
+        for record in caplog.records
+        if "stream closed" in record.getMessage()
+    ]
+    assert any("end_reason=upstream_done" in s for s in summaries), summaries
+
+
+async def test_pre_first_chunk_close_logs_one_summary_with_queue_counts(caplog):
+    """A queued relay closed before the first inner chunk must still log its summary."""
+    caplog.set_level(logging.INFO, logger="Guardian")
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True)
+    upstream = _SilentSSEStream()
+    upstream_sent = asyncio.Event()
+    backend = partial(
+        _BackendClient, response=upstream, on_send=upstream_sent.set
+    )
+    baseline_active = server.model_manager.active_requests
+    iterator = None
+    with ExitStack() as stack:
+        for cm in _patches(
+            queue,
+            None,
+            heartbeat=5.0,
+            backend=backend,
+            real_iterator=True,
+        ):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("chat/completions", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            iterator = response.body_iterator
+            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=3.0)
+            assert QUEUE_EVENT_MARKER in first_chunk, first_chunk
+            queue.finish(blocker)
+            assert await _wait_until(upstream_sent.is_set)
+            assert await _wait_until(lambda: queue.waiting_count == 0)
+            await asyncio.sleep(0.05)
+            # The relay has obtained the inner StreamingResponse and is waiting
+            # for its first chunk; no chunk has been pulled yet.
+            await iterator.aclose()
+            iterator = None
+            assert await _wait_until(lambda: queue.active_count == 0), queue.get_status()
+            summaries = [
+                record.getMessage()
+                for record in caplog.records
+                if "stream closed" in record.getMessage()
+            ]
+            assert len(summaries) == 1, summaries
+            summary = summaries[0]
+            assert "end_reason=client_disconnect" in summary, summary
+            assert "keepalives_emitted=" in summary, summary
+            assert "queue_events_emitted=1" in summary, summary
+            assert server.model_manager.active_requests == baseline_active
+        finally:
+            upstream.release.set()
+            if iterator is not None:
+                with suppress(BaseException):
+                    await iterator.aclose()
+            queue.finish(blocker)
+            for entry in queue.get_status().get("active_requests", []):
+                queue.finish(entry["request_id"])
+
+
 # ── Integration: real route, real queue, fake backend ─────────────────
 
 
@@ -501,6 +803,40 @@ def _sse_factory(lines, captured: dict, *, on_start=None):
     return generator
 
 
+class _StalledSSEStream(_UpstreamStream):
+    """Real-shaped upstream response for testing the real watchdog iterator."""
+
+    def __init__(self, lines, *, stall_after=None, stall_event=None) -> None:
+        super().__init__()
+        self.request = server.httpx.Request(
+            "POST", "http://127.0.0.1:11440/v1/chat/completions"
+        )
+        self._lines = list(lines)
+        self._stall_after = stall_after
+        self._stall_event = stall_event
+
+    async def aiter_lines(self):
+        for index, line in enumerate(self._lines):
+            yield line
+            if self._stall_event is not None and index == self._stall_after:
+                await self._stall_event.wait()
+
+
+class _SilentSSEStream(_UpstreamStream):
+    """An upstream that sends headers then stays silent until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.request = server.httpx.Request(
+            "POST", "http://127.0.0.1:11440/v1/chat/completions"
+        )
+        self.release = asyncio.Event()
+
+    async def aiter_lines(self):
+        await self.release.wait()
+        yield "data: never"
+
+
 def _patches(
     queue,
     sse_factory,
@@ -512,6 +848,7 @@ def _patches(
     run_operation=None,
     ensure_backend=None,
     backend=None,
+    real_iterator: bool = False,
 ):
     def noop(*args, **kwargs):
         return None
@@ -557,7 +894,6 @@ def _patches(
         patch.object(gw_routing, "_set_request_usage_metadata", noop),
         patch.object(gw_routing, "_update_live_request_usage", noop),
         patch.object(gw_routing, "_finish_live_request_usage", noop),
-        patch.object(gw_routing, "_iter_sse_lines_with_watchdog", sse_factory),
         patch.object(gw_routing, "_stream_heartbeat_interval_s", heartbeat),
         patch.object(queue_helpers, "_inference_queue", queue),
         patch.object(queue_helpers, "_update_live_request_usage", noop),
@@ -566,6 +902,8 @@ def _patches(
             backend if backend is not None else partial(_BackendClient, response=_UpstreamStream()),
         ),
     ]
+    if not real_iterator:
+        patches.append(patch.object(gw_routing, "_iter_sse_lines_with_watchdog", sse_factory))
     if run_operation is not None:
         patches.append(patch.object(gw_routing, "_run_guardian_operation", run_operation))
     if ensure_backend is not None:

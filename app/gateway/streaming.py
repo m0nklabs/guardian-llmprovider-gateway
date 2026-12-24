@@ -353,6 +353,7 @@ class QueueWaitEventSink:
         self.queue_events_emitted = 0
         self.created = int(time.time())
         self.responses_sequence_number = 0
+        self.inner_summary_logged = False
 
     def bind_request_id(self, request_id: str) -> None:
         self.request_id = request_id
@@ -581,11 +582,58 @@ async def iter_sse_lines_with_watchdog(
     heartbeat_interval_s: float | None = None,
     cancel_event: asyncio.Event | None = None,
     keepalives_pre_counted: int | Callable[[], int] = 0,
+    keepalive_path: str | None = None,
+    keepalive_sequence_number: Callable[[], int | None] | None = None,
+    queue_events_pre_counted: int | Callable[[], int] | None = None,
+    on_summary_logged: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
-    """Yield SSE lines while enforcing a dynamic stall timeout and optional downstream keepalives."""
+    """Yield SSE lines while enforcing a dynamic stall timeout and optional downstream keepalives.
+
+    While upstream is silent, the existing SSE comment heartbeat keeps
+    intermediaries from timing out. When ``keepalive_path`` is supplied (a
+    local ``/v1/*`` stream), a silence heartbeat *after* the first upstream
+    line also emits an event-shaped keepalive for that protocol (a full empty
+    OpenAI chunk, a Responses ``response.in_progress`` event, or an Anthropic
+    ``ping``) so event-counting SDK clients stay alive during long generation.
+    The pre-first-line silence keeps the comment shape so the queued relay's
+    own event keepalives stay the only post-slot keepalives until real data
+    starts (guardian #221 review).
+    """
     queue: asyncio.Queue[tuple[str, Any | None]] = asyncio.Queue()
     pump_task = asyncio.create_task(_pump_sse_lines(response.aiter_lines(), queue))
     last_data_at = time.monotonic()
+    local_sequence_number = 0
+
+    def _event_keepalive_lines() -> list[str]:
+        nonlocal local_sequence_number
+        path = keepalive_path
+        if path is None:
+            return []
+        sequence = 0
+        if path == "responses":
+            value: int | None = None
+            if keepalive_sequence_number is not None:
+                try:
+                    value = keepalive_sequence_number()
+                except Exception:  # noqa: BLE001 - diagnostics never break a stream
+                    value = None
+            if value is None:
+                value = local_sequence_number
+                local_sequence_number += 1
+            sequence = int(value)
+        event = build_queued_keepalive_sse_event(
+            path,
+            request_id=request_id,
+            model=model_name,
+            sequence_number=sequence,
+        )
+        lines = event.splitlines()
+        if path == "messages":
+            # The route converts pre-first-line comments to Anthropic ping
+            # events; post-first-line silence emits the ping directly, without
+            # a duplicate comment that would be converted a second time.
+            return lines
+        return [build_sse_keepalive_comment(request_id), *lines]
     # Diagnostics for a stream that ends without saying why. Two fields decide the question
     # that three wrong hypotheses could not (#221): how many keepalives this stream emitted,
     # and which of the four ways it ended. Without them a stall can only be argued about.
@@ -653,8 +701,18 @@ async def iter_sse_lines_with_watchdog(
                         # increment placed after it never runs — the summary would then
                         # undercount, reporting zero for a keepalive that was delivered.
                         keepalive_count += 1
-                        yield build_sse_keepalive_comment(request_id)
-                        yield ""
+                        event_lines: list[str] = []
+                        if keepalive_path is not None and line_count > 0:
+                            try:
+                                event_lines = _event_keepalive_lines()
+                            except Exception:  # noqa: BLE001 - keepalives never break a stream
+                                event_lines = []
+                        if event_lines:
+                            for keepalive_line in event_lines:
+                                yield keepalive_line
+                        else:
+                            yield build_sse_keepalive_comment(request_id)
+                            yield ""
                         continue
                 else:
                     if event_type == "eof":
@@ -731,6 +789,17 @@ async def iter_sse_lines_with_watchdog(
             total_keepalives = max(int(pre_counted or 0), 0) + keepalive_count
         except Exception:  # noqa: BLE001 - diagnostics never break a closing stream
             total_keepalives = keepalive_count
+        queue_events_total: int | None = None
+        if queue_events_pre_counted is not None:
+            try:
+                pre_queue_events = (
+                    queue_events_pre_counted()
+                    if callable(queue_events_pre_counted)
+                    else queue_events_pre_counted
+                )
+                queue_events_total = max(int(pre_queue_events or 0), 0)
+            except Exception:  # noqa: BLE001 - diagnostics never break a closing stream
+                queue_events_total = 0
         log_stream_summary(
             request_id=request_id,
             route=route,
@@ -739,4 +808,10 @@ async def iter_sse_lines_with_watchdog(
             end_reason=end_reason,
             keepalives_emitted=total_keepalives,
             lines=line_count,
+            queue_events_emitted=queue_events_total,
         )
+        if on_summary_logged is not None:
+            try:
+                on_summary_logged()
+            except Exception:  # noqa: BLE001 - diagnostics never break a closing stream
+                pass

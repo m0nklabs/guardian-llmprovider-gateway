@@ -281,8 +281,13 @@ granted until the first real upstream line, then the real stream is relayed
 (`app/gateway/routing.py`, `app/gateway/streaming.py`, `app/proxy/queue.py`).
 This early-open path covers the `/v1/*` streaming routes; Ollama
 `/api/chat`/`/api/generate` streaming still blocks until a slot is granted.
-The comment heartbeat remains for intermediaries. Each stream's completion log
-line records `end_reason` and `keepalives_emitted`.
+After the first real upstream chunk, a silent local `/v1/*` upstream gets an
+event-shaped keepalive each heartbeat (empty OpenAI chunk, Anthropic ping,
+Responses `response.in_progress`) as well as the SSE comment heartbeat for
+intermediaries, so mid-generation silence is covered end to end. Each stream's
+completion log line records `end_reason`, `keepalives_emitted` and (for a
+queued stream) `queue_events_emitted`; an early close before the first inner
+chunk still emits exactly one summary.
 
 See `@docs/LLM_ROUTER.md` for routing details and `@docs/ANTHROPIC_BRIDGE.md`
 for the Anthropic↔OpenAI translation layer.

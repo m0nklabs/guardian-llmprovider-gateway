@@ -1261,6 +1261,20 @@ async def _serve_local_inference(
                     return 0
                 return queue_wait_sink_ref.keepalives_emitted
 
+            def _queued_queue_event_count() -> int:
+                if queue_wait_sink_ref is None:
+                    return 0
+                return queue_wait_sink_ref.queue_events_emitted
+
+            def _queued_keepalive_sequence() -> int | None:
+                if queue_wait_sink_ref is None:
+                    return None
+                return queue_wait_sink_ref.next_responses_sequence_number()
+
+            def _on_stream_summary_logged() -> None:
+                if queue_wait_sink_ref is not None:
+                    queue_wait_sink_ref.inner_summary_logged = True
+
             async def stream_passthrough():
                 cancel_cleanup_task = asyncio.create_task(
                     _close_on_request_cancel(
@@ -1275,9 +1289,10 @@ async def _serve_local_inference(
                 # client disconnect) so the row and the history record the
                 # request as cancelled rather than completed.
                 stream_cancelled = False
+                sse_lines = None
                 try:
                     watchdog = StreamProgressWatchdog(timeout_sec)
-                    async for line in _iter_sse_lines_with_watchdog(
+                    sse_lines = _iter_sse_lines_with_watchdog(
                         resp,
                         watchdog,
                         request_id=request_id,
@@ -1287,7 +1302,12 @@ async def _serve_local_inference(
                         heartbeat_interval_s=_stream_heartbeat_interval_s,
                         cancel_event=_inference_queue.get_cancel_event(request_id),
                         keepalives_pre_counted=_queued_keepalive_count,
-                    ):
+                        keepalive_path=path,
+                        keepalive_sequence_number=_queued_keepalive_sequence,
+                        queue_events_pre_counted=_queued_queue_event_count,
+                        on_summary_logged=_on_stream_summary_logged,
+                    )
+                    async for line in sse_lines:
                         # ── Anthropic /v1/messages enrichment ───────────────────
                         # llama-server's Anthropic endpoint is missing some fields
                         # that Claude Code expects. Enrich SSE events on the fly.
@@ -1406,6 +1426,11 @@ async def _serve_local_inference(
                     cancel_cleanup_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await cancel_cleanup_task
+                    if sse_lines is not None:
+                        aclose = getattr(sse_lines, "aclose", None)
+                        if aclose is not None:
+                            with suppress(asyncio.CancelledError, Exception):
+                                await aclose()
                     with suppress(asyncio.CancelledError, Exception):
                         await resp.aclose()
                     with suppress(asyncio.CancelledError, Exception):
@@ -1902,7 +1927,9 @@ class _QueuedStreamRelay:
             with suppress(BaseException):
                 continuation.result()
         await self._close_inner_response(self._inner_close_status_code())
-        if self._relayed_stream or self._logged:
+        if self._logged:
+            return
+        if self._relayed_stream and getattr(self._sink, "inner_summary_logged", False):
             return
         self._logged = True
         log_stream_summary(
