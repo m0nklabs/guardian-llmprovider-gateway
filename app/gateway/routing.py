@@ -698,7 +698,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 enable_vision=_desired_runtime_vision_enabled(
                                     reload_model,
                                     has_image_inputs,
-                                    engine=_engine_for_activation(reload_model),
+                                    engine=engine or _engine_for_activation(reload_model),
                                 ),
                                 context_hint=ctx_hint_int,
                                 local_fallback=lambda: _model_manager.load(
@@ -706,7 +706,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                     enable_vision=_desired_runtime_vision_enabled(
                                         reload_model,
                                         has_image_inputs,
-                                        engine=_engine_for_activation(reload_model),
+                                        engine=engine or _engine_for_activation(reload_model),
                                     ),
                                     context_hint=ctx_hint_int,
                                 ),
@@ -738,7 +738,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         _desired_runtime_vision_enabled(
                             desired_model,
                             has_image_inputs,
-                            engine=_engine_for_activation(desired_model),
+                            engine=engine or _engine_for_activation(desired_model),
                         )
                         if path in ("chat/completions", "messages")
                         else False
@@ -769,7 +769,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                 _desired_runtime_vision_enabled(
                                     desired_model,
                                     has_image_inputs,
-                                    engine=_engine_for_activation(desired_model),
+                                    engine=engine or _engine_for_activation(desired_model),
                                 )
                                 if path in ("chat/completions", "messages")
                                 else False
@@ -846,7 +846,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                                             desired_model,
                                             "load_failed",
                                             str(e),
-                                            engine=_engine_for_activation(desired_model),
+                                            engine=engine or _engine_for_activation(desired_model),
                                         )
                                     crash = e.crash_record
                                     detail = {
@@ -924,7 +924,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                 request_id,
                 queue_wait_ms,
                 backend_url=vision_backend_url,
-                engine=_engine_for_activation(active_model_for_request),
+                engine=engine or _engine_for_activation(active_model_for_request),
             )
             if preflight_error is not None:
                 _slot.release()
@@ -1067,7 +1067,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                     _model_manager.mark_vision_validation(
                         active_model_for_request,
                         "supported",
-                        engine=_engine_for_activation(active_model_for_request),
+                        engine=engine or _engine_for_activation(active_model_for_request),
                     )
                 else:
                     body_bytes = await resp.aread()
@@ -1084,7 +1084,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         body_bytes,
                         request_id,
                         queue_wait_ms,
-                        engine=_engine_for_activation(active_model_for_request),
+                        engine=engine or _engine_for_activation(active_model_for_request),
                     )
                     if mapped is not None:
                         return mapped
@@ -1360,7 +1360,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                         _model_manager.mark_vision_validation(
                             active_model_for_request,
                             "supported",
-                            engine=_engine_for_activation(active_model_for_request),
+                            engine=engine or _engine_for_activation(active_model_for_request),
                         )
                     else:
                         mapped = _map_multimodal_backend_error(
@@ -1369,7 +1369,7 @@ async def route_v1_post(path: str, request: Request, client_id: str):
                             resp.content,
                             request_id,
                             queue_wait_ms,
-                            engine=_engine_for_activation(active_model_for_request),
+                            engine=engine or _engine_for_activation(active_model_for_request),
                         )
                         if mapped is not None:
                             return mapped

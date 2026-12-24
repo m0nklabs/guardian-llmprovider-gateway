@@ -588,6 +588,7 @@ async def test_image_preflight_gets_the_basalt_engine_backend(monkeypatch):
     ):
         captured["model"] = model
         captured["backend_url"] = backend_url
+        captured["engine"] = engine
         return None
 
     monkeypatch.setattr(
@@ -619,4 +620,66 @@ async def test_image_preflight_gets_the_basalt_engine_backend(monkeypatch):
         )
 
     assert response.status_code == 200
-    assert captured == {"model": MODEL, "backend_url": "http://127.0.0.1:11470"}
+    assert captured == {
+        "model": MODEL,
+        "backend_url": "http://127.0.0.1:11470",
+        "engine": "basalt",
+    }
+
+
+async def test_image_preflight_explicit_suffix_uses_the_suffixed_engine(monkeypatch):
+    """An image request to model@basalt probes the Basalt variant, not the default."""
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "basalt": BASALT_URL})
+    _engine_request_stack(
+        monkeypatch,
+        {
+            MODEL: {
+                "engines": {"strata": {}, "basalt": {}},
+                "default_engine": "strata",
+            }
+        },
+    )
+    captured = {}
+
+    async def fake_preflight(
+        model, request_id, queue_wait_ms, backend_url=None, engine=None
+    ):
+        captured["model"] = model
+        captured["backend_url"] = backend_url
+        captured["engine"] = engine
+        return None
+
+    monkeypatch.setattr(
+        gw_routing, "_preflight_multimodal_request", fake_preflight
+    )
+    request = _FakeRequest(
+        "chat/completions",
+        {
+            "model": f"{MODEL}@basalt",
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AA=="},
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    _RecordingTransport.calls = []
+
+    with patch.object(gw_routing.httpx, "AsyncClient", _RecordingTransport):
+        response = await server.proxy_v1_post(
+            "chat/completions", request, client_id="engine-test"
+        )
+
+    assert response.status_code == 200
+    assert captured == {
+        "model": MODEL,
+        "backend_url": "http://127.0.0.1:11470",
+        "engine": "basalt",
+    }

@@ -185,6 +185,37 @@ models:
     assert expected_fragment in capability["last_error"]
 
 
+def test_reset_preserves_native_basalt_misconfiguration(tmp_path):
+    basalt_config = tmp_path / "missing_basalt_config.json"
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(
+        f"""\
+models:
+    Nemo:
+        default_engine: basalt
+        engines:
+            basalt:
+                engine: basalt
+                basalt:
+                    config: {basalt_config}
+"""
+    )
+    registry = ModelRegistry(str(models_yaml))
+
+    capability = registry.get_vision_capability("Nemo")
+    assert capability["status"] == "misconfigured"
+    assert capability["native"] is True
+    error = capability["last_error"]
+    assert error
+
+    registry.reset_vision_validation("Nemo")
+    registry.reset_vision_validation("Nemo", engine="basalt")
+
+    capability = registry.get_vision_capability("Nemo")
+    assert capability["status"] == "misconfigured"
+    assert capability["last_error"] == error
+
+
 def test_mmproj_signature_wins_when_basalt_native_vision_also_configured(tmp_path):
     basalt_config = tmp_path / "basalt_config.json"
     basalt_config.write_text(

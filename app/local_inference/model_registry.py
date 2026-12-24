@@ -1061,6 +1061,10 @@ class ModelRegistry:
             capability.last_error = None
             capability.last_checked_at = None
             return
+        if capability.native and capability.status == "misconfigured":
+            # An unreadable/invalid Basalt engine config is a configuration
+            # error, not runtime validation state; keep it across resets.
+            return
         if not capability.native and not capability.mmproj_exists:
             capability.status = "misconfigured"
             capability.last_error = f"mmproj file not found: {capability.mmproj}"
