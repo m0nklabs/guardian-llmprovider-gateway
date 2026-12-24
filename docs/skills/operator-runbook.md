@@ -263,7 +263,8 @@ opens the SSE response while queued and emits a `queue` event
 (position/reason) plus event-shaped keepalive events at that same interval
 (issue #221). Queue-state events stop when the queue grants the slot; the
 keepalive events continue through model setup/upstream connect until the first
-real upstream line. If a client
+real upstream line. This covers `/v1/*` streaming routes; Ollama
+`/api/chat`/`/api/generate` streaming still blocks until a slot is granted. If a client
 still times out while queued, check the `stream closed …` summary line:
 `end_reason` (`upstream_done | client_disconnect | cancelled | exception |
 stalled`) and `keepalives_emitted` (queue-phase events included).

@@ -196,7 +196,10 @@ def build_queue_state_sse_event(
     full ``chat.completion.chunk``/``text_completion`` envelope with
     ``choices: []``, so SDK-style parsers that validate the chunk shape accept
     the event as an empty chunk instead of rejecting a missing ``choices``
-    field. Anthropic and Responses streams keep the bare typed event.
+    field. Anthropic streams keep the bare typed event. ``/v1/responses`` gets
+    no queue-state event at all (empty string): strict Responses parsers reject
+    unknown event types, so that path only emits valid in-progress keepalives
+    (see :func:`build_queued_keepalive_sse_event`).
     """
     queue_fields = {
         "type": QUEUE_SSE_EVENT_TYPE,
@@ -205,8 +208,10 @@ def build_queue_state_sse_event(
         "reason": state.get("reason"),
         "waiting_s": state.get("waiting_s"),
     }
-    if path in ("messages", "responses"):
+    if path == "messages":
         payload = queue_fields
+    elif path == "responses":
+        return ""
     else:
         payload = _openai_chunk_envelope(
             path,
@@ -225,6 +230,7 @@ def build_queued_keepalive_sse_event(
     request_id: str | None = None,
     model: str | None = None,
     created: int | None = None,
+    sequence_number: int = 0,
 ) -> str:
     """Format an event-shaped keepalive for a queued streaming request (#221).
 
@@ -232,15 +238,31 @@ def build_queued_keepalive_sse_event(
     a queued request gets a real event at the existing heartbeat interval:
     a valid OpenAI ``chat.completion.chunk`` (or ``text_completion`` on
     ``/v1/completions``) with an empty delta and ``finish_reason: null``, an
-    Anthropic ``ping`` for ``/v1/messages``, or a Responses
-    ``response.in_progress`` hint.
+    Anthropic ``ping`` for ``/v1/messages``, or a valid Responses
+    ``response.in_progress`` event (``sequence_number`` plus an in-progress
+    ``response`` object) on ``/v1/responses``.
     """
     if path == "messages":
         return f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
     if path == "responses":
+        created_ts = int(time.time()) if created is None else int(created)
+        payload = {
+            "type": "response.in_progress",
+            "sequence_number": int(sequence_number),
+            "response": {
+                "id": f"resp_{request_id or 'queued'}",
+                "object": "response",
+                "created_at": created_ts,
+                "status": "in_progress",
+                "model": model or "",
+                "output": [],
+                "error": None,
+                "usage": None,
+            },
+        }
         return (
             "event: response.in_progress\n"
-            f"data: {json.dumps({'type': 'response.in_progress'})}\n\n"
+            f"data: {json.dumps(payload)}\n\n"
         )
     created_ts = int(time.time()) if created is None else int(created)
     if path == "completions":
@@ -314,6 +336,7 @@ class QueueWaitEventSink:
         self.keepalives_emitted = 0
         self.queue_events_emitted = 0
         self.created = int(time.time())
+        self.responses_sequence_number = 0
 
     def bind_request_id(self, request_id: str) -> None:
         self.request_id = request_id
@@ -321,11 +344,16 @@ class QueueWaitEventSink:
     def build_keepalive_event(self) -> str:
         """Return and count the next event-shaped keepalive for this stream."""
         self.keepalives_emitted += 1
+        sequence_number = 0
+        if self.path == "responses":
+            sequence_number = self.responses_sequence_number
+            self.responses_sequence_number += 1
         return build_queued_keepalive_sse_event(
             self.path,
             request_id=self.request_id,
             model=self.model_name,
             created=self.created,
+            sequence_number=sequence_number,
         )
 
     async def emit(self, event: dict) -> None:
@@ -333,6 +361,14 @@ class QueueWaitEventSink:
         if event_type == QUEUE_SSE_EVENT_TYPE:
             payload = dict(event)
             payload.setdefault("request_id", self.request_id)
+            if self.path == "responses":
+                # A strict Responses stream parser rejects an unknown event
+                # type; the wait is still opened early and kept visible by the
+                # valid response.in_progress keepalives, without breaking the
+                # stream contract. Queue position stays available via
+                # /v1/queue/status.
+                self.waiting.set()
+                return
             self.queue_events_emitted += 1
             await self.events.put(
                 build_queue_state_sse_event(

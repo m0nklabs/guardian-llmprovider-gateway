@@ -215,7 +215,7 @@ def test_queue_state_event_uses_text_completion_envelope_for_completions():
     assert payload["choices"] == []
 
 
-def test_queue_state_event_on_anthropic_and_responses_stays_typed_without_envelope():
+def test_queue_state_event_on_anthropic_is_typed_and_responses_is_suppressed():
     state = {
         "type": "queue",
         "request_id": "req-2",
@@ -223,15 +223,18 @@ def test_queue_state_event_on_anthropic_and_responses_stays_typed_without_envelo
         "reason": "slot_busy",
         "waiting_s": 0.0,
     }
-    for path in ("messages", "responses"):
-        event = streaming.build_queue_state_sse_event(
-            state, path=path, model="m", created=1700000000
-        )
-        assert event == (
-            'data: {"type": "queue", "request_id": "req-2", "position": 1, '
-            '"reason": "slot_busy", "waiting_s": 0.0}\n\n'
-        )
-        assert "choices" not in json.loads(event.removeprefix("data: ").strip())
+    messages_event = streaming.build_queue_state_sse_event(
+        state, path="messages", model="m", created=1700000000
+    )
+    assert messages_event == (
+        'data: {"type": "queue", "request_id": "req-2", "position": 1, '
+        '"reason": "slot_busy", "waiting_s": 0.0}\n\n'
+    )
+    assert "choices" not in json.loads(messages_event.removeprefix("data: ").strip())
+    # A strict Responses stream parser rejects an unknown event type.
+    assert streaming.build_queue_state_sse_event(
+        state, path="responses", model="m", created=1700000000
+    ) == ""
 
 
 def test_queued_keepalive_events_are_valid_protocol_shaped_events():
@@ -267,14 +270,74 @@ def test_queued_keepalive_events_are_valid_protocol_shaped_events():
     assert messages.startswith("event: ping\ndata: ")
     assert json.loads(messages.split("data: ", 1)[1].strip()) == {"type": "ping"}
 
-    responses = streaming.build_queued_keepalive_sse_event("responses")
-    assert responses.startswith("event: response.in_progress\ndata: ")
-    assert json.loads(responses.split("data: ", 1)[1].strip()) == {
-        "type": "response.in_progress"
-    }
+    responses = streaming.build_queued_keepalive_sse_event(
+        "responses", request_id="req-r", model="m", created=1700000000, sequence_number=3
+    )
+    assert responses == (
+        "event: response.in_progress\ndata: "
+        + json.dumps(
+            {
+                "type": "response.in_progress",
+                "sequence_number": 3,
+                "response": {
+                    "id": "resp_req-r",
+                    "object": "response",
+                    "created_at": 1700000000,
+                    "status": "in_progress",
+                    "model": "m",
+                    "output": [],
+                    "error": None,
+                    "usage": None,
+                },
+            }
+        )
+        + "\n\n"
+    )
     for event in (chat, completions, messages, responses):
         assert not event.startswith(":")
         assert event.endswith("\n\n")
+
+
+async def test_responses_sink_suppresses_queue_event_and_emits_valid_keepalives():
+    sink = streaming.QueueWaitEventSink(
+        path="responses",
+        heartbeat_interval_s=0.05,
+        route="/v1/responses",
+        client_id=CLIENT,
+        model_name=MODEL,
+    )
+    sink.bind_request_id("req-r")
+    await sink.emit(
+        {"type": "queue", "request_id": "req-r", "position": 1, "reason": "slot_busy", "waiting_s": 0.0}
+    )
+    assert sink.waiting.is_set(), "the early-open signal must still fire"
+    assert sink.queue_events_emitted == 0
+    assert sink.events.qsize() == 0, "no unknown event type on a Responses stream"
+
+    await sink.emit({"type": "keepalive"})
+    await sink.emit({"type": "keepalive"})
+    assert sink.events.qsize() == 2
+    first = sink.events.get_nowait()
+    second = sink.events.get_nowait()
+    assert first.startswith("event: response.in_progress\ndata: ")
+    first_payload = json.loads(first.split("data: ", 1)[1].strip())
+    second_payload = json.loads(second.split("data: ", 1)[1].strip())
+    assert first_payload == {
+        "type": "response.in_progress",
+        "sequence_number": 0,
+        "response": {
+            "id": "resp_req-r",
+            "object": "response",
+            "created_at": sink.created,
+            "status": "in_progress",
+            "model": MODEL,
+            "output": [],
+            "error": None,
+            "usage": None,
+        },
+    }
+    assert second_payload["sequence_number"] == 1
+    assert second_payload["response"] == first_payload["response"]
 
 
 def test_sink_counts_keepalives_and_sets_waiting_on_first_queue_event():
@@ -656,6 +719,71 @@ async def test_keepalives_continue_after_slot_grant_until_first_upstream_line():
             post_grant_gate.set()
             first_byte_gate.set()
             queue.finish(blocker)
+
+
+async def test_responses_stream_queued_wait_emits_only_valid_responses_events():
+    """Strict Responses parsers must never see the queue event or a bare keepalive."""
+    queue = InferenceQueue(max_concurrent=1, queue_timeout=1800, history_ttl=300)
+    blocker = queue.submit("blocker", MODEL, owner_id="key:blocker")
+    await queue.wait_for_turn(blocker)
+    request = _request(stream=True, path="/v1/responses")
+    captured: dict = {}
+    chunks: list[bytes] = []
+    errors: list = []
+
+    with ExitStack() as stack:
+        for cm in _patches(queue, _sse_factory(SSE_LINES, captured)):
+            stack.enter_context(cm)
+        try:
+            response = await asyncio.wait_for(
+                server.proxy_v1_post("responses", request, client_id=CLIENT),
+                timeout=3.0,
+            )
+            assert isinstance(response, StreamingResponse)
+            consumer = _start_consumer(response, chunks, errors=errors)
+            try:
+                assert await _wait_until(lambda: len(chunks) >= 2)
+                queued_chunks = [c for c in chunks if b'"content"' not in c]
+                assert queued_chunks, chunks
+                assert all(b'"type": "queue"' not in c for c in chunks), chunks
+                assert all(
+                    c.startswith(b"event: response.in_progress\ndata: ")
+                    for c in queued_chunks
+                ), queued_chunks
+                parsed = [
+                    json.loads(c.split(b"data: ", 1)[1].strip()) for c in queued_chunks
+                ]
+                for sequence, payload in enumerate(parsed):
+                    assert payload["type"] == "response.in_progress"
+                    assert payload["sequence_number"] == sequence
+                    assert payload["response"]["object"] == "response"
+                    assert payload["response"]["status"] == "in_progress"
+                    assert payload["response"]["model"] == MODEL
+                    assert payload["response"]["id"].startswith("resp_")
+                    assert payload["response"]["output"] == []
+
+                queue.finish(blocker)
+                await asyncio.wait_for(consumer, timeout=5.0)
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await consumer
+
+            assert not errors, errors
+            first_upstream = next(
+                index
+                for index, chunk in enumerate(chunks)
+                if b'"content": "hi"' in chunk or b"data: [DONE]" in chunk
+            )
+            assert all(
+                b"event: response.in_progress" not in chunk
+                for chunk in chunks[first_upstream:]
+            ), chunks[first_upstream:]
+        finally:
+            queue.finish(blocker)
+    assert queue.active_count == 0
+    assert queue.waiting_count == 0
 
 
 async def test_slow_upstream_delivers_each_event_before_the_next_is_produced():

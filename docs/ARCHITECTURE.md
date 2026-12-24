@@ -279,6 +279,8 @@ and emits a normal `queue` event (position and reason) plus an event-shaped
 keepalive at the same heartbeat interval; keepalives continue after the slot is
 granted until the first real upstream line, then the real stream is relayed
 (`app/gateway/routing.py`, `app/gateway/streaming.py`, `app/proxy/queue.py`).
+This early-open path covers the `/v1/*` streaming routes; Ollama
+`/api/chat`/`/api/generate` streaming still blocks until a slot is granted.
 The comment heartbeat remains for intermediaries. Each stream's completion log
 line records `end_reason` and `keepalives_emitted`.
 
