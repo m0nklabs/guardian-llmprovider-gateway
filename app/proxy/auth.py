@@ -48,10 +48,10 @@ _API_KEY_PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 def _derive_api_key_prefix(name: str | None) -> str:
     """The application prefix implied by a key's name, or ``""`` when it has none.
 
-    A key name names the caller, not the host: ``a33-agent33`` belongs to the
-    application ``a33``, and ``flip-main`` to ``flip``. Taking the leading
-    segment means the operator's own naming keeps producing ``flip_`` keys while
-    every other caller gets its own prefix without having to pass a flag.
+    A key name IS the application name, so the prefix is its full normalised
+    slug: ``my-app`` becomes ``my-app_`` and ``open-webui`` becomes
+    ``open-webui_``. No caller has to pass an explicit prefix when the
+    application name contains hyphens.
 
     Returning an empty string is deliberate: refusing loudly is the caller's
     job, not falling back to a host-wide default that would make someone else's
@@ -62,8 +62,7 @@ def _derive_api_key_prefix(name: str | None) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
     if not slug:
         return ""
-    head = slug.split("-", 1)[0]
-    return head if _API_KEY_PREFIX_PATTERN.match(head) else ""
+    return slug if _API_KEY_PREFIX_PATTERN.match(slug) else ""
 
 
 def _normalize_api_key_prefix(prefix: str | None, name: str | None = None) -> str:
@@ -80,7 +79,7 @@ def _normalize_api_key_prefix(prefix: str | None, name: str | None = None) -> st
     if not normalized:
         raise ValueError(
             "an API key prefix is required: pass one explicitly, or use a name "
-            "whose leading segment identifies the application (e.g. 'a33-agent33')"
+            "whose normalised slug identifies the application (e.g. 'my-app')"
         )
     return f"{normalized}_"
 

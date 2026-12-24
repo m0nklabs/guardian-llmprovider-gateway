@@ -29,16 +29,17 @@ not a new gateway-wide authorization design.
 `scripts/generate_key.py` writes `allowed_models` at the top level of the key
 entry, where the gateway reads it. Pass it explicitly, or include an
 `allowed_models` field in the metadata JSON object and the generator lifts it
-out; every other metadata field stays under `metadata`.
+out; every other metadata field stays under `metadata`. The key prefix defaults
+to the full normalised name (`my-app` becomes `my-app_`), so `--prefix` is only
+needed to override it.
 
 ```bash
-./venv/bin/python scripts/generate_key.py my-app --prefix my-app \
+./venv/bin/python scripts/generate_key.py my-app \
   --allowed-models openrouter/z-ai/glm-5.3-flash
 
 # Same result, lifting allowed_models out of the metadata object:
 ./venv/bin/python scripts/generate_key.py my-app \
-  '{"allowed_models": ["openrouter/z-ai/glm-5.3-flash"], "note": "demo"}' \
-  --prefix my-app
+  '{"allowed_models": ["openrouter/z-ai/glm-5.3-flash"], "note": "demo"}'
 ```
 
 The list is validated (non-empty strings, trimmed, duplicates removed). A

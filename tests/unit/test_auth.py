@@ -94,15 +94,16 @@ class TestSaveApiKeys:
 
 class TestGenerateApiKey:
     def test_key_has_prefix(self, api_keys_file: Path):
-        """The prefix names the caller, not the host (guardian#231).
+        """The prefix is the caller's full application name.
 
         This used to assert ``flip_``: the default named the operator, so every
         application's key was indistinguishable from the principal's by prefix.
+        It is now the full normalised name (operator decision 2026-12-24).
         """
         auth, orig = _load_auth_with_path(api_keys_file)
         try:
             key = auth.generate_api_key("new-client")
-            assert key.startswith("new_")
+            assert key.startswith("new-client_")
             assert not key.startswith("flip_")
         finally:
             _restore_auth_path(auth, orig)
@@ -111,17 +112,17 @@ class TestGenerateApiKey:
         auth, orig = _load_auth_with_path(api_keys_file)
         try:
             key = auth.generate_api_key("new-client")
-            # new_ (4 chars, derived from the name) + 32 hex chars = 36
-            assert len(key) == len("new_") + 32
+            # new-client_ (11 chars, the full normalised name) + 32 hex chars = 43
+            assert len(key) == len("new-client_") + 32
         finally:
             _restore_auth_path(auth, orig)
 
-    def test_the_operator_prefix_is_still_reachable_by_name(self, api_keys_file: Path):
-        """A ``flip-*`` name keeps producing ``flip_*``: no regression for the owner."""
+    def test_the_operator_name_is_used_verbatim_as_the_prefix(self, api_keys_file: Path):
+        """A ``flip-*`` name produces ``flip-*_``, not a truncated ``flip_``."""
         auth, orig = _load_auth_with_path(api_keys_file)
         try:
             key = auth.generate_api_key("flip-main")
-            assert key.startswith("flip_")
+            assert key.startswith("flip-main_")
         finally:
             _restore_auth_path(auth, orig)
 

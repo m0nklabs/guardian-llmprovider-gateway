@@ -71,17 +71,17 @@ def save_keys(keys):
 def derive_prefix(name):
     """The application prefix implied by a key's name, or "" when it has none.
 
-    ``a33-agent33`` belongs to ``a33`` and ``flip-main`` to ``flip``, so the
-    host owner's own naming keeps producing ``flip_`` keys while any other
-    caller gets its own prefix without passing a flag.
+    The name IS the application name, so the prefix is its full normalised
+    slug: ``my-app`` becomes ``my-app_`` and ``open-webui`` becomes
+    ``open-webui_``. No caller has to pass ``--prefix`` when the application
+    name contains hyphens.
     """
     if not name:
         return ""
     slug = re.sub(r"[^a-z0-9]+", "-", str(name).strip().lower()).strip("-")
     if not slug:
         return ""
-    head = slug.split("-", 1)[0]
-    return head if re.match(r"^[a-z0-9][a-z0-9-]*$", head) else ""
+    return slug if re.match(r"^[a-z0-9][a-z0-9-]*$", slug) else ""
 
 def normalize_prefix(prefix, name=None):
     """Explicit prefix wins; otherwise derive it from the key's name.
@@ -95,7 +95,7 @@ def normalize_prefix(prefix, name=None):
     if not normalized:
         raise SystemExit(
             "Error: a key prefix is required — pass --prefix, or use a name whose "
-            "leading segment identifies the application (e.g. 'a33-agent33')"
+            "normalised slug identifies the application (e.g. 'my-app')"
         )
     return f"{normalized}_"
 
@@ -289,7 +289,10 @@ def build_parser():
     parser.add_argument(
         "--prefix",
         default=None,
-        help="Key prefix without trailing underscore (default: derived from the name)",
+        help=(
+            "Key prefix without trailing underscore (default: the full normalised "
+            "name)"
+        ),
     )
     parser.add_argument(
         "--allowed-models",
