@@ -190,7 +190,10 @@ class LitellmOperations:
                           start_time=datetime.now(timezone.utc), litellm_call_id=str(uuid4()), function_id=str(uuid4()))
         bridge = ResponsesToCompletionBridgeHandler()
         transform = bridge.transformation_handler
-        parameters = {key: kwargs[key] for key in ("api_base", "api_key", "timeout", "num_retries", "max_retries", "fallbacks") if key in kwargs}
+        # `drop_params` must travel in litellm_params: transform_request merges
+        # them into the aresponses request, where LiteLLM reads it to drop
+        # provider-rejected sampling parameters instead of raising (#257).
+        parameters = {key: kwargs[key] for key in ("api_base", "api_key", "timeout", "num_retries", "max_retries", "fallbacks", "drop_params") if key in kwargs}
         options = {key: value for key, value in kwargs.items() if key not in parameters and key not in ("model", "messages", "client")}
         request = transform.transform_request(model=model, messages=messages, optional_params=options,
                     litellm_params=parameters, headers={}, litellm_logging_obj=logging, client=self._handler)

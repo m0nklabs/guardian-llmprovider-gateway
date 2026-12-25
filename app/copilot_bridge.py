@@ -246,13 +246,19 @@ def create_app(settings: Settings | None = None, client: httpx.AsyncClient | Non
             cache_key = kwargs["prompt_cache_key"]
             if protocol == "messages" or not isinstance(cache_key, str) or not cache_key or len(cache_key) > 512:
                 raise HTTPException(400, "prompt_cache_key requires an OpenAI protocol and a nonempty string of at most 512 characters")
+        # Responses-protocol GPT reasoning routes otherwise fail the whole
+        # request when LiteLLM's map_openai_params rejects a non-1 temperature
+        # or top_p while reasoning is active. Ask LiteLLM to drop those known
+        # unsupported sampling params on the Responses wire only; chat and
+        # messages routes keep the strict named-parameter 400 (#257).
+        wire_options = {"drop_params": True} if protocol == "responses" else {}
         request_keys = frozenset(kwargs)
         try:
             result = await await_inference(request, completion(
                 model=prefix + model["upstream_id"],
                 api_base=settings.upstream_url if protocol != "messages" else settings.upstream_url.removesuffix("/v1"),
                 api_key=settings.upstream_key, timeout=settings.timeout_seconds,
-                num_retries=0, max_retries=0, **kwargs,
+                num_retries=0, max_retries=0, **wire_options, **kwargs,
             ), cleanup_seconds=settings.stream_cleanup_seconds)
         except ClientDisconnected:
             return JSONResponse({"error": {"code": "client_disconnected", "message": "Client disconnected"}}, status_code=499)
