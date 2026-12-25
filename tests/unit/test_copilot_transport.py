@@ -1,6 +1,8 @@
 """Actual HTTP resource cleanup without importing LiteLLM or calling a provider."""
 import asyncio
+import sys
 import time
+import types
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Callable
@@ -61,6 +63,107 @@ def operations(cleanup_seconds=CLEANUP_SECONDS):
     result._state = ContextVar("copilot_transport_test_state", default=None)
     result._cleanup_seconds = cleanup_seconds
     return result
+
+
+def _fake_module(name, **attributes):
+    module = types.ModuleType(name)
+    module.__path__ = []
+    for key, value in attributes.items():
+        setattr(module, key, value)
+    return module
+
+
+@pytest.fixture
+def fake_litellm(monkeypatch):
+    """Minimal LiteLLM stand-in for the Responses bridge request shape.
+
+    The real classes live in the separate bridge venv; the contract tested here
+    is that a litellm_params entry is merged into the aresponses request, as
+    LiteLLM 1.103.2's transform_request does.
+    """
+    recorded = {}
+
+    class Transform:
+        def transform_request(self, *, model, messages, optional_params, litellm_params,
+                              headers, litellm_logging_obj, client):
+            recorded["optional_params"] = optional_params
+            recorded["litellm_params"] = litellm_params
+            return {"model": "openai/" + model, "input": messages, **litellm_params}
+
+        def transform_response(self, **kwargs):
+            return SimpleNamespace(model_dump=lambda **_: {"model": kwargs["model"]})
+
+    class Handler:
+        def __init__(self):
+            self.transformation_handler = Transform()
+
+    class Logging:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class CustomStreamWrapper:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class ModelResponse:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    modules = {
+        "litellm": _fake_module("litellm"),
+        "litellm.completion_extras": _fake_module("litellm.completion_extras"),
+        "litellm.completion_extras.litellm_responses_transformation": _fake_module(
+            "litellm.completion_extras.litellm_responses_transformation"),
+        "litellm.completion_extras.litellm_responses_transformation.handler": _fake_module(
+            "litellm.completion_extras.litellm_responses_transformation.handler",
+            ResponsesToCompletionBridgeHandler=Handler),
+        "litellm.litellm_core_utils": _fake_module("litellm.litellm_core_utils"),
+        "litellm.litellm_core_utils.litellm_logging": _fake_module(
+            "litellm.litellm_core_utils.litellm_logging", Logging=Logging),
+        "litellm.litellm_core_utils.streaming_handler": _fake_module(
+            "litellm.litellm_core_utils.streaming_handler", CustomStreamWrapper=CustomStreamWrapper),
+        "litellm.types": _fake_module("litellm.types"),
+        "litellm.types.utils": _fake_module("litellm.types.utils", ModelResponse=ModelResponse),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return recorded
+
+
+def responses_operations(fake_litellm):
+    ops = operations()
+    ops._handler = object()
+
+    async def aresponses(**kwargs):
+        fake_litellm["aresponses"] = kwargs
+        return SimpleNamespace()
+
+    ops._litellm.aresponses = aresponses
+    return ops
+
+
+@pytest.mark.asyncio
+async def test_drop_params_travels_from_completion_to_aresponses(fake_litellm):
+    ops = responses_operations(fake_litellm)
+    result = await ops.completion(model="openai/responses/gpt-6.1-sol",
+                                  messages=[{"role": "user", "content": "hi"}],
+                                  temperature=0, drop_params=True)
+    # The client's sampling value stays untouched for LiteLLM to drop.
+    assert fake_litellm["optional_params"]["temperature"] == 0
+    assert "drop_params" not in fake_litellm["optional_params"]
+    assert fake_litellm["litellm_params"]["drop_params"] is True
+    assert fake_litellm["aresponses"]["drop_params"] is True
+    assert result.model_dump() == {"model": "gpt-6.1-sol"}
+
+
+@pytest.mark.asyncio
+async def test_drop_params_is_not_injected_when_not_requested(fake_litellm):
+    ops = responses_operations(fake_litellm)
+    await ops.completion(model="openai/responses/gpt-6.1-sol",
+                         messages=[{"role": "user", "content": "hi"}],
+                         temperature=0)
+    assert "drop_params" not in fake_litellm["litellm_params"]
+    assert "drop_params" not in fake_litellm["aresponses"]
 
 
 def pending_cleanup():

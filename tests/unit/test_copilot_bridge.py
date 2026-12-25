@@ -167,10 +167,10 @@ class UnsupportedParamsError(Exception):
         self.status_code = status_code
 
 
-def mounted_app(completion, endpoints=None):
+def mounted_app(completion, endpoints=None, **entry_kwargs):
     upstream = httpx.AsyncClient()
     app = create_app(SETTINGS, upstream, completion, AsyncMock())
-    model = normalize_model(entry(endpoints=endpoints))
+    model = normalize_model(entry(endpoints=endpoints, **entry_kwargs))
     app.state.catalog.models = {model["id"]: model}
     app.state.catalog.last_success = time.time()
     app.state.catalog._last_success_monotonic = time.monotonic()
@@ -179,6 +179,61 @@ def mounted_app(completion, endpoints=None):
 
 def chat_body(**extra):
     return {"model": "anthropic/new-opus", "messages": [{"role": "user", "content": "Hi"}], **extra}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_responses_route_asks_litellm_to_drop_unsupported_sampling_params(stream):
+    class Stream:
+        def __aiter__(self):
+            return self.generate()
+        async def generate(self):
+            yield Reply(choices=[])
+        async def aclose(self):
+            pass
+    completion = AsyncMock(return_value=Stream() if stream else Reply())
+    app, upstream = mounted_app(completion, endpoints=["/responses"], name="gpt-6.1-sol", vendor="OpenAI")
+    try:
+        model = app.state.catalog.models["openai/gpt-6.1-sol"]
+        assert model["protocol"] == "responses"
+        body = {"model": model["id"], "messages": [{"role": "user", "content": "hi"}], "temperature": 0}
+        if stream:
+            body["stream"] = True
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=body,
+                                  headers={"Authorization": "Bearer client-secret"})
+        assert r.status_code == 200
+        assert r.text.endswith("data: [DONE]\n\n") if stream else r.json() == {"model": "upstream-model", "choices": []}
+    finally:
+        await upstream.aclose()
+    kwargs = completion.call_args.kwargs
+    assert kwargs["drop_params"] is True
+    # The bridge hands the client value to LiteLLM; LiteLLM drops it if rejected.
+    assert kwargs["temperature"] == 0
+    assert kwargs["model"] == "openai/responses/gpt-6.1-sol"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoints,vendor,prefix", [
+    (["/chat/completions"], "OpenAI", "openai/"),
+    (["/v1/messages"], "Anthropic", "anthropic/"),
+])
+async def test_non_responses_routes_do_not_request_drop_params(endpoints, vendor, prefix):
+    completion = AsyncMock(return_value=Reply())
+    app, upstream = mounted_app(completion, endpoints=endpoints, name="gpt-6.1-sol", vendor=vendor)
+    try:
+        model = next(iter(app.state.catalog.models.values()))
+        assert model["protocol"] != "responses"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://bridge") as client:
+            r = await client.post("/v1/chat/completions", json=chat_body(model=model["id"], temperature=0),
+                                  headers={"Authorization": "Bearer client-secret"})
+        assert r.status_code == 200
+    finally:
+        await upstream.aclose()
+    kwargs = completion.call_args.kwargs
+    assert "drop_params" not in kwargs
+    assert kwargs["temperature"] == 0
+    assert kwargs["model"] == prefix + "gpt-6.1-sol"
 
 
 @pytest.mark.asyncio
