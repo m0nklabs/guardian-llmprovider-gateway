@@ -130,8 +130,8 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   engineering quality, debugging and measured innovation, not feature closure
   alone. Schedule identity/cadence live in `docs/GUARDIAN_LOOP_HANDOFF.md`;
   never change operator-owned timing implicitly. Scope: this repo plus
-  `caretaker-llamacpp`. At most one new issue implementation and one deliberate
-  gated merge per run. Never approve PRs, push to `main` or force-push. Deploy
+  `caretaker-llamacpp`. At most two new issue implementations per run; there is
+  no per-run merge limit. Never approve PRs, push to `main` or force-push. Deploy
   only through the reviewed self-deploy procedure (`scripts/self_deploy.py`);
   it hands the restart to a detached unit and never runs it in the turn. Any
   other restart stays in the operator batch.
@@ -158,8 +158,8 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   Refresh the base and rerun checks at merge time; a changed head needs fresh
   review. Authentication, secrets, migrations, deployment outside the reviewed
   self-deploy path and dependency majors remain human-gated. Never auto-approve.
-  See `docs/GUARDIAN_LOOP.md` for the
-  single-merge procedure and pinned-head squash guard.
+  See `docs/GUARDIAN_LOOP.md` for the merge procedure and pinned-head squash
+  guard.
 - Treat review findings as hypotheses. Verify before accepting or rejecting;
   use independent evidence for uncertain or high-impact conclusions. Preserve
   `if`/`elif` routing chains and pin changed public contracts with tests.

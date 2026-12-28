@@ -48,8 +48,9 @@ The prompt must stand on its own for safety while pointing to the procedure:
   traffic logging, Caretaker resource/service management/control, cross-platform
   quality, reproducible debugging and measured innovation.
 - Preflight, existing PR remediation and high-risk issues precede new feature work;
-  one new implementation and one deliberate merge maximum per run. Dependencies
-  must be satisfied by evidence, not only merged. Bounded isolated experiments.
+  at most two new issue implementations per run (operator decision, 2026-12-04)
+  and no per-run merge limit (operator decision, 2026-12-28). Dependencies must
+  be satisfied by evidence, not only merged. Bounded isolated experiments.
 - Current-head completed independent review, all findings handled, passing checks,
   account **2-hour** waiting anchor, latest-activity/base/check revalidation and
   pinned-head squash. Closing comment normal, not a prerequisite. Authentication,

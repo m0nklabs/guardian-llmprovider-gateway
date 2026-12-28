@@ -75,8 +75,8 @@ Each run starts fresh; unused budget does not accumulate:
 - Remediate open PR findings in coherent tested batches within the run budget.
 - At most **two new issue implementations** across the two repositories (operator
   decision 2026-12-04).
-- At most **two deliberate PR merges** per run (operator decision 2026-12-15; was
-  one), each with its own gate walk and anchor, never a merge sweep.
+- No per-run merge limit (operator decision 2026-12-28); each merge still gets
+  its own gate walk and anchor, never a merge sweep.
 - At most **30 minutes of exploratory debugging/evaluation**; if more is needed,
   record the evidence and next scoped step. No speculative refactor/dependency churn.
 - No mandatory code output: a reproduced defect, rejected hypothesis, measured
@@ -215,7 +215,7 @@ Post one factual run report on [tracking issue #30](https://github.com/m0nklabs/
 ```markdown
 ## Run <YYYY-MM-DD HH:MM> UTC
 - window / owner / both repository SHAs / preserved dirty paths:
-- PR remediation / one merge or none / current-head review and CI evidence:
+- PR remediation / merges or none / current-head review and CI evidence:
 - waiting anchor / eligibility / latest activity and base revalidation:
 - issue and roadmap row / dependency evidence / implemented-tested-deployed status:
 - debugging: reproduction, cause evidence, regression result (or not applicable):
