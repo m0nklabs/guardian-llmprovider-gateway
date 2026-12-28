@@ -21,6 +21,7 @@ checkout), starts the app, or writes outside ``tmp_path``.
 
 from __future__ import annotations
 
+import ast
 import http.server
 import importlib.util
 import os
@@ -480,12 +481,43 @@ def test_backend_contact_findings_accepts_a_healthy_boot():
 
 def test_backend_contact_findings_catches_the_real_incident():
     findings = smoke.backend_contact_findings(INCIDENT_LOG)
-    assert len(findings) == 7
+    # 7 before #150 dropped the "Entering Maintenance Mode" marker; the
+    # announcement line stays in the fixture and no longer counts as contact.
+    assert len(findings) == 6
     assert "Switching from __MISMATCH__" in findings[0]
     assert any("llama-server stopped" in line for line in findings)
     assert any("ComfyUI released GPU memory" in line for line in findings)
     assert any("Stopping service: caramba-backend" in line for line in findings)
     assert any("systemctl" in line for line in findings)
+    assert not any("Maintenance Mode" in line for line in findings)
+
+
+#: #150: the scheduler announces the idle window on every weekday morning,
+#: even when the throwaway copy's ``services_to_stop`` is empty.  These two
+#: lines are announcements, not contact, and must never fail the guard.
+MAINTENANCE_ANNOUNCEMENT_LOG = """\
+INFO:Scheduler:Entering Maintenance Mode (Idle Window)
+INFO:Scheduler:Exiting Maintenance Mode
+"""
+
+
+def test_backend_contact_findings_accepts_maintenance_announcements():
+    assert smoke.backend_contact_findings(MAINTENANCE_ANNOUNCEMENT_LOG) == []
+    for marker in ("Entering Maintenance Mode", "Exiting Maintenance Mode"):
+        assert marker not in smoke.BACKEND_CONTACT_MARKERS
+
+
+def test_backend_contact_findings_still_flags_a_stopped_unit():
+    """Dropping the announcements must not blind the guard to a real stop."""
+    line = "INFO:Scheduler:Stopping service: caramba-backend"
+    assert smoke.backend_contact_findings(f"{line}\n") == [line]
+
+
+def test_report_backend_contact_passes_on_maintenance_announcements(tmp_path, capsys):
+    log = tmp_path / "child.log"
+    log.write_text(MAINTENANCE_ANNOUNCEMENT_LOG)
+    assert smoke._report_backend_contact(log) == 0
+    assert "[PASS] no-backend-contact" in capsys.readouterr().out
 
 
 def test_backend_contact_findings_dedupes_and_keeps_log_order():
@@ -523,6 +555,69 @@ def test_report_backend_contact_handles_a_missing_log(tmp_path, capsys):
     """A launch that never created a log is not a passing proof, but not a crash."""
     assert smoke._report_backend_contact(tmp_path / "absent.log") == 0
     assert "[PASS] no-backend-contact" in capsys.readouterr().out
+
+
+# ── The marker list is pinned against the scheduler source (#150) ──────
+
+SCHEDULER_SOURCE = REPO / "app" / "scheduler" / "manager.py"
+
+
+def _scheduler_window_announcements(source: str) -> list[str]:
+    """Return the literal ``logger.info`` strings the window transitions emit.
+
+    Parsed from the AST so reformatting or moving a ``logger.info`` call does
+    not break this pin; the function names are the contract for where the
+    announcements live.
+    """
+    tree = ast.parse(source)
+    announcements: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name not in ("enter_maintenance_mode", "exit_maintenance_mode"):
+            continue
+        for child in ast.walk(node):
+            if not (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "info"
+            ):
+                continue
+            for arg in child.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    announcements.append(arg.value)
+    return announcements
+
+
+def test_marker_list_never_matches_scheduler_window_announcements():
+    """#150: announcements are not markers; the action markers remain.
+
+    If someone re-adds a marker whose only source is an announcement, this test
+    names both the announcement and the marker(s) it would falsely match.
+    """
+    announcements = _scheduler_window_announcements(
+        SCHEDULER_SOURCE.read_text(encoding="utf-8")
+    )
+    assert any("Entering Maintenance Mode" in a for a in announcements)
+    assert any("Exiting Maintenance Mode" in a for a in announcements)
+
+    for announcement in announcements:
+        line = f"INFO:Scheduler:{announcement}"
+        matches = [m for m in smoke.BACKEND_CONTACT_MARKERS if m in line]
+        assert not matches, (
+            f"scheduler announcement {announcement!r} would trip the "
+            f"no-backend-contact guard through marker(s) {matches}"
+        )
+    assert "Entering Maintenance Mode" not in smoke.BACKEND_CONTACT_MARKERS
+    assert "Exiting Maintenance Mode" not in smoke.BACKEND_CONTACT_MARKERS
+
+    for marker in (
+        "Stopping service:",
+        "Starting service:",
+        "Successfully stopped",
+        "Successfully started",
+    ):
+        assert marker in smoke.BACKEND_CONTACT_MARKERS
 
 
 # ── The idle-window stop list ──────────────────────────────────────────

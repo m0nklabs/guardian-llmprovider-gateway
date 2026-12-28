@@ -9,9 +9,9 @@ all:
   string;
 * with the authority on, a name that has no unit file — or one an administrator
   masked — is skipped instead of firing a doomed privileged command;
-* the window announcements keep their shape, and the new skip/refusal lines
-  never collide with ``scripts/smoke_boot.py``'s backend-contact markers
-  (issue #150), so this change cannot add a false positive of its own.
+* the window announcements keep their shape, and no line the no-action paths
+  emit — announcements, refusals or skips — collides with
+  ``scripts/smoke_boot.py``'s backend-contact markers (issue #150).
 
 Nothing here spawns a process: ``subprocess.run``/``Popen``/``check_output``/
 ``check_call``/``call`` are replaced by a tripwire that raises, and the
@@ -764,10 +764,14 @@ async def test_the_repository_config_reaches_no_privileged_path(monkeypatch, cap
     assert "Exiting Maintenance Mode" in caplog.text
 
 
-async def test_new_scheduler_lines_never_look_like_backend_contact(
+async def test_no_action_scheduler_lines_never_look_like_backend_contact(
     monkeypatch, tmp_path, caplog
 ):
-    """A refusal or a skip must never match smoke_boot's contact markers (#150)."""
+    """Announcements, refusals and skips must never match the contact markers.
+
+    #150: the maintenance-mode announcements used to match; the marker list now
+    holds only action markers, and every line this path emits is checked.
+    """
     config = write_config(
         tmp_path,
         base_document(
@@ -788,10 +792,11 @@ async def test_new_scheduler_lines_never_look_like_backend_contact(
 
     assert recorder.calls == []
     assert caplog.records, "the test needs some log output to be meaningful"
+    # The announcements are part of the checked output, not skipped any more.
+    assert "Entering Maintenance Mode (Idle Window)" in caplog.text
+    assert "Exiting Maintenance Mode" in caplog.text
     for record in caplog.records:
         message = record.getMessage()
-        if "Maintenance Mode" in message:  # the announcements are #150's subject
-            continue
         collisions = [m for m in smoke.BACKEND_CONTACT_MARKERS if m in message]
         assert not collisions, (
             f"a no-action scheduler line would trip smoke_boot's guard: "

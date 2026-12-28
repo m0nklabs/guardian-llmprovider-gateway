@@ -28,9 +28,9 @@ Applied in this order:
    so both degrade to ``not-found`` (a skip) rather than to a doomed privileged
    command.
 3. The window announcements keep their exact shape.  ``scripts/smoke_boot.py``
-   treats them as backend-contact markers (issue #150); the skip and refusal
-   lines added here deliberately avoid every marker on that list, so this
-   change cannot add a false positive of its own.
+   does not treat them as backend-contact markers (issue #150); the skip and
+   refusal lines added here deliberately avoid every marker on that list, so
+   this change cannot add a false positive of its own.
 """
 
 import asyncio
