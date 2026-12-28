@@ -1419,6 +1419,34 @@ async def test_wake_timeout_retry_refused_with_status_keeps_original_start_timeo
     mgr.mark_loaded_by_caretaker.assert_not_called()
 
 
+async def test_wake_timeout_retry_refused_with_non_409_status_propagates_truthfully():
+    """Only caretaker's 409 lifecycle_busy refusal is folded into the timeout.
+
+    Any other status-bearing refusal on the retry (e.g. a 5xx daemon error) is
+    a real answer and must propagate truthfully through the CaretakerUnavailable
+    mapping, not be masked as a start timeout (guardian#226).
+    """
+    original = CaretakerStartTimedOut("m", "strata_wake_timeout", "origin detail")
+    refused = CaretakerUnavailable(
+        "http://caretaker.test:11441", status_code=500
+    )
+    client = _StubClient()
+    client.ensure = AsyncMock(side_effect=[original, refused])
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    error = excinfo.value
+    assert not isinstance(error, crt.ModelStartTimeout)
+    assert not isinstance(error, crt.ModelActivationTimeout)
+    assert "start timed out" not in str(error)
+    assert "status 500" in str(error)
+    assert client.ensure.await_count == 2
+    mgr.mark_loaded_by_caretaker.assert_not_called()
+
+
 async def test_wake_timeout_retry_real_load_failure_surfaces_as_load_failure():
     """A real load failure on the retry is truthful and keeps crash telemetry.
 

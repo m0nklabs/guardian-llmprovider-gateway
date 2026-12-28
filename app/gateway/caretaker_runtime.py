@@ -1070,6 +1070,14 @@ async def _swap_engine(
     caller runs :func:`_complete_remote` on the returned result), so identity and
     vision validation are not duplicated here.
 
+    A wake timeout on the retried ensure (``CaretakerStartTimedOut``) is NOT
+    wrapped into :class:`EngineSwapError`: it propagates to
+    :func:`ensure_backend`'s single activation-level wake-timeout retry, which
+    runs a PLAIN ensure (never a second release/swap) while the shared retry
+    counter has room.  The generation/finally bookkeeping is unchanged, so a
+    concurrent waiter's conflict observed before this attempt still reads as
+    stale.
+
     The retried ensure is a COLD start (the engine was just released), so it is
     measured against the ACTIVATION deadline (``caretaker.
     activation_deadline_seconds``, #192) and not against the 5 s control timeout:
@@ -1108,6 +1116,11 @@ async def _swap_engine(
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
+            except CaretakerStartTimedOut:
+                # Retryable at the activation level (#226): let it reach
+                # ensure_backend's single wake-timeout retry instead of
+                # wrapping it as a failed swap.
+                raise
             except (CaretakerError, ModelLoadError) as exc:
                 logger.error(
                     "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
@@ -1184,6 +1197,10 @@ async def _swap_engine(
                     enable_vision=enable_vision,
                     context_hint=context_hint,
                 )
+            except CaretakerStartTimedOut:
+                # Same as the joined branch: a wake timeout is retried once by
+                # the activation path as a plain ensure, not a failed swap.
+                raise
             except (CaretakerError, ModelLoadError) as exc:
                 logger.error(
                     "ENGINE_SWAP_FAILED engine=%s released=%s started=%s "
@@ -1329,8 +1346,10 @@ async def ensure_backend(
     deadline; a success continues as a normal remote activation, and a second
     timeout (or no remaining budget) raises :class:`ModelStartTimeout` — never
     "failed to load model".  A retry refused by a live daemon (status-bearing
-    ``CaretakerUnavailable`` such as ``409 lifecycle_busy``) re-reports the
-    original start timeout instead of a generic status failure.
+    ``CaretakerUnavailable``) re-reports the original start timeout only for
+    caretaker's ``409 lifecycle_busy`` concurrency refusal; other statuses
+    propagate truthfully.  A swap's post-release cold ensure is covered by the
+    same single retry (as a plain ensure, never a second swap).
     """
     if engine is None:
         engine = _activation_engine(model)
@@ -1438,59 +1457,78 @@ async def ensure_backend(
         room the ensure is retried exactly once.  Caretaker stops the unready
         start before answering its wake timeout, so the retry is a fresh
         activation; a second wake timeout, or no remaining budget, re-raises
-        the typed timeout for the outer mapping.  A retry refused by a live
-        daemon (status-bearing ``CaretakerUnavailable``, e.g. ``409
-        lifecycle_busy`` while a concurrent lifecycle operation holds the
-        lock) re-raises the ORIGINAL wake timeout, so the client still gets a
-        start timeout rather than a generic status failure.  The retry window
-        is only what remains of the activation deadline after caretaker's wake
-        timeout (deployed: 180 s deadline vs ``CARETAKER_STRATA_WAKE_TIMEOUT=170``
-        → ~10 s; caretaker's 120 s default → ~60 s), and it is empty when the
-        deadline is already spent.  Aligning the two budgets is an
-        operator/caretaker policy decision, not changed here (#226).
+        the typed timeout for the outer mapping.  The single retry also covers
+        a wake timeout from :func:`_swap_engine`'s post-release cold ensure
+        (shared ``wake_timeout_retries_left`` counter, so at most one wake
+        retry per activation); a retry after a swap is a PLAIN ensure, never a
+        second release/swap.  A retry refused with caretaker's ``409
+        lifecycle_busy`` concurrency refusal re-raises the ORIGINAL wake
+        timeout, so the client still gets a start timeout; any other status
+        propagates truthfully rather than being masked as a timeout.  The
+        retry window is only what remains of the activation deadline after
+        caretaker's wake timeout (deployed: 180 s deadline vs
+        ``CARETAKER_STRATA_WAKE_TIMEOUT=170`` → ~10 s; caretaker's 120 s default
+        → ~60 s), and it is empty when the deadline is already spent.
+        Aligning the two budgets is an operator/caretaker policy decision, not
+        changed here (#226).
         """
         nonlocal wake_timeout_retries_left
         # The wake timeout that opened the single retry window: if the retry
-        # is refused by a LIVE daemon (a status-bearing CaretakerUnavailable —
-        # e.g. caretaker's 409 lifecycle_busy from a concurrent ensure holding
-        # the lifecycle lock), re-raise this original timeout below so the
-        # client keeps the typed start-timeout diagnosis (#226).
+        # is refused with caretaker's 409 lifecycle_busy concurrency refusal,
+        # re-raise this original timeout below so the client keeps the typed
+        # start-timeout diagnosis (#226).  Any other status is truthful and
+        # propagates instead of being masked as a timeout.
         retried_from_wake_timeout: CaretakerStartTimedOut | None = None
+        # Once a conflict has triggered the swap, a later wake-timeout retry
+        # must be a PLAIN ensure: re-running _swap_engine would issue a second
+        # destructive release for a request that already released the engine.
+        swapped = False
         while True:
             try:
-                return await _ensure_with_retry(
-                    model,
-                    engine=engine,
-                    engine_is_explicit=engine_is_explicit,
-                    enable_vision=enable_vision,
-                    context_hint=context_hint,
-                )
-            except CaretakerEngineStartConflict as conflict:
-                # The engine surface's own refusal ("release, then ensure"). This is
-                # the ONLY rejection that may unload the engine: it says the model is
-                # right and the warm profile is the obstacle. Everything else stays
-                # typed.
-                return await _swap_engine(
-                    model,
-                    engine=engine,
-                    conflict=conflict,
-                    observed_generation=swap_observed_generation,
-                    enable_vision=enable_vision,
-                    context_hint=context_hint,
-                    engine_is_explicit=engine_is_explicit,
-                )
+                if swapped:
+                    # A retry after a swap is a plain ensure, never a second
+                    # release: the engine was already released for this request.
+                    return await _ensure_with_retry(
+                        model,
+                        engine=engine,
+                        engine_is_explicit=engine_is_explicit,
+                        enable_vision=enable_vision,
+                        context_hint=context_hint,
+                    )
+                try:
+                    return await _ensure_with_retry(
+                        model,
+                        engine=engine,
+                        engine_is_explicit=engine_is_explicit,
+                        enable_vision=enable_vision,
+                        context_hint=context_hint,
+                    )
+                except CaretakerEngineStartConflict as conflict:
+                    # The engine surface's own refusal ("release, then ensure"). This is
+                    # the ONLY rejection that may unload the engine: it says the model is
+                    # right and the warm profile is the obstacle. Everything else stays
+                    # typed.
+                    swapped = True
+                    return await _swap_engine(
+                        model,
+                        engine=engine,
+                        conflict=conflict,
+                        observed_generation=swap_observed_generation,
+                        enable_vision=enable_vision,
+                        context_hint=context_hint,
+                        engine_is_explicit=engine_is_explicit,
+                    )
             except CaretakerUnavailable as unavailable:
                 if (
                     retried_from_wake_timeout is not None
-                    and unavailable.status_code is not None
+                    and unavailable.status_code == 409
                 ):
                     logger.warning(
                         "ACTIVATION_WAKE_TIMEOUT_RETRY_REFUSED engine=%s model=%s "
-                        "route=%s status=%s — reporting the original start timeout",
+                        "route=%s status=409 — reporting the original start timeout",
                         clean_log_value(_swap_key(engine)),
                         clean_log_value(model),
                         route,
-                        unavailable.status_code,
                     )
                     raise retried_from_wake_timeout from unavailable
                 raise

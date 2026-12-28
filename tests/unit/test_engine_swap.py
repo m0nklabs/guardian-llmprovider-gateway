@@ -446,9 +446,17 @@ async def test_a_release_failure_fails_closed_naming_the_release_stage() -> None
 
 
 async def test_a_failed_retry_fails_closed_naming_the_ensure_stage() -> None:
-    """The release worked, the start did not → typed error naming the retry."""
+    """The release worked, the start failed → typed error naming the retry.
+
+    The second ensure answers a genuine failed start (``strata_start_failed``),
+    not caretaker's wake timeout: a wake timeout is retried once by the
+    activation path (see the wake-timeout swap tests below).
+    """
     fake = _FakeCaretaker(
-        ensure_script=[(503, _conflict_body()), (503, _wake_timeout_body())]
+        ensure_script=[
+            (503, _conflict_body()),
+            (503, {"error": "strata_start_failed", "message": "engine start failed"}),
+        ]
     )
     manager = _wire(fake)
 
@@ -466,6 +474,84 @@ async def test_a_failed_retry_fails_closed_naming_the_ensure_stage() -> None:
         ("POST", "/strata/release", 200),
         ("POST", "/strata/ensure", 503),
     ]
+
+
+async def test_swap_post_release_wake_timeout_retries_once_as_a_plain_ensure() -> None:
+    """A wake timeout on the swap's cold ensure still gets the single retry.
+
+    The release succeeded, the post-release ensure answered caretaker's wake
+    timeout, and the activation deadline still had room: the activation-level
+    retry re-runs a PLAIN ensure (no second release/swap) and the request
+    completes as remote (#226).
+    """
+    fake = _FakeCaretaker(
+        ensure_script=[
+            (503, _conflict_body()),
+            (503, _wake_timeout_body()),
+            (200, _ensure_body(REQUESTED_MODEL)),
+        ]
+    )
+    manager = _wire(fake)
+
+    result = await _activate()
+
+    assert result == "remote"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/release", 200),
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/ensure", 200),
+    ]
+    assert len(fake.release_calls) == 1, "one release, never a second swap"
+    manager.mark_loaded_by_caretaker.assert_called_once()
+
+
+async def test_swap_post_release_wake_timeout_twice_reports_typed_start_timeout() -> None:
+    """The swap's cold ensure wake timeout gets ONE retry; a second is final."""
+    fake = _FakeCaretaker(
+        ensure_script=[
+            (503, _conflict_body()),
+            (503, _wake_timeout_body()),
+            (503, _wake_timeout_body()),
+        ]
+    )
+    manager = _wire(fake)
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await _activate()
+
+    error = excinfo.value
+    assert isinstance(error, ModelLoadError)
+    assert not isinstance(error, crt.EngineSwapError)
+    assert "start timed out" in str(error)
+    assert "failed to load model" not in str(error)
+    assert len(fake.ensure_calls) == 3, "conflict, cold ensure, ONE immediate retry"
+    assert len(fake.release_calls) == 1
+    manager.mark_loaded_by_caretaker.assert_not_called()
+
+
+async def test_swap_post_release_wake_timeout_without_budget_is_not_retried(
+    monkeypatch,
+) -> None:
+    """No remaining activation budget: the swap's wake timeout is not retried."""
+    monkeypatch.setattr(crt, "activation_deadline_seconds", lambda: 10.0)
+    fake = _FakeCaretaker(
+        ensure_script=[
+            (503, _conflict_body()),
+            (503, _wake_timeout_body()),
+        ]
+    )
+    manager = _wire(fake)
+    ticks = iter([1000.0, 1010.0])
+    monkeypatch.setattr(crt, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await _activate()
+
+    assert "start timed out" in str(excinfo.value)
+    assert len(fake.ensure_calls) == 2, "conflict + cold ensure, no retry"
+    assert len(fake.release_calls) == 1
+    manager.mark_loaded_by_caretaker.assert_not_called()
 
 
 async def test_a_second_conflict_on_the_retry_is_not_retried_again() -> None:
