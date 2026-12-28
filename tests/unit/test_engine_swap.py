@@ -361,13 +361,15 @@ async def test_a_server_error_keeps_the_typed_failure_and_releases_nothing() -> 
 
 
 async def test_a_different_503_code_keeps_the_load_failed_mapping() -> None:
-    """``strata_wake_timeout`` on the FIRST ensure is today's 503 path.
+    """A non-conflict 503 that is a real failed load keeps its mapping.
 
-    Pinned as-is: the pre-existing engine-503 mapping is ``ModelLoadError`` with
-    the model named, and this change must not alter it (carrying the daemon's own
-    code through that mapping is a separate, repo-wide decision).
+    Pinned: the pre-existing engine-503 mapping is ``ModelLoadError`` with the
+    model named, and this change must not alter it.  Caretaker's own wake timeout
+    is the one typed 503 exception (see the next test).
     """
-    fake = _FakeCaretaker(ensure_script=[(503, _wake_timeout_body())])
+    fake = _FakeCaretaker(
+        ensure_script=[(503, {"error": "model_load_failed", "message": "start failed"})]
+    )
     _wire(fake)
 
     with pytest.raises(ModelLoadError) as excinfo:
@@ -376,6 +378,31 @@ async def test_a_different_503_code_keeps_the_load_failed_mapping() -> None:
     assert type(excinfo.value) is ModelLoadError  # not an EngineSwapError
     assert REQUESTED_MODEL in str(excinfo.value)
     assert fake.release_calls == []
+
+
+async def test_a_wake_timeout_retries_once_and_is_not_a_start_conflict() -> None:
+    """A caretaker wake timeout is a START TIMEOUT, never a swap trigger.
+
+    The daemon stopped waiting for readiness; that is not a warm-engine start
+    conflict, so no release may run.  The ensure is retried once inside the
+    remaining activation deadline; a second wake timeout surfaces as the typed
+    ``ModelStartTimeout`` (a ``ModelLoadError``), never an ``EngineSwapError``
+    and never "failed to load model".
+    """
+    fake = _FakeCaretaker(
+        ensure_script=[(503, _wake_timeout_body()), (503, _wake_timeout_body())]
+    )
+    _wire(fake)
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await _activate()
+
+    error = excinfo.value
+    assert isinstance(error, ModelLoadError)
+    assert "start timed out" in str(error)
+    assert "failed to load model" not in str(error)
+    assert fake.release_calls == []
+    assert len(fake.ensure_calls) == 2, "the wake timeout, then ONE retry"
 
 
 async def test_the_happy_path_issues_no_release() -> None:

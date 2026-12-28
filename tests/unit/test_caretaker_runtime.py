@@ -7,6 +7,7 @@ their existing crash/503 handling.
 """
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -18,6 +19,7 @@ from app.gateway.caretaker_client import (
     CaretakerInvalidRequest,
     CaretakerModelLoadFailed,
     CaretakerModelNotFound,
+    CaretakerStartTimedOut,
     CaretakerUnavailable,
     CaretakerVramExceeded,
 )
@@ -1305,6 +1307,125 @@ async def test_model_load_failed_without_details_keeps_no_crash():
     with pytest.raises(ModelLoadError) as err:
         await crt.ensure_backend(model="m", local_fallback=AsyncMock())
     assert err.value.crash_record is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["strata_wake_timeout", "model_wake_timeout"],
+)
+def test_map_caretaker_error_start_timed_out_is_a_typed_start_timeout(code: str) -> None:
+    """Caretaker's wake timeout maps to a ModelLoadError subclass that says so.
+
+    The hotpath catches ``ModelLoadError``; the message must read as a START
+    TIMEOUT (also behind routing's ``Auto-reload failed: {e}`` wrapper), never
+    as "failed to load model" (guardian#226).
+    """
+    mapped = crt._map_caretaker_error(
+        CaretakerStartTimedOut("qwen4-35b-a3b", code, "still starting")
+    )
+
+    assert isinstance(mapped, crt.ModelStartTimeout)
+    assert isinstance(mapped, ModelLoadError)
+    assert not isinstance(mapped, crt.ModelActivationTimeout)
+    assert mapped.model == "qwen4-35b-a3b"
+    assert mapped.code == code
+    assert "start timed out" in str(mapped)
+    assert "failed to load model" not in str(mapped)
+    auto_reload_detail = f"Auto-reload failed: {mapped}"
+    assert "start timed out" in auto_reload_detail
+    assert "failed to load model" not in auto_reload_detail
+
+
+async def test_wake_timeout_retries_once_inside_the_deadline_and_returns_remote():
+    """A start slower than caretaker's wake budget may still complete.
+
+    Caretaker's own timeout is a start timeout, not a failed load: while the
+    request's activation deadline has room the ensure is retried ONCE and a
+    completion continues as a normal remote activation.
+    """
+    client = _StubClient()
+    client.ensure = AsyncMock(
+        side_effect=[
+            CaretakerStartTimedOut("m", "strata_wake_timeout", "still starting"),
+            {"ok": True, "loaded_model": "m"},
+        ]
+    )
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    result = await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    assert result == "remote"
+    assert client.ensure.await_count == 2, "exactly ONE retry"
+    mgr.mark_loaded_by_caretaker.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["strata_wake_timeout", "model_wake_timeout"],
+)
+async def test_wake_timeout_twice_raises_the_typed_start_timeout(code: str):
+    """A second wake timeout is reported as a start timeout, never a failed load."""
+    timeout = CaretakerStartTimedOut("m", code, "still starting")
+    client = _StubClient()
+    client.ensure = AsyncMock(side_effect=[timeout, timeout])
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    error = excinfo.value
+    assert isinstance(error, ModelLoadError)
+    assert not isinstance(error, crt.ModelActivationTimeout)
+    assert error.code == code
+    assert "start timed out" in str(error)
+    assert "failed to load model" not in str(error)
+    assert client.ensure.await_count == 2, "the timeout, then exactly ONE retry"
+    mgr.mark_loaded_by_caretaker.assert_not_called()
+
+
+async def test_real_model_load_failure_is_not_retried():
+    """A real failed load refuses immediately and loudly — no retry."""
+    client = _StubClient()
+    client.ensure.side_effect = CaretakerModelLoadFailed(
+        "m", crash_details={"error_message": "llama-server crashed", "exit_code": 137}
+    )
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    assert not isinstance(excinfo.value, crt.ModelStartTimeout)
+    assert "failed to load model" in str(excinfo.value)
+    assert excinfo.value.crash_record is not None
+    assert client.ensure.await_count == 1, "a real load failure is not retried"
+    mgr.mark_loaded_by_caretaker.assert_not_called()
+
+
+async def test_wake_timeout_without_remaining_deadline_budget_is_not_retried(
+    monkeypatch,
+):
+    """No room left in the activation deadline: report the timeout, do not retry."""
+    monkeypatch.setattr(crt, "activation_deadline_seconds", lambda: 10.0)
+    client = _StubClient()
+    client.ensure = AsyncMock(
+        side_effect=CaretakerStartTimedOut("m", "strata_wake_timeout", "still starting")
+    )
+    crt.init(model_manager=_manager(), caretaker_client=client)
+
+    # activation_started = 1000.0 → deadline at 1010.0; the wake timeout is
+    # checked at 1010.0, i.e. exactly no remaining budget.
+    ticks = iter([1000.0, 1010.0])
+    monkeypatch.setattr(crt, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    assert "start timed out" in str(excinfo.value)
+    assert "failed to load model" not in str(excinfo.value)
+    assert client.ensure.await_count == 1, "no retry once the deadline has no room"
 
 
 async def test_invalid_request_maps_to_value_error():

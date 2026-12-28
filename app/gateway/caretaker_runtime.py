@@ -111,6 +111,7 @@ from app.gateway.caretaker_client import (
     CaretakerInvalidRequest,
     CaretakerModelLoadFailed,
     CaretakerModelNotFound,
+    CaretakerStartTimedOut,
     CaretakerUnavailable,
     CaretakerVramExceeded,
     activation_deadline_seconds,
@@ -191,6 +192,34 @@ class ModelActivationTimeout(ModelLoadError):
         self.route = route
         self.deadline_seconds = deadline_seconds
         self.elapsed_seconds = elapsed_seconds
+
+
+class ModelStartTimeout(ModelLoadError):
+    """Caretaker's own wake budget expired before the engine became ready.
+
+    Distinct from :class:`ModelActivationTimeout` (Guardian's activation
+    deadline expired): here the daemon itself stopped waiting and answered with
+    a flat code from :data:`~app.gateway.caretaker_client.WAKE_TIMEOUT_CODES`
+    (``strata_wake_timeout`` / ``model_wake_timeout``).  The start may still be
+    in flight, so the message says the start timed out — never that the model
+    "failed to load" (guardian#226).
+
+    A :class:`ModelLoadError` subclass on purpose: every existing hotpath handler
+    (``except ModelLoadError`` → the ``503`` detail, crash recording) keeps
+    working untouched, while the condition stays distinguishable from a load
+    that actually failed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.code = code
 
 
 # ── engine-swap bookkeeping ──────────────────────────────────────────
@@ -504,13 +533,17 @@ def _map_caretaker_error(exc: CaretakerError) -> Exception:
     ``CaretakerModelNotFound``/``CaretakerVramExceeded``/``CaretakerModelLoadFailed``
     become ``ModelLoadError`` (the daemon's ``crash_details`` — its
     ``CrashRecord.to_dict()`` — become the raised ``crash_record`` so the
-    hotpath crash recording keeps working unchanged); ``CaretakerInvalidRequest``
-    becomes ``ValueError``; anything else fails closed into ``ModelLoadError``.
+    hotpath crash recording keeps working unchanged); ``CaretakerStartTimedOut``
+    becomes :class:`ModelStartTimeout` (a start timeout, never a failed load);
+    ``CaretakerInvalidRequest`` becomes ``ValueError``; anything else fails
+    closed into ``ModelLoadError``.
     """
     if isinstance(exc, CaretakerModelNotFound):
         return ModelLoadError(str(exc))
     if isinstance(exc, CaretakerVramExceeded):
         return ModelLoadError(str(exc))
+    if isinstance(exc, CaretakerStartTimedOut):
+        return ModelStartTimeout(str(exc), model=exc.model, code=exc.code)
     if isinstance(exc, CaretakerModelLoadFailed):
         crash_record = None
         details = exc.crash_details
@@ -1287,6 +1320,13 @@ async def ensure_backend(
     activation: the caller holds its model-switch lock and re-reads the current
     model under it, so a waiter finds nothing to do once the winner stamped the
     loaded model.
+
+    Caretaker's own wake timeout (``strata_wake_timeout`` /
+    ``model_wake_timeout``) is a START TIMEOUT, not a failed load (#226): the
+    daemon stopped waiting and the start may still be in flight.  The ensure is
+    retried ONCE inside the remaining activation deadline; a success continues
+    as a normal remote activation, and a second timeout (or no remaining budget)
+    raises :class:`ModelStartTimeout` — never "failed to load model".
     """
     if engine is None:
         engine = _activation_engine(model)
@@ -1361,37 +1401,6 @@ async def ensure_backend(
     # request is serving or starting.
     swap_observed_generation = _swap_generations.get(_swap_key(engine), 0)
 
-    async def _activate() -> dict:
-        """One activation attempt: the ensure, and the swap a conflict licenses.
-
-        Both halves are inside the deadline because both are the same request
-        waiting for the same engine to become ready — a swap's retried ensure is
-        a COLD start (the engine was just released) and must be covered by the
-        activation budget, not by the control timeout.
-        """
-        try:
-            return await _ensure_with_retry(
-                model,
-                engine=engine,
-                engine_is_explicit=engine_is_explicit,
-                enable_vision=enable_vision,
-                context_hint=context_hint,
-            )
-        except CaretakerEngineStartConflict as conflict:
-            # The engine surface's own refusal ("release, then ensure"). This is
-            # the ONLY rejection that may unload the engine: it says the model is
-            # right and the warm profile is the obstacle. Everything else stays
-            # typed.
-            return await _swap_engine(
-                model,
-                engine=engine,
-                conflict=conflict,
-                observed_generation=swap_observed_generation,
-                enable_vision=enable_vision,
-                context_hint=context_hint,
-                engine_is_explicit=engine_is_explicit,
-            )
-
     # The activation deadline (#192).  A cold start is a known, bounded operation
     # — caretaker holds the ensure request open until the engine is ready, so its
     # response time IS the cold-start duration (measured here: 50 s loop profile,
@@ -1403,9 +1412,68 @@ async def ensure_backend(
     # one deadline, never a client-visible retry loop.  A typed refusal (crash,
     # VRAM limit, start conflict, wrong engine) still raises immediately and is
     # NOT retried until the deadline — only the wait itself is bounded, because
-    # `wait_for` re-raises whatever the attempt raised.
+    # `wait_for` re-raises whatever the attempt raised.  The ONE exception is
+    # caretaker's own wake timeout (#226): the daemon stopped WAITING, not
+    # failed a load, so the ensure is retried ONCE inside the remaining deadline
+    # (a start merely slower than caretaker's budget can still complete).
     deadline_seconds = activation_deadline_seconds()
     activation_started = time.monotonic()
+    activation_deadline_at = activation_started + deadline_seconds
+    wake_timeout_retries_left = 1
+
+    async def _activate() -> dict:
+        """One activation attempt: the ensure, a swap on conflict, ONE wake retry.
+
+        Both halves are inside the deadline because both are the same request
+        waiting for the same engine to become ready — a swap's retried ensure is
+        a COLD start (the engine was just released) and must be covered by the
+        activation budget, not by the control timeout.
+
+        A :class:`CaretakerStartTimedOut` is not a start conflict and never
+        licenses a release: while the request's activation deadline still has
+        room the ensure is retried exactly once (caretaker's start may still be
+        in flight); a second wake timeout, or no remaining budget, re-raises the
+        typed timeout for the outer mapping.
+        """
+        nonlocal wake_timeout_retries_left
+        while True:
+            try:
+                return await _ensure_with_retry(
+                    model,
+                    engine=engine,
+                    engine_is_explicit=engine_is_explicit,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                )
+            except CaretakerEngineStartConflict as conflict:
+                # The engine surface's own refusal ("release, then ensure"). This is
+                # the ONLY rejection that may unload the engine: it says the model is
+                # right and the warm profile is the obstacle. Everything else stays
+                # typed.
+                return await _swap_engine(
+                    model,
+                    engine=engine,
+                    conflict=conflict,
+                    observed_generation=swap_observed_generation,
+                    enable_vision=enable_vision,
+                    context_hint=context_hint,
+                    engine_is_explicit=engine_is_explicit,
+                )
+            except CaretakerStartTimedOut as wake_timeout:
+                remaining = activation_deadline_at - time.monotonic()
+                if wake_timeout_retries_left <= 0 or remaining <= 0:
+                    raise
+                wake_timeout_retries_left -= 1
+                logger.warning(
+                    "ACTIVATION_WAKE_TIMEOUT_RETRY engine=%s model=%s route=%s "
+                    "code=%s remaining=%.1fs — retrying the ensure once",
+                    clean_log_value(_swap_key(engine)),
+                    clean_log_value(model),
+                    route,
+                    wake_timeout.code,
+                    remaining,
+                )
+
     try:
         result = await asyncio.wait_for(_activate(), timeout=deadline_seconds)
     except TimeoutError:
