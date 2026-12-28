@@ -1433,7 +1433,12 @@ async def ensure_backend(
         licenses a release: while the request's activation deadline still has
         room the ensure is retried exactly once (caretaker's start may still be
         in flight); a second wake timeout, or no remaining budget, re-raises the
-        typed timeout for the outer mapping.
+        typed timeout for the outer mapping.  The retry window is only what
+        remains of the activation deadline after caretaker's wake timeout
+        (deployed: 180 s deadline vs ``CARETAKER_STRATA_WAKE_TIMEOUT=170`` →
+        ~10 s; caretaker's 120 s default → ~60 s), and it is empty when the
+        deadline is already spent.  Aligning the two budgets is an
+        operator/caretaker policy decision, not changed here (#226).
         """
         nonlocal wake_timeout_retries_left
         while True:
