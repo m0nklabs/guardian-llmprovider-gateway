@@ -165,3 +165,7 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   `if`/`elif` routing chains and pin changed public contracts with tests.
 - A cancelled review run is a failed check: rerun it. If a deep `/review` times
   out on a large diff, rerun the automatic `pull_request` review.
+
+## Lessons
+
+- **Guard markers must name actions, not announcements (#150).** `BACKEND_CONTACT_MARKERS` in `scripts/smoke_boot.py` matched `Entering`/`Exiting Maintenance Mode`, which `app/scheduler/manager.py` logs on every weekday 04:00–11:00 UTC window even when `services_to_stop` is blanked — so the guard false-fired every weekday morning. A marker belongs on the list only if the string is emitted *when* `app/` actually switches the backend, touches a systemd unit, frees GPU memory or kills a port holder; `tests/unit/test_smoke_boot.py` pins the list against the scheduler source's `logger.info` announcements so a re-added announcement marker fails the test by name.

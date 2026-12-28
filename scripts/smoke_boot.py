@@ -147,33 +147,43 @@ MAINTENANCE_STOP_KEY = "services_to_stop"
 #: Literal strings ``app/`` emits only when it switched the shared backend,
 #: stopped or started a systemd unit, freed GPU memory or killed a port holder.
 #: Every entry is verified in the source (the comment names the module and the
-#: line that emits it) rather than guessed.  Read-only backend probes such as
-#: ``GET http://127.0.0.1:11440/health`` happen on every healthy boot and are
-#: deliberately NOT markers.
+#: function/line that emits it) rather than guessed.  Read-only backend probes
+#: such as ``GET http://127.0.0.1:11440/health`` happen on every healthy boot
+#: and are deliberately NOT markers.
+#:
+#: Lesson (#150): a marker must be emitted *when* the action happens, never as
+#: an announcement before or after it.  ``Entering Maintenance Mode`` and
+#: ``Exiting Maintenance Mode`` were markers until #150, although the scheduler
+#: logs them on every weekday 04:00-11:00 UTC window even when
+#: ``services_to_stop`` is blanked; they proved nothing and failed the guard
+#: every weekday morning.  ``tests/unit/test_smoke_boot.py`` pins the list
+#: against the scheduler source so an announcement marker cannot come back.
 BACKEND_CONTACT_MARKERS = (
-    # app/engine/manager.py:723 — switch_model start
+    # app/engine/manager.py:883 — switch_model start
     "Switching from",
-    # app/engine/manager.py:610,615 — startup force-switch outcome
+    # app/engine/manager.py:750,755 — startup_check force-switch outcome
     "Startup forced switch",
-    # app/engine/manager.py:825,828 — unload, right after `sudo systemctl stop llama-server`
+    # app/engine/manager.py:991,994 — unload, right after `sudo systemctl stop llama-server`
     "Unloading model",
     "llama-server stopped",
-    # app/engine/manager.py:1008,1063,1067 — frees coexisting GPU services
+    # app/engine/manager.py:1227,1282,1286 — _free_gpu_memory / _request_comfyui_free
     "Requesting GPU memory release",
     "ComfyUI released GPU memory",
     "ComfyUI /free returned",
-    # app/scheduler/manager.py:58,65,73,80 — idle-window start/stop of units
-    "Entering Maintenance Mode",
-    "Exiting Maintenance Mode",
+    # app/scheduler/manager.py:440-442 — manage_service, around the real
+    # `sudo systemctl` call.  The announcements `Entering Maintenance Mode
+    # (Idle Window)` / `Exiting Maintenance Mode` (enter_maintenance_mode:367,
+    # exit_maintenance_mode:372) are deliberately NOT markers (#150).
     "Stopping service:",
     "Starting service:",
     "Successfully stopped",
     "Successfully started",
-    # app/proxy/process.py:367,381 — SIGTERM/SIGKILL to a port holder
+    # app/proxy/process.py:368,381 — stop_stale_guardian_listener SIGTERM/SIGKILL
     "Terminating stale Guardian listener",
     "sending SIGKILL",
     # Any `sudo systemctl` attempt, including the failure message that quotes
-    # the argv (app/scheduler/manager.py:84).
+    # the argv (app/scheduler/manager.py manage_service/run_systemctl_sync,
+    # app/engine/manager.py).
     "systemctl",
 )
 
