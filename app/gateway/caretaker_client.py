@@ -27,6 +27,12 @@ is warm with another profile answers its own start-conflict code
 (:data:`START_CONFLICT_CODES`), which :class:`CaretakerEngineStartConflict`
 carries to the activation path. That distinction is what lets the runtime swap
 engines without ever unloading one because of an unrelated rejection.
+
+A start that caretaker stopped WAITING for inside its own wake budget is a
+start timeout, not a failed load: its flat code is in
+:data:`WAKE_TIMEOUT_CODES` and it becomes :class:`CaretakerStartTimedOut`, so
+the runtime can retry once and the client is never told the engine "failed to
+load".
 """
 
 from __future__ import annotations
@@ -61,6 +67,16 @@ CONTEXT_HINT_FALLBACK_CTX = 131072
 #: the code in the body, while other refusals use ``409`` for entirely different
 #: conflicts (``model_engine_not_served``, ``strata_engine_running``, …).
 START_CONFLICT_CODES = frozenset({"strata_start_conflict"})
+
+#: Caretaker's typed "the start did not finish inside the daemon's wake budget"
+#: codes (guardian#226).  ``strata_wake_timeout`` comes from the Strata surface;
+#: ``model_wake_timeout`` is the companion llama readiness timeout.  Both mean
+#: the daemon stopped the unready start BEFORE answering (its timeout response
+#: is not left behind a load that keeps running), NOT that the engine failed to
+#: load, so they may never become
+#: :class:`CaretakerModelLoadFailed`: the runtime retries the ensure once inside
+#: Guardian's own activation deadline and otherwise reports a start timeout.
+WAKE_TIMEOUT_CODES = frozenset({"strata_wake_timeout", "model_wake_timeout"})
 
 #: Activated-engine budget (guardian#192).  An ACTIVATION — caretaker's
 #: ``/ensure`` or ``/<engine>/ensure`` — is not a control call: the daemon BLOCKS
@@ -162,6 +178,28 @@ class CaretakerModelLoadFailed(CaretakerError):
         super().__init__(f"Caretaker failed to load model '{model}'{detail}")
         self.model = model
         self.crash_details = crash_details
+
+
+class CaretakerStartTimedOut(CaretakerError):
+    """Caretaker's own wake budget expired before the engine became ready.
+
+    The flat 503 code is in :data:`WAKE_TIMEOUT_CODES` (``strata_wake_timeout``
+    or ``model_wake_timeout``).  Unlike :class:`CaretakerModelLoadFailed` the
+    daemon did not report a failed load: it stopped the unready start before
+    answering, so Guardian's single retry is a fresh activation.  The gateway
+    retries the ensure once inside its activation deadline and otherwise
+    reports a start timeout — never "failed to load model" (guardian#226).
+    """
+
+    def __init__(self, model: str, code: str, detail: str = "") -> None:
+        detail = (detail or "")[:300]
+        super().__init__(
+            f"Caretaker start timed out for model '{model}' ({code})"
+            + (f" — {detail}" if detail else "")
+        )
+        self.model = model
+        self.code = code
+        self.detail = detail
 
 
 class CaretakerVramExceeded(CaretakerError):
@@ -465,18 +503,34 @@ class CaretakerClient:
         # on it raises ``TypeError: unhashable type`` — before any status
         # handling, i.e. outside the typed ``CaretakerError`` contract the
         # runtime's failure handlers rely on.
-        conflict_code = body.get("error")
+        error_code = body.get("error")
         if (
-            isinstance(conflict_code, str)
-            and conflict_code in START_CONFLICT_CODES
+            isinstance(error_code, str)
+            and error_code in START_CONFLICT_CODES
             and resp.status_code in (409, 503)
         ):
             raise CaretakerEngineStartConflict(
                 model,
                 engine=engine,
-                code=conflict_code,
+                code=error_code,
                 status_code=resp.status_code,
                 detail=str(body.get("message") or "")[:300],
+            )
+        # Caretaker's own wake budget expired: a START TIMEOUT, not a failed
+        # load (guardian#226).  Recognised by its flat machine-readable code
+        # before the generic 503 branch turns every other 503 into
+        # ``CaretakerModelLoadFailed`` — the runtime's retry-once decision
+        # (``ensure_backend``) needs the distinction, and the client must never
+        # see "failed to load model" for a start that merely stopped waiting.
+        if (
+            resp.status_code == 503
+            and isinstance(error_code, str)
+            and error_code in WAKE_TIMEOUT_CODES
+        ):
+            raise CaretakerStartTimedOut(
+                model,
+                error_code,
+                detail=str(body.get("message") or ""),
             )
         # ``404 model_not_found`` is the llama route's contract. An engine route
         # answers a model it cannot serve with ``422`` (or a typed ``409`` for a
@@ -492,7 +546,6 @@ class CaretakerClient:
             #   {"error": "model_load_failed"|"vram_limit_exceeded", ...} on the
             #   llama route, a flat engine code (e.g. "strata_wake_timeout") on
             #   an engine route, with "message" in both cases.
-            error_code = body.get("error")
             if error_code == "vram_limit_exceeded":
                 raise CaretakerVramExceeded(model)
             crash_details = body.get("crash_details") if isinstance(body, dict) else None

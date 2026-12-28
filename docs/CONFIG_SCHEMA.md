@@ -699,16 +699,33 @@ Rules:
 `load_caretaker_runtime_config()`, so `POST /api/config/reload` retunes them
 without a restart (the poll windows above behave the same way).
 
-**What the client sees.** The activation is *held*, never retried by the
-gateway: with the budget in place the first request after an idle-stop returns a
-completion. If the deadline does pass, the error is typed
+**What the client sees.** The activation is *held*, not retried in a
+client-visible loop: with the budget in place the first request after an
+idle-stop returns a completion. If the deadline does pass, the error is typed
 (`ModelActivationTimeout`, a `ModelLoadError` subclass) and its message names
 the engine, the model, the route, the deadline and the **measured** elapsed
 seconds; the hotpath's existing mapping turns that into the 503 body, so the
-client gets the diagnosis instead of a bare status. A typed refusal from
-caretaker (crash, VRAM limit, `strata_wake_timeout`, start conflict) is not
-slowed down by any of this — it surfaces immediately and is never held to the
-deadline.
+client gets the diagnosis instead of a bare status. Caretaker's own wake timeout
+(`strata_wake_timeout` / `model_wake_timeout`) is a **start timeout**, not a
+failed load: Guardian retries the ensure once inside the remaining deadline and
+otherwise raises `ModelStartTimeout` (also a `ModelLoadError` subclass) whose
+message says the start timed out. Caretaker stops its unready start before
+answering a wake timeout, so the retry is a fresh activation; the single retry
+also covers a wake timeout from the swap path's post-release cold ensure (as a
+plain ensure, never a second release/swap; a conflict on that plain retry is
+an ensure-stage `EngineSwapError`). A retry refused with caretaker's
+`409 lifecycle_busy` concurrency refusal reports the original start timeout;
+every other status propagates truthfully instead of being masked as a timeout.
+The single retry only uses what remains of
+`caretaker.activation_deadline_seconds` after caretaker's wake timeout: deployed
+here (180 s deadline, `CARETAKER_STRATA_WAKE_TIMEOUT=170`) that leaves ~10 s, and
+with caretaker's 120 s default it leaves ~60 s. No retry runs when the deadline
+is already spent; a retry that itself outlives the deadline still fails as
+`ModelActivationTimeout`. Aligning the two budgets (raising the Guardian
+deadline or lowering caretaker's wake budget) is an operator/caretaker policy
+decision, not a Guardian constant. A real typed refusal from caretaker (crash,
+VRAM limit, start conflict) is not slowed down by any of this — it surfaces
+immediately and is never held to the deadline.
 
 **Two consequences worth knowing.**
 

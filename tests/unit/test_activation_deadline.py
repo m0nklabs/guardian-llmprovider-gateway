@@ -20,6 +20,9 @@ Contract pinned here:
   elapsed seconds;
 * a real refusal (caretaker's typed ``503``, a crash) still surfaces
   immediately and is not retried until the deadline;
+* caretaker's OWN wake timeout (``strata_wake_timeout`` / ``model_wake_timeout``)
+  is a start timeout, not a failed load: the ensure is retried ONCE inside the
+  remaining deadline and otherwise raises ``ModelStartTimeout`` (#226);
 * the ordinary control calls keep the short control timeout.
 
 Everything is an in-memory fake: no socket, no live service, no config file.
@@ -36,6 +39,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from app.config_loader import CONFIG, load_caretaker_runtime_config
 from app.engine.manager import ModelLoadError
@@ -356,14 +360,16 @@ async def test_a_real_refusal_surfaces_immediately_and_is_not_retried(monkeypatc
     assert fake.ensure_calls == ["/strata/ensure"]
 
 
-async def test_the_engines_own_wake_timeout_still_reaches_the_caller(monkeypatch) -> None:
-    """Caretaker's ``strata_wake_timeout`` is a real answer, not a timeout of ours.
+async def test_the_engines_own_wake_timeout_is_a_start_timeout_after_one_retry(
+    monkeypatch,
+) -> None:
+    """Caretaker's ``strata_wake_timeout`` is a START TIMEOUT, not a failed load.
 
-    The daemon bounded the start by its OWN budget and said so (``strata_wake_timeout``),
-    which is a failed start rather than a slow one.  It must come back as a
-    caretaker load failure, immediately — converting it into "Guardian's deadline
-    expired" would hide who gave up, and waiting the deadline out would add
-    minutes to a start that already reported its verdict.
+    The daemon bounded the start by its OWN wake budget, stopped the unready
+    start, and answered ``strata_wake_timeout``.  Guardian retries the ensure
+    ONCE inside the remaining activation deadline (#226); when that also times
+    out the client gets a typed START timeout — never "failed to load model" —
+    and the daemon's verdict is not held until Guardian's deadline.
     """
     _set_caretaker_config(monkeypatch, activation_deadline_seconds=60.0)
     fake = _FakeCaretaker(
@@ -375,13 +381,18 @@ async def test_the_engines_own_wake_timeout_still_reaches_the_caller(monkeypatch
     )
 
     started = time.monotonic()
-    with pytest.raises(ModelLoadError) as excinfo:
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
         await crt.ensure_backend(model=MODEL, engine="strata", local_fallback=AsyncMock())
     elapsed = time.monotonic() - started
 
-    assert not isinstance(excinfo.value, crt.ModelActivationTimeout)
+    error = excinfo.value
+    assert isinstance(error, ModelLoadError), "hotpath handlers keep working"
+    assert not isinstance(error, crt.ModelActivationTimeout)
+    assert error.code == "strata_wake_timeout"
+    assert "start timed out" in str(error)
+    assert "failed to load model" not in str(error)
     assert elapsed < 1.0, "the daemon's verdict is not held until our deadline"
-    assert fake.ensure_calls == ["/strata/ensure"]
+    assert fake.ensure_calls == ["/strata/ensure", "/strata/ensure"], "ONE retry"
 
 
 # ── the transport budgets ───────────────────────────────────────────
@@ -570,3 +581,49 @@ def _wire_request_stack(monkeypatch, manager) -> None:
         return await kwargs["operation"]()
 
     monkeypatch.setattr(gw_routing, "_run_guardian_operation", _run_operation)
+
+
+async def test_auto_reload_wake_timeout_reaches_the_client_as_a_start_timeout(
+    monkeypatch,
+) -> None:
+    """The measured #226 incident, at routing's auto-reload call site.
+
+    Caretaker's wake timeout (its start budget, not a failed load) must not
+    reach the client as ``Auto-reload failed: ... failed to load model ...``.
+    After one bounded retry inside the deadline, the detail reads as a START
+    timeout.
+    """
+    _install_engine_urls(monkeypatch, {"strata": STRATA_URL, "llama": LLAMA_URL})
+    _set_caretaker_config(monkeypatch, activation_deadline_seconds=60.0)
+    fake = _FakeCaretaker(
+        refuse=(
+            503,
+            {
+                "error": "strata_wake_timeout",
+                "message": "strata did not become ready within 120s",
+            },
+        )
+    )
+    manager = _manager(
+        {MODEL: {"engines": {"strata": {}}, "default_engine": "strata"}},
+        current=OTHER,
+    )
+    crt.init(model_manager=manager, caretaker_client=_client(fake))
+    _wire_request_stack(monkeypatch, manager)
+    monkeypatch.setattr(server.model_manager, "is_unloaded", True)
+    monkeypatch.setattr(gw_routing, "_resolve_auto_reload_model", lambda model: MODEL)
+    request = _FakeRequest(
+        "chat/completions", {"model": MODEL, "stream": False, "messages": []}
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await server.proxy_v1_post(
+            "chat/completions", request, client_id="auto-reload-226"
+        )
+
+    assert excinfo.value.status_code == 503
+    detail = str(excinfo.value.detail)
+    assert "Auto-reload failed" in detail
+    assert "start timed out" in detail
+    assert "failed to load model" not in detail
+    assert fake.ensure_calls == ["/strata/ensure", "/strata/ensure"], "ONE retry"

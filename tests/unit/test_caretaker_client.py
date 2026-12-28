@@ -26,6 +26,7 @@ from app.gateway.caretaker_client import (
     CaretakerModelLoadFailed,
     CaretakerModelNotFound,
     CaretakerReleaseFailed,
+    CaretakerStartTimedOut,
     CaretakerUnavailable,
     CaretakerUnloadFailed,
     CaretakerVramExceeded,
@@ -122,6 +123,63 @@ async def test_ensure_load_failed_with_crash() -> None:
     with pytest.raises(CaretakerModelLoadFailed) as excinfo:
         await client.ensure("broken")
     assert excinfo.value.crash_details == {"error_message": "boom"}
+
+
+@pytest.mark.parametrize(
+    "code,message",
+    [
+        ("strata_wake_timeout", "strata did not become ready within 120s"),
+        ("model_wake_timeout", "llama did not become ready within 120s"),
+    ],
+)
+async def test_ensure_wake_timeout_is_a_typed_start_timeout(
+    code: str, message: str
+) -> None:
+    """Caretaker's own wake budget expiry is a START TIMEOUT, not a failed load.
+
+    Both flat codes — the Strata surface's ``strata_wake_timeout`` and the llama
+    readiness timeout ``model_wake_timeout`` — carry the new type so the runtime
+    can retry once and the client never reads "failed to load model" for a start
+    that merely stopped waiting (guardian#226).
+    """
+    client = _make_client(lambda req: _err(503, code, message))
+
+    with pytest.raises(CaretakerStartTimedOut) as excinfo:
+        await client.ensure("qwen4-35b-a3b", engine="strata")
+
+    error = excinfo.value
+    assert error.model == "qwen4-35b-a3b"
+    assert error.code == code
+    assert error.detail == message
+    assert "start timed out" in str(error)
+    assert code in str(error)
+    assert message in str(error)
+    assert "failed to load model" not in str(error)
+    assert not isinstance(error, CaretakerModelLoadFailed)
+
+
+async def test_ensure_model_load_failed_stays_a_load_failure() -> None:
+    """A real load failure keeps its type: the wake-timeout branch must not
+    swallow ``model_load_failed``."""
+    client = _make_client(
+        lambda req: _err(503, "model_load_failed", "llama-server exited")
+    )
+
+    with pytest.raises(CaretakerModelLoadFailed) as excinfo:
+        await client.ensure("llama-3.2-3b")
+
+    assert not isinstance(excinfo.value, CaretakerStartTimedOut)
+    assert "failed to load model" in str(excinfo.value)
+
+
+async def test_ensure_wake_timeout_detail_is_bounded_to_300_chars() -> None:
+    """The daemon message carried in the typed timeout is capped at 300 chars."""
+    client = _make_client(lambda req: _err(503, "strata_wake_timeout", "x" * 500))
+
+    with pytest.raises(CaretakerStartTimedOut) as excinfo:
+        await client.ensure("qwen4-35b-a3b", engine="strata")
+
+    assert len(excinfo.value.detail) == 300
 
 
 async def test_ensure_vram_exceeded() -> None:
@@ -663,12 +721,17 @@ async def test_ensure_other_refusals_are_not_start_conflicts() -> None:
     ``model_engine_not_served`` (wrong route), ``strata_start_failed`` (a start
     that genuinely failed) and a bare 503 keep their established types: a release
     on any of them would unload an engine that is not the obstacle.
+
+    A wake timeout is typed as a start timeout — still never a start conflict
+    (a release would not repair a slow start), and never a "failed to load"
+    either (guardian#226).
     """
     cases = [
         (409, "model_engine_not_served", CaretakerUnavailable),
         (409, "strata_engine_running", CaretakerUnavailable),
         (503, "strata_start_failed", CaretakerModelLoadFailed),
-        (503, "strata_wake_timeout", CaretakerModelLoadFailed),
+        (503, "strata_wake_timeout", CaretakerStartTimedOut),
+        (503, "model_wake_timeout", CaretakerStartTimedOut),
         (503, "vram_limit_exceeded", CaretakerVramExceeded),
     ]
     for status, code, expected in cases:
@@ -787,6 +850,7 @@ async def test_ensure_a_structured_error_value_stays_a_typed_failure(
         await client.ensure("qwen4-35b-a3b-loop", engine="strata")
 
     assert not isinstance(excinfo.value, CaretakerEngineStartConflict)
+    assert not isinstance(excinfo.value, CaretakerStartTimedOut)
 
 
 async def test_ensure_a_structured_error_value_on_a_409_stays_typed_too() -> None:
