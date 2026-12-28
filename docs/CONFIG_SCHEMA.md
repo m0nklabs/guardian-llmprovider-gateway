@@ -712,7 +712,8 @@ otherwise raises `ModelStartTimeout` (also a `ModelLoadError` subclass) whose
 message says the start timed out. Caretaker stops its unready start before
 answering a wake timeout, so the retry is a fresh activation; the single retry
 also covers a wake timeout from the swap path's post-release cold ensure (as a
-plain ensure, never a second release/swap). A retry refused with caretaker's
+plain ensure, never a second release/swap; a conflict on that plain retry is
+an ensure-stage `EngineSwapError`). A retry refused with caretaker's
 `409 lifecycle_busy` concurrency refusal reports the original start timeout;
 every other status propagates truthfully instead of being masked as a timeout.
 The single retry only uses what remains of

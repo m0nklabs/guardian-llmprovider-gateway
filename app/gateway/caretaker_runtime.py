@@ -1461,7 +1461,10 @@ async def ensure_backend(
         a wake timeout from :func:`_swap_engine`'s post-release cold ensure
         (shared ``wake_timeout_retries_left`` counter, so at most one wake
         retry per activation); a retry after a swap is a PLAIN ensure, never a
-        second release/swap.  A retry refused with caretaker's ``409
+        second release/swap.  A conflict on that post-swap plain ensure is
+        wrapped as an ensure-stage :class:`EngineSwapError` (same shape as
+        :func:`_swap_engine`'s ensure failure, ``released=None``) with no
+        second release.  A retry refused with caretaker's ``409
         lifecycle_busy`` concurrency refusal re-raises the ORIGINAL wake
         timeout, so the client still gets a start timeout; any other status
         propagates truthfully rather than being masked as a timeout.  The
@@ -1488,13 +1491,33 @@ async def ensure_backend(
                 if swapped:
                     # A retry after a swap is a plain ensure, never a second
                     # release: the engine was already released for this request.
-                    return await _ensure_with_retry(
-                        model,
-                        engine=engine,
-                        engine_is_explicit=engine_is_explicit,
-                        enable_vision=enable_vision,
-                        context_hint=context_hint,
-                    )
+                    # A conflict here is still an ensure-stage SWAP failure (the
+                    # requested model did not come up after the release), so wrap
+                    # it like _swap_engine's ensure branch — without a second
+                    # release/swap.
+                    try:
+                        return await _ensure_with_retry(
+                            model,
+                            engine=engine,
+                            engine_is_explicit=engine_is_explicit,
+                            enable_vision=enable_vision,
+                            context_hint=context_hint,
+                        )
+                    except CaretakerEngineStartConflict as conflict:
+                        logger.error(
+                            "ENGINE_SWAP_FAILED engine=%s released=none started=%s "
+                            "stage=ensure error=%s",
+                            clean_log_value(_swap_key(engine)),
+                            clean_log_value(model),
+                            clean_log_value(str(conflict)),
+                        )
+                        raise _swap_failure(
+                            stage="ensure",
+                            model=model,
+                            engine=engine,
+                            released=None,
+                            cause=conflict,
+                        ) from conflict
                 try:
                     return await _ensure_with_retry(
                         model,

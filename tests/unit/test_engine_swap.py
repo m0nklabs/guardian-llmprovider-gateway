@@ -554,6 +554,45 @@ async def test_swap_post_release_wake_timeout_without_budget_is_not_retried(
     manager.mark_loaded_by_caretaker.assert_not_called()
 
 
+async def test_swap_wake_retry_conflict_is_wrapped_as_ensure_stage_swap_error() -> None:
+    """A conflict on the post-swap wake retry is still a typed swap failure.
+
+    Another request can warm a different profile in the gap after the swap's
+    wake timeout.  The plain retry then conflicts; that must surface as the
+    same ensure-stage :class:`EngineSwapError` shape `_swap_engine` produces
+    (not a bare ``ModelLoadError``), with ``released=None`` and NO second
+    release/swap.
+    """
+    fake = _FakeCaretaker(
+        ensure_script=[
+            (503, _conflict_body()),
+            (503, _wake_timeout_body()),
+            (503, _conflict_body()),
+        ]
+    )
+    manager = _wire(fake)
+
+    with pytest.raises(crt.EngineSwapError) as excinfo:
+        await _activate()
+
+    error = excinfo.value
+    assert type(error) is crt.EngineSwapError
+    assert error.stage == "ensure"
+    assert error.engine == ENGINE
+    assert error.model == REQUESTED_MODEL
+    assert error.released is None
+    assert "the ensure stage" in str(error)
+    assert REQUESTED_MODEL in str(error)
+    assert len(fake.release_calls) == 1, "no second release/swap"
+    assert fake.calls == [
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/release", 200),
+        ("POST", "/strata/ensure", 503),
+        ("POST", "/strata/ensure", 503),
+    ]
+    manager.mark_loaded_by_caretaker.assert_not_called()
+
+
 async def test_a_second_conflict_on_the_retry_is_not_retried_again() -> None:
     """One swap attempt, never a loop.
 
