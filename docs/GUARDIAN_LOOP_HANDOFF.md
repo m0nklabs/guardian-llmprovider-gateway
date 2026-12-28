@@ -52,8 +52,9 @@ The prompt must stand on its own for safety while pointing to the procedure:
   and no per-run merge limit (operator decision, 2026-12-28). Dependencies must
   be satisfied by evidence, not only merged. Bounded isolated experiments.
 - Current-head completed independent review, all findings handled, passing checks,
-  account **2-hour** waiting anchor, latest-activity/base/check revalidation and
-  pinned-head squash. Closing comment normal, not a prerequisite. Authentication,
+  waiting window from the operator's live setting (15 minutes since 2026-12-08),
+  latest-activity/base/check revalidation and pinned-head squash. Closing comment
+  normal, not a prerequisite. Authentication,
   secrets, migrations, deploy and dependency majors stay human-gated.
 - No approvals, main/force pushes, production experiments/config mutations or
   service restarts. Exact restart batch goes to the operator. Only the two repos.

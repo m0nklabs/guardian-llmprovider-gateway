@@ -151,9 +151,12 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 - Merge readiness requires a completed independent review of the current head,
   findings fixed or answered with evidence, resolved threads and passing checks.
   A closing comment normally records evidence/next action, but is not a prerequisite.
-  This account's waiting window is **2 hours** after the last outstanding review
-  answer (with no findings: later of completed current-head review and green
-  checks), never before the latest push. Read all latest activity before merging;
+  The waiting window is the operator's live setting — read it from
+  `~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md` at merge time (15 minutes
+  globally since 2026-12-08; a number written here never overrides it). It
+  starts after the last outstanding review answer (with no findings: later of
+  completed current-head review and green checks), never before the latest push.
+  Read all latest activity before merging;
   new activity needing an answer/fix/decision restarts the clock after handling.
   Refresh the base and rerun checks at merge time; a changed head needs fresh
   review. Authentication, secrets, migrations, deployment outside the reviewed
