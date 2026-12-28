@@ -365,11 +365,11 @@ async def test_the_engines_own_wake_timeout_is_a_start_timeout_after_one_retry(
 ) -> None:
     """Caretaker's ``strata_wake_timeout`` is a START TIMEOUT, not a failed load.
 
-    The daemon bounded the start by its OWN wake budget and stopped WAITING
-    (``strata_wake_timeout``); the start itself may still be in flight.  Guardian
-    retries the ensure ONCE inside the remaining activation deadline (#226); when
-    that also times out the client gets a typed START timeout — never "failed to
-    load model" — and the daemon's verdict is not held until Guardian's deadline.
+    The daemon bounded the start by its OWN wake budget, stopped the unready
+    start, and answered ``strata_wake_timeout``.  Guardian retries the ensure
+    ONCE inside the remaining activation deadline (#226); when that also times
+    out the client gets a typed START timeout — never "failed to load model" —
+    and the daemon's verdict is not held until Guardian's deadline.
     """
     _set_caretaker_config(monkeypatch, activation_deadline_seconds=60.0)
     fake = _FakeCaretaker(

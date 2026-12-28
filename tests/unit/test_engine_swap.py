@@ -383,11 +383,11 @@ async def test_a_different_503_code_keeps_the_load_failed_mapping() -> None:
 async def test_a_wake_timeout_retries_once_and_is_not_a_start_conflict() -> None:
     """A caretaker wake timeout is a START TIMEOUT, never a swap trigger.
 
-    The daemon stopped waiting for readiness; that is not a warm-engine start
-    conflict, so no release may run.  The ensure is retried once inside the
-    remaining activation deadline; a second wake timeout surfaces as the typed
-    ``ModelStartTimeout`` (a ``ModelLoadError``), never an ``EngineSwapError``
-    and never "failed to load model".
+    The daemon stopped the unready start and stopped waiting for readiness; that
+    is not a warm-engine start conflict, so no release may run.  The ensure is
+    retried once inside the remaining activation deadline; a second wake timeout
+    surfaces as the typed ``ModelStartTimeout`` (a ``ModelLoadError``), never an
+    ``EngineSwapError`` and never "failed to load model".
     """
     fake = _FakeCaretaker(
         ensure_script=[(503, _wake_timeout_body()), (503, _wake_timeout_body())]

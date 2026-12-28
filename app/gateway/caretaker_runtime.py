@@ -200,9 +200,10 @@ class ModelStartTimeout(ModelLoadError):
     Distinct from :class:`ModelActivationTimeout` (Guardian's activation
     deadline expired): here the daemon itself stopped waiting and answered with
     a flat code from :data:`~app.gateway.caretaker_client.WAKE_TIMEOUT_CODES`
-    (``strata_wake_timeout`` / ``model_wake_timeout``).  The start may still be
-    in flight, so the message says the start timed out — never that the model
-    "failed to load" (guardian#226).
+    (``strata_wake_timeout`` / ``model_wake_timeout``).  Caretaker stops the
+    unready start before answering, so any retry is a fresh activation; the
+    message says the start timed out — never that the model "failed to load"
+    (guardian#226).
 
     A :class:`ModelLoadError` subclass on purpose: every existing hotpath handler
     (``except ModelLoadError`` → the ``503`` detail, crash recording) keeps
@@ -1323,10 +1324,13 @@ async def ensure_backend(
 
     Caretaker's own wake timeout (``strata_wake_timeout`` /
     ``model_wake_timeout``) is a START TIMEOUT, not a failed load (#226): the
-    daemon stopped waiting and the start may still be in flight.  The ensure is
-    retried ONCE inside the remaining activation deadline; a success continues
-    as a normal remote activation, and a second timeout (or no remaining budget)
-    raises :class:`ModelStartTimeout` — never "failed to load model".
+    daemon stops the unready start before answering, so the retry is a fresh
+    activation.  The ensure is retried ONCE inside the remaining activation
+    deadline; a success continues as a normal remote activation, and a second
+    timeout (or no remaining budget) raises :class:`ModelStartTimeout` — never
+    "failed to load model".  A retry refused by a live daemon (status-bearing
+    ``CaretakerUnavailable`` such as ``409 lifecycle_busy``) re-reports the
+    original start timeout instead of a generic status failure.
     """
     if engine is None:
         engine = _activation_engine(model)
@@ -1413,9 +1417,9 @@ async def ensure_backend(
     # VRAM limit, start conflict, wrong engine) still raises immediately and is
     # NOT retried until the deadline — only the wait itself is bounded, because
     # `wait_for` re-raises whatever the attempt raised.  The ONE exception is
-    # caretaker's own wake timeout (#226): the daemon stopped WAITING, not
-    # failed a load, so the ensure is retried ONCE inside the remaining deadline
-    # (a start merely slower than caretaker's budget can still complete).
+    # caretaker's own wake timeout (#226): the daemon stopped the unready start
+    # before answering, not failed a load, so the ensure is retried ONCE inside
+    # the remaining deadline as a fresh activation.
     deadline_seconds = activation_deadline_seconds()
     activation_started = time.monotonic()
     activation_deadline_at = activation_started + deadline_seconds
@@ -1431,16 +1435,27 @@ async def ensure_backend(
 
         A :class:`CaretakerStartTimedOut` is not a start conflict and never
         licenses a release: while the request's activation deadline still has
-        room the ensure is retried exactly once (caretaker's start may still be
-        in flight); a second wake timeout, or no remaining budget, re-raises the
-        typed timeout for the outer mapping.  The retry window is only what
-        remains of the activation deadline after caretaker's wake timeout
-        (deployed: 180 s deadline vs ``CARETAKER_STRATA_WAKE_TIMEOUT=170`` →
-        ~10 s; caretaker's 120 s default → ~60 s), and it is empty when the
+        room the ensure is retried exactly once.  Caretaker stops the unready
+        start before answering its wake timeout, so the retry is a fresh
+        activation; a second wake timeout, or no remaining budget, re-raises
+        the typed timeout for the outer mapping.  A retry refused by a live
+        daemon (status-bearing ``CaretakerUnavailable``, e.g. ``409
+        lifecycle_busy`` while a concurrent lifecycle operation holds the
+        lock) re-raises the ORIGINAL wake timeout, so the client still gets a
+        start timeout rather than a generic status failure.  The retry window
+        is only what remains of the activation deadline after caretaker's wake
+        timeout (deployed: 180 s deadline vs ``CARETAKER_STRATA_WAKE_TIMEOUT=170``
+        → ~10 s; caretaker's 120 s default → ~60 s), and it is empty when the
         deadline is already spent.  Aligning the two budgets is an
         operator/caretaker policy decision, not changed here (#226).
         """
         nonlocal wake_timeout_retries_left
+        # The wake timeout that opened the single retry window: if the retry
+        # is refused by a LIVE daemon (a status-bearing CaretakerUnavailable —
+        # e.g. caretaker's 409 lifecycle_busy from a concurrent ensure holding
+        # the lifecycle lock), re-raise this original timeout below so the
+        # client keeps the typed start-timeout diagnosis (#226).
+        retried_from_wake_timeout: CaretakerStartTimedOut | None = None
         while True:
             try:
                 return await _ensure_with_retry(
@@ -1464,11 +1479,27 @@ async def ensure_backend(
                     context_hint=context_hint,
                     engine_is_explicit=engine_is_explicit,
                 )
+            except CaretakerUnavailable as unavailable:
+                if (
+                    retried_from_wake_timeout is not None
+                    and unavailable.status_code is not None
+                ):
+                    logger.warning(
+                        "ACTIVATION_WAKE_TIMEOUT_RETRY_REFUSED engine=%s model=%s "
+                        "route=%s status=%s — reporting the original start timeout",
+                        clean_log_value(_swap_key(engine)),
+                        clean_log_value(model),
+                        route,
+                        unavailable.status_code,
+                    )
+                    raise retried_from_wake_timeout from unavailable
+                raise
             except CaretakerStartTimedOut as wake_timeout:
                 remaining = activation_deadline_at - time.monotonic()
                 if wake_timeout_retries_left <= 0 or remaining <= 0:
                     raise
                 wake_timeout_retries_left -= 1
+                retried_from_wake_timeout = wake_timeout
                 logger.warning(
                     "ACTIVATION_WAKE_TIMEOUT_RETRY engine=%s model=%s route=%s "
                     "code=%s remaining=%.1fs — retrying the ensure once",

@@ -1385,6 +1385,73 @@ async def test_wake_timeout_twice_raises_the_typed_start_timeout(code: str):
     mgr.mark_loaded_by_caretaker.assert_not_called()
 
 
+async def test_wake_timeout_retry_refused_with_status_keeps_original_start_timeout():
+    """A retry refused by a live daemon still reports the original start timeout.
+
+    Caretaker's ensure routes only wait ``DEFAULT_LIFECYCLE_WAIT_SECONDS`` (2 s)
+    for the lifecycle lock before answering 409 ``lifecycle_busy`` (with
+    ``Retry-After``), so a concurrent ensure can be refused rather than joined.
+    Guardian maps that 409 to ``CaretakerUnavailable(status_code=409)``; on the
+    wake-timeout retry it must not turn the typed start timeout into a generic
+    status failure (guardian#226).
+    """
+    original = CaretakerStartTimedOut("m", "model_wake_timeout", "origin detail")
+    refused = CaretakerUnavailable(
+        "http://caretaker.test:11441", status_code=409
+    )
+    client = _StubClient()
+    client.ensure = AsyncMock(side_effect=[original, refused])
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    with pytest.raises(crt.ModelStartTimeout) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    error = excinfo.value
+    assert isinstance(error, ModelLoadError)
+    assert not isinstance(error, crt.ModelActivationTimeout)
+    assert error.code == "model_wake_timeout"
+    assert str(error) == str(original)
+    assert "start timed out" in str(error)
+    assert "failed to load model" not in str(error)
+    assert "unexpected status" not in str(error)
+    assert client.ensure.await_count == 2
+    mgr.mark_loaded_by_caretaker.assert_not_called()
+
+
+async def test_wake_timeout_retry_real_load_failure_surfaces_as_load_failure():
+    """A real load failure on the retry is truthful and keeps crash telemetry.
+
+    The start timeout opened the retry, but a crash on the fresh activation is
+    the daemon's real verdict: it must surface as a failed load, not be masked
+    as the earlier wake timeout.
+    """
+    timeout = CaretakerStartTimedOut("m", "strata_wake_timeout", "still starting")
+    load_failed = CaretakerModelLoadFailed(
+        "m",
+        crash_details={
+            "error_message": "engine exited on retry",
+            "exit_code": 137,
+        },
+    )
+    client = _StubClient()
+    client.ensure = AsyncMock(side_effect=[timeout, load_failed])
+    mgr = _manager()
+    crt.init(model_manager=mgr, caretaker_client=client)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await crt.ensure_backend(model="m", local_fallback=AsyncMock())
+
+    error = excinfo.value
+    assert not isinstance(error, crt.ModelStartTimeout)
+    assert "failed to load model" in str(error)
+    assert error.crash_record is not None
+    assert error.crash_record.error_message == "engine exited on retry"
+    assert error.crash_record.exit_code == 137
+    assert client.ensure.await_count == 2
+    mgr.mark_loaded_by_caretaker.assert_not_called()
+
+
 async def test_real_model_load_failure_is_not_retried():
     """A real failed load refuses immediately and loudly — no retry."""
     client = _StubClient()

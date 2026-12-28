@@ -71,8 +71,9 @@ START_CONFLICT_CODES = frozenset({"strata_start_conflict"})
 #: Caretaker's typed "the start did not finish inside the daemon's wake budget"
 #: codes (guardian#226).  ``strata_wake_timeout`` comes from the Strata surface;
 #: ``model_wake_timeout`` is the companion llama readiness timeout.  Both mean
-#: the daemon stopped WAITING (its start may still be in flight), NOT that the
-#: engine failed to load, so they may never become
+#: the daemon stopped the unready start BEFORE answering (its timeout response
+#: is not left behind a load that keeps running), NOT that the engine failed to
+#: load, so they may never become
 #: :class:`CaretakerModelLoadFailed`: the runtime retries the ensure once inside
 #: Guardian's own activation deadline and otherwise reports a start timeout.
 WAKE_TIMEOUT_CODES = frozenset({"strata_wake_timeout", "model_wake_timeout"})
@@ -184,10 +185,10 @@ class CaretakerStartTimedOut(CaretakerError):
 
     The flat 503 code is in :data:`WAKE_TIMEOUT_CODES` (``strata_wake_timeout``
     or ``model_wake_timeout``).  Unlike :class:`CaretakerModelLoadFailed` the
-    daemon did not report a failed load: it stopped WAITING for readiness and
-    the start itself may still be in flight.  The gateway retries the ensure
-    once inside its activation deadline and otherwise reports a start timeout —
-    never "failed to load model" (guardian#226).
+    daemon did not report a failed load: it stopped the unready start before
+    answering, so Guardian's single retry is a fresh activation.  The gateway
+    retries the ensure once inside its activation deadline and otherwise
+    reports a start timeout — never "failed to load model" (guardian#226).
     """
 
     def __init__(self, model: str, code: str, detail: str = "") -> None:

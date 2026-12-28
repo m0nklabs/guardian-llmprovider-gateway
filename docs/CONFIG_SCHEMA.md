@@ -709,7 +709,11 @@ client gets the diagnosis instead of a bare status. Caretaker's own wake timeout
 (`strata_wake_timeout` / `model_wake_timeout`) is a **start timeout**, not a
 failed load: Guardian retries the ensure once inside the remaining deadline and
 otherwise raises `ModelStartTimeout` (also a `ModelLoadError` subclass) whose
-message says the start timed out. The single retry only uses what remains of
+message says the start timed out. Caretaker stops its unready start before
+answering a wake timeout, so the retry is a fresh activation; a retry refused
+by a live daemon (for example `409 lifecycle_busy` while a concurrent lifecycle
+operation holds caretaker's lock) reports the original start timeout, not a
+generic status failure. The single retry only uses what remains of
 `caretaker.activation_deadline_seconds` after caretaker's wake timeout: deployed
 here (180 s deadline, `CARETAKER_STRATA_WAKE_TIMEOUT=170`) that leaves ~10 s, and
 with caretaker's 120 s default it leaves ~60 s. No retry runs when the deadline
