@@ -2,7 +2,8 @@
 
 Decision record: ``docs/decisions/G1-01-privilege-scopes.md``.
 Route declaration: ``app/proxy/scopes.py:ROUTE_SCOPES``.
-Enforcement point: ``app/proxy/auth.py:verify_api_key``.
+Enforcement point: ``app/proxy/auth.py:_authenticate_token``, reached through
+``verify_api_key`` (HTTP) or ``verify_websocket_api_key`` (WebSocket).
 
 The class matrix is exercised end to end through both FastAPI apps with a
 temporary key store (the repo's real ``config/guardian.keys.yaml`` is never

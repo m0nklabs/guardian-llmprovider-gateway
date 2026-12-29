@@ -830,8 +830,9 @@ def _owner_destinations(
     """Map provider name -> its own approved ``(host, port)`` destinations.
 
     Built from the provider's configured URL fields (``base_url``,
-    ``management_url``, ``tts_url``, ``stt_url`` and an absolute
-    ``catalog_url``).  Relative catalog paths already live under ``base_url``.
+    ``management_url``, ``tts_url``, ``stt_url``, ``realtime_url`` and an
+    absolute ``catalog_url``).  Relative catalog paths already live under
+    ``base_url``.
     """
     owners: dict[str, frozenset[tuple[str, int]]] = {}
     if not isinstance(providers, Mapping):
@@ -840,7 +841,14 @@ def _owner_destinations(
         if not isinstance(doc, Mapping) or not isinstance(name, str):
             continue
         pairs: set[tuple[str, int]] = set()
-        for field in ("base_url", "management_url", "tts_url", "stt_url", "catalog_url"):
+        for field in (
+            "base_url",
+            "management_url",
+            "tts_url",
+            "stt_url",
+            "realtime_url",
+            "catalog_url",
+        ):
             raw = doc.get(field)
             if not isinstance(raw, str) or not raw.strip():
                 continue
@@ -1022,7 +1030,7 @@ def provider_destination_errors(
     errors: list[tuple[str, DestinationDenied]] = []
     if not isinstance(doc, Mapping):
         return errors
-    for field in ("base_url", "management_url", "tts_url", "stt_url", "catalog_url"):
+    for field in ("base_url", "management_url", "tts_url", "stt_url", "catalog_url", "realtime_url"):
         raw = doc.get(field)
         if not isinstance(raw, str) or not raw.strip():
             continue

@@ -35,6 +35,11 @@ logger = logging.getLogger("Guardian")
 
 CONFIG_PATH = global_settings_file()
 
+#: Upper bound of ``realtime.max_message_bytes``. The proxy's uvicorn
+#: ``ws_max_size`` must accept at least this many bytes or the protocol layer
+#: would close valid frames before the application's own bound can run.
+REALTIME_MAX_MESSAGE_BYTES_LIMIT = 20_000_000
+
 
 def _load_yaml_map(path: Path) -> dict:
     """Load a YAML file into a dict, or return {} on absence/parse error."""
@@ -377,6 +382,46 @@ def load_stt_config(config: dict[str, Any] | None = None) -> dict:
     """Return the ``stt`` section (speech-to-text routing; see app/gateway/stt.py)."""
     cfg = config if config is not None else CONFIG
     return cfg.get("stt", {}) or {}
+
+
+def load_realtime_config(config: dict[str, Any] | None = None) -> dict[str, float | int]:
+    """Return the bounded proxy limits for ``WEBSOCKET /v1/realtime``.
+
+    Reads the optional ``realtime`` section. Absent, invalid or out-of-range
+    values fall back to the documented defaults or are clamped, so a mistyped
+    limit can neither disable the idle watchdog nor allow an unbounded frame.
+    """
+    cfg = config if config is not None else CONFIG
+    section = cfg.get("realtime")
+    if not isinstance(section, dict):
+        section = {}
+
+    def _bounded(key: str, default: float, low: float, high: float) -> float:
+        raw = section.get(key, default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            logger.warning(
+                "⚠️  realtime.%s has invalid value %r; using default %s",
+                key, raw, default,
+            )
+            return default
+        if not math.isfinite(value):
+            return default
+        return max(low, min(high, value))
+
+    return {
+        "idle_timeout_seconds": _bounded("idle_timeout_seconds", 300.0, 1.0, 1800.0),
+        "max_message_bytes": int(
+            _bounded(
+                "max_message_bytes",
+                4_000_000.0,
+                1024.0,
+                float(REALTIME_MAX_MESSAGE_BYTES_LIMIT),
+            )
+        ),
+        "connect_timeout_seconds": _bounded("connect_timeout_seconds", 10.0, 1.0, 60.0),
+    }
 
 
 def load_grammar_config(config: dict[str, Any] | None = None) -> dict:

@@ -1,44 +1,44 @@
-# Per-provider configuratiebestanden — plan (2026-08-26, GEÏMPLEMENTEERD)
+# Per-provider configuration files — plan (2026-08-26, IMPLEMENTED)
 
-> Status: **geïmplementeerd** (2026-08-26, PR #3 / issue #1 fase F2).
-> Doel bereikt: één configuratiebestand per provider in plaats van de huidige
-> defaults/overrides-split tussen lokale en cloud-settings. Het
-> local/cloud-onderscheid is dan aan de **providernaam** te zien
+> Status: **implemented** (2026-08-26, PR #3 / issue #1 phase F2).
+> Goal achieved: one configuration file per provider instead of the current
+> defaults/overrides split between local and cloud settings. The
+> local/cloud distinction is then visible in the **provider name**
 > (`ai-kvm2-local`, `windows-gpu-local` vs `openrouter`, `google`, …).
-> Zie `docs/CONFIG_SCHEMA.md` (migratietabel) voor de eindstand.
+> See `docs/CONFIG_SCHEMA.md` (migration table) for the final state.
 
-## Huidige situatie (geverifieerd 2026-08-26)
+## Current situation (verified 2026-08-26)
 
-| Bestand | Inhoud | Probleem |
+| File | Content | Problem |
 |---|---|---|
-| `config/providers.settings.yaml` | provider defaults: base_url, api_key, timeout, model_prefixes, enabled | gescheiden van z'n overrides |
-| `config/providers.overrides.yaml` | per-provider overrides: catalog_url, catalog_allowlist (nvidia 40) | overrides leven apart van de provider |
-| `config/models.local.settings.yaml` | lokale registry: 23 modellen (path, context, ngl, kv_type, tensor_split, extra_args, switch policy) | apart van de lokale provider |
-| `config/models.cloud.overrides.yaml` | per-model: context_window + model_defaults (max_tokens/temperature/top_p/seed) voor cloud | apart van de cloud-providers |
-| `config/global.settings.yaml` | cross-cutting: proxy, queue, capture, failover, scaler, grammar, services, benchmark | blijft (geen provider-gebonden) |
-| `config/guardian.keys.yaml` | named API keys | blijft (geen provider-gebonden) |
+| `config/providers.settings.yaml` | provider defaults: base_url, api_key, timeout, model_prefixes, enabled | separate from its overrides |
+| `config/providers.overrides.yaml` | per-provider overrides: catalog_url, catalog_allowlist (nvidia 40) | overrides live apart from the provider |
+| `config/models.local.settings.yaml` | local registry: 23 models (path, context, ngl, kv_type, tensor_split, extra_args, switch policy) | separate from the local provider |
+| `config/models.cloud.overrides.yaml` | per-model: context_window + model_defaults (max_tokens/temperature/top_p/seed) for cloud | separate from the cloud providers |
+| `config/global.settings.yaml` | cross-cutting: proxy, queue, capture, failover, scaler, grammar, services, benchmark | stays (not provider-bound) |
+| `config/guardian.keys.yaml` | named API keys | stays (not provider-bound) |
 
-Lezers die op deze layout draaien: `app/paths.py` (pad-helpers),
+Readers running on this layout: `app/paths.py` (path helpers),
 `app/config_loader.py` (deep-merge providers.settings + overrides),
-`app/proxy/providers.py` (`_load_settings_config`, derive context_overrides
-uit `models.cloud.overrides.yaml`), `app/engine/manager.py` +
+`app/proxy/providers.py` (`_load_settings_config`, derives context_overrides
+from `models.cloud.overrides.yaml`), `app/engine/manager.py` +
 `app/local_inference/models.py` (models.local), `app/gateway/context_metadata.py`
 + `app/cloud_inference/routing.py` (context_window / model_defaults via
 `get_override`), plus `scripts/*` via `local_models_file()` /
 `models_cloud_overrides_file()`.
 
-## Doelbeeld
+## Target layout
 
 ```
 config/
-├─ global.settings.yaml          # cross-cutting (ongewijzigd)
-├─ guardian.keys.yaml            # keys (ongewijzigd)
-└─ providers/                    # NIEUW: één bestand per provider
-   ├─ ai-kvm2-local.settings.yaml    # = vroegere models.local.settings.yaml
-   │                                 #   + lokale provider-blok (base_url, management_url)
-   ├─ windows-gpu-local.settings.yaml     # Windows-host (later, zelfde vorm)
+├─ global.settings.yaml          # cross-cutting (unchanged)
+├─ guardian.keys.yaml            # keys (unchanged)
+└─ providers/                    # NEW: one file per provider
+   ├─ ai-kvm2-local.settings.yaml    # = former models.local.settings.yaml
+   │                                 #   + local provider block (base_url, management_url)
+   ├─ windows-gpu-local.settings.yaml     # Windows host (later, same shape)
    ├─ openrouter.settings.yaml       # base_url + api_key + prefixes + catalog_url
-   │                                 #   + per-model overrides (was models.cloud.overrides.yaml)
+   │                                 #   + realtime_url + per-model overrides
    ├─ nvidia.settings.yaml
    ├─ google.settings.yaml
    ├─ openai.settings.yaml
@@ -46,13 +46,14 @@ config/
    └─ groq.settings.yaml
 ```
 
-**Vorm van een provider-bestand** (alles van die provider op één plek):
+**Shape of a provider file** (everything for that provider in one place):
 
 ```yaml
 # openrouter.settings.yaml
 enabled: true
 base_url: https://openrouter.ai/api/v1
 api_key: ${OPENROUTER_API_KEY}
+realtime_url: https://openrouter.ai/api/alpha/realtime
 timeout_seconds: 1200
 service_tier_policy: lowest_cost  # OpenRouter-only; see CONFIG_SCHEMA.md §4c
 model_prefixes: [anthropic/, openai/, …]
@@ -70,8 +71,8 @@ models:                       # per-model overrides (was models.cloud.overrides.
 # ai-kvm2-local.settings.yaml
 enabled: true
 base_url: http://127.0.0.1:11440/v1
-management_url: http://127.0.0.1:11441   # manager-contract (later; zie GATEWAY_MANAGER_SPLIT.md)
-local: true                               # expliciete marker (naast de naam-suffix)
+management_url: http://127.0.0.1:11441   # manager contract (later; see GATEWAY_MANAGER_SPLIT.md)
+local: true                               # explicit marker (next to the name suffix)
 models:                       # was models.local.settings.yaml
   llama3.2-3b:
     path: /home/flip/models/llama3.2-3b.gguf
@@ -94,94 +95,104 @@ entry is ignored) and no fetch-failure warning is repeated on every interval.
 Omitting the key keeps discovery enabled. Contract and validation:
 `docs/CONFIG_SCHEMA.md` §4.
 
-**Overrides verdwijnen als apart bestand** — de defaults/overrides-merge
-laag vervalt; één bestand is de waarheid. Secrets blijven `${VAR}` in het
-bestand. Optioneel later: per provider een `*.overrides.yaml` ernaast voor
-omgeving-specifieke deltas, maar niet nu.
+### Realtime WebSocket endpoint
 
-## Wat verandert in de code (inschatting, NIET begonnen)
+A provider opts into `WEBSOCKET /v1/realtime` by declaring `realtime_url`, an
+`http(s)` URL that Guardian converts to `ws(s)` and dials with the provider API
+key after the destination-policy check (validated address pinned, Host/SNI
+preserved). Only `openrouter` currently declares one. Providers without the
+field refuse the route with `realtime_not_supported`; see
+`docs/CONFIG_SCHEMA.md` §16 and `docs/API_REFERENCE.md` for the client
+contract.
+
+**Overrides disappear as a separate file** — the defaults/overrides merge
+layer is dropped; one file is the truth. Secrets stay `${VAR}` in the file.
+Optional later: a `*.overrides.yaml` per provider alongside it for
+environment-specific deltas, but not now.
+
+## What changes in the code (estimate, NOT started)
 
 1. **`app/paths.py`**: `PROVIDERS_DIR = CONFIG_DIR / "providers"`,
    helpers `provider_settings_file(name)` + `provider_names()` (scan
-   `*.settings.yaml`); `local_models_file()` blijft bestaan maar resolvert
-   naar `providers/ai-kvm2-local.settings.yaml` (compat voor scripts/tests).
-2. **`app/config_loader.py`**: deep-merge van twee bestanden → directory-scan
-   (per provider één dict, geen merge-laag meer).
-3. **`app/proxy/providers.py`**: `_load_settings_config` leest de directory;
-   `context_overrides` / `model_defaults` komen uit het `models:`-blok van
-   de betreffende provider i.p.v. uit `models.cloud.overrides.yaml`.
+   `*.settings.yaml`); `local_models_file()` still exists but resolves to
+   `providers/ai-kvm2-local.settings.yaml` (compat for scripts/tests).
+2. **`app/config_loader.py`**: deep merge of two files → directory scan
+   (one dict per provider, no merge layer anymore).
+3. **`app/proxy/providers.py`**: `_load_settings_config` reads the directory;
+   `context_overrides` / `model_defaults` come from the `models:` block of
+   the respective provider instead of from `models.cloud.overrides.yaml`.
 4. **`app/engine/manager.py` + `app/local_inference/models.py`**: models
-   uit `providers/ai-kvm2-local.settings.yaml` (via helper; de manager blijft
-   dezelfde lezer gebruiken).
+   from `providers/ai-kvm2-local.settings.yaml` (via helper; the manager keeps
+   using the same reader).
 5. **`app/gateway/context_metadata.py` + `app/cloud_inference/routing.py`**:
-   `get_override` leest het provider-bestand.
-6. **Tests**: `tests/legacy` single-file settings_path blijft werken (de
-   explicit-path-constructor blijft); nieuwe unit-test voor de directory-scan
-   + naam-herkenning (`*-local` → lokale provider).
-7. **Migratie**: inhoud is bekend en klein (6 providers, 23 lokale modellen,
-   10 cloud overrides) — handmatige split of één migrationscript, daarna de
-   oude 4 bestanden verwijderen.
+   `get_override` reads the provider file.
+6. **Tests**: `tests/legacy` single-file settings_path keeps working (the
+   explicit-path constructor stays); new unit test for the directory scan
+   + name recognition (`*-local` → local provider).
+7. **Migration**: content is known and small (6 providers, 23 local models,
+   10 cloud overrides) — manual split or one migration script, then remove
+   the old 4 files.
 
-## Naamgeving / adressering (open punten)
+## Naming / addressing (open points)
 
-- Providernamen worden `ai-kvm2-local` en `windows-gpu-local` (operator 2026-08-26).
-- **Blijven lokale aliases bare-name werken** (bv. `llama3.2-3b` zonder
-  prefix)? Voorstel: ja — aliases blijven zoals nu; de provider-naam is de
-  register-naam. Volledige adressering `ai-kvm2-local/llama3.2-3b` kan
-  optioneel (zelfde patroon als `{provider}/{brand}/{model}` bij cloud).
-- `local: true` als expliciete marker naast de naam-suffix (robust tegen
-  hernoemen; routing gebruikt de marker, niet de string).
+- Provider names become `ai-kvm2-local` and `windows-gpu-local` (operator 2026-08-26).
+- **Do local aliases keep working by bare name** (e.g. `llama3.2-3b` without
+  a prefix)? Proposal: yes — aliases stay as now; the provider name is the
+  registry name. Full addressing `ai-kvm2-local/llama3.2-3b` can be
+  optional (same pattern as `{provider}/{brand}/{model}` for cloud).
+- `local: true` as an explicit marker next to the name suffix (robust against
+  renaming; routing uses the marker, not the string).
 
 ## Launch-settings ownership (phase B, 2026-10-25)
 
-Sinds phase B is de taakverdeling voor de managed lokale provider:
+Since phase B the division of tasks for the managed local provider is:
 
-- **Registry-bestand** (`ai-kvm2-local.settings.yaml`) bezit *identiteit*:
-  canonical modelnamen, per-model `brand:` (namespaced adressering) en de
-  top-level `aliases:`-surface. Sinds dezelfde datum worden bare namen niet
-  meer geadverteerd (namespaced-only advertising).
-- **Caretaker-bestand** (`caretaker-llamacpp/models.local.settings.yaml`)
-  bezit de launch/capability-settings: `path`, `context`, `ngl`, `kv_type`,
+- **Registry file** (`ai-kvm2-local.settings.yaml`) owns *identity*:
+  canonical model names, per-model `brand:` (namespaced addressing) and the
+  top-level `aliases:` surface. Since the same date bare names are no longer
+  advertised (namespaced-only advertising).
+- **Caretaker file** (`caretaker-llamacpp/models.local.settings.yaml`)
+  owns the launch/capability settings: `path`, `context`, `ngl`, `kv_type`,
   `tensor_split`, `mmproj`, `vision_*`, `spec_*`/`draft_*`,
   `default_enable_thinking`, `extra_args`, `total_layers`,
   `grammar_decoding`, `benchmark_context_limit`, `model_type`.
-- De registry adopteert die velden at-read-time via de top-level pointer
-  `launch_settings_file:` in het registry-bestand; expliciete waarden in het
-  registry-bestand winnen (override escape hatch). Ontbrekend/ongeldig
-  bronbestand = no-op. Zie `ModelRegistry._merge_launch_settings`.
-- **Nieuwe/modificeerde launch-instellingen horen in het caretaker-bestand** —
-  geen copies meer in het registry-bestand bijhouden.
+- The registry adopts those fields at read time via the top-level pointer
+  `launch_settings_file:` in the registry file; explicit values in the
+  registry file win (override escape hatch). Missing/invalid
+  source file = no-op. See `ModelRegistry._merge_launch_settings`.
+- **New/modified launch settings belong in the caretaker file** —
+  no more copies kept in the registry file.
 
-## Verhouding tot andere plannen
+## Relation to other plans
 
-- Dit is de **config-laag** van de provider-unificatie
-  (`docs/LAN_GPU_BACKENDS.md` + `docs/GATEWAY_MANAGER_SPLIT.md`): zodra
-  `local` een passieve provider-entry is, past de per-provider config
-  daarop; de `management_url`-velden hangen samen met de manager-split.
-- `docs/CONFIG_SCHEMA.md` (migratietabel) moet worden bijgewerkt zodra dit
-  gebouwd wordt: `providers.settings.yaml` / `providers.overrides.yaml` /
-  `models.local.settings.yaml` / `models.cloud.overrides.yaml` → vervangen
-  door `providers/*.settings.yaml`.
+- This is the **config layer** of the provider unification
+  (`docs/LAN_GPU_BACKENDS.md` + `docs/GATEWAY_MANAGER_SPLIT.md`): once
+  `local` is a passive provider entry, the per-provider config fits
+  onto it; the `management_url` fields relate to the manager split.
+- `docs/CONFIG_SCHEMA.md` (migration table) must be updated once this is
+  built: `providers.settings.yaml` / `providers.overrides.yaml` /
+  `models.local.settings.yaml` / `models.cloud.overrides.yaml` → replaced
+  by `providers/*.settings.yaml`.
 
-## Volgorde (voorstel)
+## Order (proposal)
 
-0. (eventueel) Fase 0 van de manager-split: registry/keuze/discovery
-   ontdraaien — dan is de config-split onafhankelijk bouwbaar.
-1. **Config-split zelf**: `providers/`-directory + lezers ombouwen + tests
-   + migratie van de 4 bestanden. Config-only voor de lezers? Nee — code
+0. (optionally) Phase 0 of the manager split: unwind registry/selection/discovery
+   — then the config split can be built independently.
+1. **Config split itself**: `providers/` directory + convert readers + tests
+   + migration of the 4 files. Config-only for the readers? No — code
    (paths/config_loader/providers) → gate + restart.
-2. Daarna pas de manager/Windows-stappen — de windows-gpu-local-provider kan dan
-   puur als nieuw provider-bestand bijkomen.
+2. Only then the manager/Windows steps — the windows-gpu-local provider can then
+   simply be added as a new provider file.
 
-## Verificatieplan (als het gebouwd wordt)
+## Verification plan (if it gets built)
 
-1. Full pytest + pre-restart gate groen.
-2. Na restart: `/v1/models` identiek aan vóór de migratie (zelfde lokale
-   aliases + zelfde cloud-entries + zelfde context-metadata).
-3. `openrouter/…` en lokaal alias → 200 (zelfde routing als voorheen).
-4. Catalog-refresh blijft werken; `credential_status` per provider klopt.
-5. Nieuwe provider toevoegen = één bestand in `config/providers/` + hot-
-   reload (geen restart) — de pay-off van de nieuwe layout.
+1. Full pytest + pre-restart gate green.
+2. After restart: `/v1/models` identical to before the migration (same local
+   aliases + same cloud entries + same context metadata).
+3. `openrouter/…` and a local alias → 200 (same routing as before).
+4. Catalog refresh keeps working; `credential_status` per provider is correct.
+5. Adding a new provider = one file in `config/providers/` + hot
+   reload (no restart) — the payoff of the new layout.
 
 ## `engine_urls` — engine-suffix routing (2026-12-08)
 

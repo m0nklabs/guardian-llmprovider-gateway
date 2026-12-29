@@ -108,6 +108,9 @@ class CloudProvider:
     # models actually reachable through its guardrails/privacy filters, e.g.
     # openrouter -> "/models/user". Empty/None -> "/models".
     catalog_url: str | None = None
+    # Realtime WebSocket upstream (e.g. OpenRouter's /api/alpha/realtime). Only
+    # providers that declare one can serve WEBSOCKET /v1/realtime.
+    realtime_url: str | None = None
     # Catalog discovery opt-out (default on). When False the catalog refresh
     # performs NO HTTP request for this provider and its catalogue stays empty
     # (no repeating fetch-failure warning). Explicit opt-out beats inferring
@@ -257,6 +260,10 @@ class ProviderRegistry:
             catalog_url = cfg.get("catalog_url")
             if isinstance(catalog_url, str):
                 catalog_url = catalog_url.strip() or None
+            realtime_url: str | None = None
+            raw_realtime_url = cfg.get("realtime_url")
+            if isinstance(raw_realtime_url, str):
+                realtime_url = raw_realtime_url.strip() or None
             # Explicit catalog-discovery opt-out (default: discovery enabled).
             # Quoted booleans are normalised like ``local``/``managed``; an
             # unparseable value fails open to the default with a warning.
@@ -352,6 +359,7 @@ class ProviderRegistry:
                 timeout_seconds=timeout,
                 extra_headers=extra_headers,
                 catalog_url=catalog_url,
+                realtime_url=realtime_url,
                 catalog_discovery=catalog_discovery,
                 catalog_allowlist=allowlist,
                 brand=brand,

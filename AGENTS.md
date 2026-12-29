@@ -171,4 +171,51 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 
 ## Lessons
 
+- **WebSocket auth is not an HTTP dependency (#263).** `HTTPBearer` does not
+  run on a WebSocket, so `WEBSOCKET /v1/realtime` uses
+  `verify_websocket_api_key`, which calls the shared `_authenticate_token` and
+  then sends the same HTTP-shaped status/`detail` denial via
+  `websocket.send_denial_response(...)` before returning `None`; the endpoint
+  must stop when that dependency returns `None` so it never accepts after a
+  refusal. Raising `WebSocketException` from the dependency surfaces as a 500
+  in uvicorn; declare the route as `("WEBSOCKET", path)` in `ROUTE_SCOPES` and
+  assert denial statuses in tests (`WebSocketDisconnect` alone hides 500 vs
+  4xx).
+- **Pin the WebSocket upstream address (#263).** After the destination policy
+  validates a provider URL, pass the validated IP as `host=` to
+  `websockets.connect` (URI hostname stays for `Host`/SNI) and disable
+  environment proxies; otherwise the dialler resolves the name a second time
+  and bypasses the HTTP guard's rebinding protection. The pinned websockets
+  16.0 client accepts `host` through `**kwargs` (forwarded to
+  `loop.create_connection`); a real loopback dial test pins this because the
+  other tests stub `ws_connect`. An oversized upstream frame raises
+  `ConnectionClosedError` with the 1009 close in `.sent` and `.rcvd` unset, so
+  the `upstream_closed` path must send the documented `message_too_large` error
+  event before forwarding 1009. WebSocket handshake tests also cover 429 and
+  503 through the shared admission core, not only 401/403. Both
+  `upstream.send()` and `upstream.recv()` can raise `ConnectionClosed` when the
+  provider ends a session; map both through the same `rcvd`-or-`sent` helper so
+  an in-flight client frame does not turn the provider's close into
+  `relay_failed`/1011. Cancel the relay's child tasks in a `finally` so
+  cancelling `serve()` also stops the idle watchdog. Realtime tests also
+  exercise the real `ProviderRegistry` resolution and canonicalisation, not
+  only the stub registry. `realtime.max_message_bytes` is clamped to
+  `config_loader.REALTIME_MAX_MESSAGE_BYTES_LIMIT` (20,000,000); uvicorn's
+  default `ws_max_size` is 16 MiB, so both proxy `uvicorn.Config` entry points
+  set `ws_max_size` to that limit (test_service_ports pins the production
+  wiring) — raise it with the ceiling or valid frames close before the app
+  bound. `_upstream_rejection_message` must actually scrub credentials:
+  `clean_log_value` only sanitises control characters, so it composes
+  `redact_secrets` plus the provider `api_key`; the rejection test includes
+  the fake key in the upstream body to keep the assertion non-vacuous.
+  Realtime refusal tests cover `model_not_found`,
+  `destination_policy_unavailable`, `provider_configuration_error` and
+  `relay_failed` with their documented 1008/1011 close codes. Pin the
+  `retryable` flag too: upstream handshake 429/503 are retryable, local
+  `_reject` refusals and `relay_failed` are not.
+- **Realtime catalog is separate from chat discovery (#263).** A provider's
+  `realtime_url` opts into the WS route; OpenRouter realtime models are listed
+  by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace
+  guardrail policies intersect. OpenAI realtime models can still 403 on a
+  provider-side moderation requirement while Gemini/ElevenLabs handshake.
 - **Guard markers must name actions, not announcements (#150).** `BACKEND_CONTACT_MARKERS` in `scripts/smoke_boot.py` matched `Entering`/`Exiting Maintenance Mode`, which `app/scheduler/manager.py` logs on every weekday 04:00–11:00 UTC window even when `services_to_stop` is blanked — so the guard false-fired every weekday morning. A marker belongs on the list only if the string is emitted *when* `app/` actually switches the backend, touches a systemd unit, frees GPU memory or kills a port holder; `tests/unit/test_smoke_boot.py` pins the list against the scheduler source's `logger.info` announcements so a re-added announcement marker fails the test by name.
