@@ -1,78 +1,78 @@
 # Guardian Config Schema — plan
 
-> Status: **IMPLEMENTED** (2026-08-21, PR #9 op branch `config-schema-catalog-url`)
-> Doel: `config/settings.yaml` strippen tot elke setting een eigen, duidelijk
-> bestand heeft — geen "alles.yaml" meer. Naamgeving: domain-first, sorteerbaar,
-> zelfbeschrijvend (operator: "bestandnamen moeten aan de buitenkant al duidelijk
-> zijn, makkelijk sorteerbaar, dir-benamingen als een pro").
+> Status: **IMPLEMENTED** (2026-08-21, PR #9 on branch `config-schema-catalog-url`)
+> Goal: strip `config/settings.yaml` down so every setting has its own clear
+> file — no more "everything.yaml". Naming: domain-first, sortable,
+> self-describing (operator: "file names must already be clear on the outside,
+> easy to sort, directory naming done like a pro").
 
-## 1. Naamgevingsconventie
+## 1. Naming convention
 
-Patroon: `<domain>.<kind>.<scope?>.yaml`, met een uitzondering voor models waar
-de scope vóór het kind staat: `<domain>.<scope>.<kind>.yaml`.
+Pattern: `<domain>.<kind>.<scope?>.yaml`, with an exception for models where
+the scope precedes the kind: `<domain>.<scope>.<kind>.yaml`.
 
-- **domain** — waar het over gaat: `global` (global infra/subsystem), `providers`
-  (cloud gateways), `models` (modellen), `guardian` (het product zelf: API keys).
-- **kind** — `settings` (defaults) of `overrides` (afwijkingen). Naam zegt het.
-- **scope** (bij models) — `local` of `cloud`, geplaatst ná domain en vóór kind:
+- **domain** — what it is about: `global` (global infra/subsystem), `providers`
+  (cloud gateways), `models` (models), `guardian` (the product itself: API keys).
+- **kind** — `settings` (defaults) or `overrides` (deviations). The name says it.
+- **scope** (for models) — `local` or `cloud`, placed after domain and before kind:
   `models.cloud.settings.yaml`, `models.local.overrides.yaml`.
-- **entity-vorm** (bij guardian): het bestand stelt geen "settings/overrides"
-  voor maar een concrete entiteit (identiteiten/keys): `guardian.keys.yaml`.
+- **entity form** (for guardian): the file does not represent "settings/overrides"
+  but a concrete entity (identities/keys): `guardian.keys.yaml`.
 
-Dus de twee schema's:
-- generiek: `<domain>.<kind>.yaml` (bijv. `global.settings.yaml`, `providers.overrides.yaml`)
-- models:  `<domain>.<scope>.<kind>.yaml` (bijv. `models.cloud.overrides.yaml`)
-- entity:  `<domain>.<entity>.yaml`     (bijv. `guardian.keys.yaml`)
+So the two schemas:
+- generic: `<domain>.<kind>.yaml` (e.g. `global.settings.yaml`, `providers.overrides.yaml`)
+- models:  `<domain>.<scope>.<kind>.yaml` (e.g. `models.cloud.overrides.yaml`)
+- entity:  `<domain>.<entity>.yaml`     (e.g. `guardian.keys.yaml`)
 
-Sorteerbaar: per domain gegroepeerd (global → guardian → models → providers),
-binnen models cloud vóór local. Je ziet in één oogopslag wat defaults vs afwijkingen is.
+Sortable: grouped per domain (global → guardian → models → providers),
+within models cloud before local. You can see at a glance what is defaults vs deviations.
 
 ```
 config/
-├─ .env                            # SECRETS + machine-paden (${VAR}-expansie)
+├─ .env                            # SECRETS + machine paths (${VAR} expansion)
 ├─ global.settings.yaml            # GLOBAL: proxy/queue/timeouts/scaler/capture/grammar/cloud_retry/failover/benchmark/services
 ├─ guardian.keys.yaml              # Guardian API keys (36, cloud_gateway_access)
-└─ providers/                      # EÉN bestand per provider (F2, docs/CONFIG_PROVIDER_FILES.md)
-   ├─ ai-kvm2-local.settings.yaml  # lokale provider: base_url + models/aliases/guardian registry
+└─ providers/                      # ONE file per provider (F2, docs/CONFIG_PROVIDER_FILES.md)
+   ├─ ai-kvm2-local.settings.yaml  # local provider: base_url + models/aliases/guardian registry
    ├─ openrouter.settings.yaml     # base_url/api_key/timeout/prefixes + catalog_url + models:-overrides
-   ├─ nvidia.settings.yaml         # idem + catalog_allowlist + models:-overrides
+   ├─ nvidia.settings.yaml         # same + catalog_allowlist + models:-overrides
    ├─ google.settings.yaml
    ├─ openai.settings.yaml         # + models:-overrides (gpt-4o etc.)
    ├─ poolside.settings.yaml
    └─ groq.settings.yaml
 
-# F2 (2026-08-26) vervangt: providers.settings.yaml + providers.overrides.yaml +
-#   models.local.settings.yaml + models.cloud.overrides.yaml door de providers/
-#   directory (één document per provider, incl. per-model overrides in `models:`).
-# Gereserveerd (nog NIET meegeleverd — nog geen runtime-consumer):
+# F2 (2026-08-26) replaces: providers.settings.yaml + providers.overrides.yaml +
+#   models.local.settings.yaml + models.cloud.overrides.yaml with the providers/
+#   directory (one document per provider, incl. per-model overrides in `models:`).
+# Reserved (NOT shipped yet — no runtime consumer yet):
 #   models.cloud.settings.yaml  (cloud model defaults)
-#   models.local.overrides.yaml (lokale model afwijkingen)
+#   models.local.overrides.yaml (local model overrides)
 ```
 
-## 2. Volledig config-landschap (huidig → nieuw)
+## 2. Complete config landscape (current → new)
 
-| Huidig | Nieuw | Rol |
+| Current | New | Role |
 |---|---|---|
-| `.env` | `.env` (ongewijzigd) | secrets + machine |
-| `guardian_apikeys.yaml` | `guardian.keys.yaml` | Guardian keys — compat-symlink verwijderd 2026-08-22 |
-| `local_models.yaml` (+ symlink `models.yaml`) | `providers/ai-kvm2-local.settings.yaml` | lokale registry (`local_models.yaml` symlink wijst nu naar de provider-file) |
-| `cloud_models.yaml` | *(per-provider `models:`-blok, F2)* | cloud model afwijkingen + sampling/context — compat-symlink verwijderd 2026-08-22 |
-| `providers.settings.yaml` + `providers.overrides.yaml` | `providers/<naam>.settings.yaml` | één bestand per provider (F2, 2026-08-26) |
-| `models.local.settings.yaml` | `providers/ai-kvm2-local.settings.yaml` | lokale registry (models/aliases/guardian in de lokale provider-file) |
-| `models.cloud.overrides.yaml` | `providers/<naam>.settings.yaml` → `models:`-blok | per-model overrides bij de juiste provider (F2) |
-| *(nieuw, gereserveerd)* | `models.cloud.settings.yaml` | cloud model defaults — **nog geen consumer, nog niet geleverd** |
-| *(nieuw, gereserveerd)* | `models.local.overrides.yaml` | lokale model afwijkingen — **nog geen consumer, nog niet geleverd** |
-| `providers.*` in settings.yaml | `providers/<naam>.settings.yaml` | provider config |
+| `.env` | `.env` (unchanged) | secrets + machine |
+| `guardian_apikeys.yaml` | `guardian.keys.yaml` | Guardian keys — compat symlink removed 2026-08-22 |
+| `local_models.yaml` (+ symlink `models.yaml`) | `providers/ai-kvm2-local.settings.yaml` | local registry (`local_models.yaml` symlink now points to the provider file) |
+| `cloud_models.yaml` | *(per-provider `models:` block, F2)* | cloud model overrides + sampling/context — compat symlink removed 2026-08-22 |
+| `providers.settings.yaml` + `providers.overrides.yaml` | `providers/<name>.settings.yaml` | one file per provider (F2, 2026-08-26) |
+| `models.local.settings.yaml` | `providers/ai-kvm2-local.settings.yaml` | local registry (models/aliases/guardian in the local provider file) |
+| `models.cloud.overrides.yaml` | `providers/<name>.settings.yaml` → `models:` block | per-model overrides with the correct provider (F2) |
+| *(new, reserved)* | `models.cloud.settings.yaml` | cloud model defaults — **no consumer yet, not delivered yet** |
+| *(new, reserved)* | `models.local.overrides.yaml` | local model overrides — **no consumer yet, not delivered yet** |
+| `providers.*` in settings.yaml | `providers/<name>.settings.yaml` | provider config |
 | `settings.yaml` | `global.settings.yaml` | global infra + subsystem |
-| `api_keys.json`, `cloud_keys.json`, `models.yaml`, `benchmark_models.json` | *(verwijderd 2026-08-22)* | legacy — vervangen door `guardian.keys.yaml` resp. `providers/ai-kvm2-local.settings.yaml`; zie `.scratch/cleanup/legacy-config/` |
-| `current_model.args/.sig`, `data/cloud_catalog_cache.json` | ongew. | runtime, niet hand-editeerbaar |
+| `api_keys.json`, `cloud_keys.json`, `models.yaml`, `benchmark_models.json` | *(removed 2026-08-22)* | legacy — replaced by `guardian.keys.yaml` and `providers/ai-kvm2-local.settings.yaml` respectively; see `.scratch/cleanup/legacy-config/` |
+| `current_model.args/.sig`, `data/cloud_catalog_cache.json` | unchanged | runtime, not hand-editable |
 
-## 3. Mapping: waar elke settings.yaml-key heen gaat
+## 3. Mapping: where each settings.yaml key goes
 
-| Huidige key | Nieuwe plek |
+| Current key | New location |
 |---|---|
-| `providers` | `providers/<naam>.settings.yaml` — één document per provider (F2) |
-| `context_overrides` | per-provider `models:`-blok (context_window) — was `models.cloud.overrides.yaml` |
+| `providers` | `providers/<name>.settings.yaml` — one document per provider (F2) |
+| `context_overrides` | per-provider `models:` block (context_window) — was `models.cloud.overrides.yaml` |
 | `proxy`, `services`, `services_to_stop`, `services_control`, `queue`, `timeouts`, `scaler`, `benchmark` | `global.settings.yaml` |
 | `capture`, `grammar`, `cloud_retry`, `failover_health` | `global.settings.yaml` |
 | `failover_groups` (failover.py) | `global.settings.yaml` |
@@ -204,7 +204,7 @@ Sources: [OpenRouter service tiers](https://openrouter.ai/docs/guides/features/s
 [provider routing](https://openrouter.ai/docs/guides/routing/provider-selection.md),
 [free variant](https://openrouter.ai/docs/guides/routing/model-variants/free.md).
 
-## 5. Wie leest de huidige settings.yaml (consumers-impact)
+## 5. Who reads the current settings.yaml (consumer impact)
 
 | Key | Reader |
 |---|---|
@@ -223,62 +223,62 @@ Sources: [OpenRouter service tiers](https://openrouter.ai/docs/guides/features/s
 | `services_to_stop`, `services_control` | `scheduler/manager.py` |
 | `failover_groups` | `proxy/failover.py` |
 
-`app/config_loader.py` = centrale leesswitch: merges de nieuwe files tot het
-bestaande config-dict, zodat alle `.get("key")`-reads intact blijven.
+`app/config_loader.py` = central read switch: merges the new files into the
+existing config dict, so all `.get("key")` reads remain intact.
 
-## 6. Migratiestappen (operator: directe volledige cutoff)
+## 6. Migration steps (operator: direct full cutoff)
 
 1. **Backup**: `cp config/settings.yaml config/settings.yaml.bak` (rollback).
-2. **Nieuwe files aanmaken** volgens §1, inhoud herverdeeld uit §3. Overrides
-   en cloud-defaults starten als lege templates.
-3. **Compat-symlinks** (kortstondig) zodat hardcoded `paths.py`-verwijzingen
-   blijven werken: `models.yaml`, `local_models.yaml`, `cloud_models.yaml`,
-   `settings.yaml`, `guardian_apikeys.yaml` → symlink naar nieuwe namen.
-   (**Uiteindelijke stand 2026-08-22:** alleen `local_models.yaml` bestaat
-   nog als compat-symlink; `models.yaml`, `settings.yaml`,
-   `cloud_models.yaml`, `guardian_apikeys.yaml` zijn verwijderd — de code
-   wijst via de `app/paths.py`-resolvers naar de canonieke namen.)
-4. **`config_loader.py`**: lees + merge `global.settings.yaml` →
-   `providers.settings.yaml` → `providers.overrides.yaml` (overrides winnen)
-   tot hetzelfde config-dict. Alle consumers blijven werken.
-5. **`providers.py`**: leest `providers.settings.yaml` + `providers.overrides.yaml`;
-   `CloudProvider` krijgt `catalog_url`.
+2. **Create new files** according to §1, with content redistributed from §3.
+   Overrides and cloud defaults start as empty templates.
+3. **Compat symlinks** (short-lived) so hardcoded `paths.py` references keep
+   working: `models.yaml`, `local_models.yaml`, `cloud_models.yaml`,
+   `settings.yaml`, `guardian_apikeys.yaml` → symlink to the new names.
+   (**Final state 2026-08-22:** only `local_models.yaml` still exists as a
+   compat symlink; `models.yaml`, `settings.yaml`, `cloud_models.yaml` and
+   `guardian_apikeys.yaml` have been removed — the code points to the
+   canonical names through the `app/paths.py` resolvers.)
+4. **`config_loader.py`**: read + merge `global.settings.yaml` →
+   `providers.settings.yaml` → `providers.overrides.yaml` (overrides win)
+   into the same config dict. All consumers keep working.
+5. **`providers.py`**: reads `providers.settings.yaml` + `providers.overrides.yaml`;
+   `CloudProvider` gains `catalog_url`.
 6. **`cloud_catalog.py`**: `catalog_url or "/models"`.
-7. **Directe files-lezers/-schrijvers omzetten** (copilot-review pt3 — deze
-   bypassen `config_loader.py` en openen `config/settings.yaml` rechtstreeks;
-   ze breken als de compat-symlink wegvalt, en scaler/guardianctl kunnen naar de
-   verkeerde laag schrijven):
-   - `app/proxy/scaler.py` (regels 73/161/181) — leest én schrijft `:73`+profielen
-   - `app/capture/config.py` (`:254`) — leest capture-blok
-   - `app/scheduler/manager.py` (`:25`) — leest services/services_to_stop/benchmark
-   - `app/proxy/failover.py` (`:283`) — leest failover_groups
-   - `scripts/guardianctl.py` (`:34`) — leest/schrijft capture-cli
-   Elke lezer moet naar de juiste nieuwe file wijzen (global vs providers), elke
-   schrijver naar de juiste overrides-laag. Dit is een expliciete, geteste stap —
-   niet weg te redeneren achter de compat-symlink.
-8. **`paths.py`**: update naar nieuwe bestandsnamen; symlinks na succesvolle
-   liveswitch ingekort tot de echte namen en `settings.yaml.bak` verwijderd.
-9. **`pre_restart_check.py`** (4 gates) vóór restart; daarna restart.
-10. Recovery bij falen: `cp settings.yaml.bak config/settings.yaml` terug +
-    legacy paden herstellen (geen self-heal — zie AGENTS.md).
+7. **Convert direct file readers/writers** (copilot review pt3 — these bypass
+   `config_loader.py` and open `config/settings.yaml` directly; they break if
+   the compat symlink goes away, and scaler/guardianctl can write to the wrong
+   layer):
+   - `app/proxy/scaler.py` (lines 73/161/181) — reads and writes `:73` + profiles
+   - `app/capture/config.py` (`:254`) — reads the capture block
+   - `app/scheduler/manager.py` (`:25`) — reads services/services_to_stop/benchmark
+   - `app/proxy/failover.py` (`:283`) — reads failover_groups
+   - `scripts/guardianctl.py` (`:34`) — reads/writes the capture CLI
+   Every reader must point to the correct new file (global vs providers), every
+   writer to the correct overrides layer. This is an explicit, tested step — not
+   something to argue away behind the compat symlink.
+8. **`paths.py`**: update to the new file names; after a successful live switch,
+   shorten the symlinks to the real names and remove `settings.yaml.bak`.
+9. **`pre_restart_check.py`** (4 gates) before restart; then restart.
+10. Recovery on failure: restore `cp settings.yaml.bak config/settings.yaml` +
+    restore the legacy paths (no self-heal — see AGENTS.md).
 
 ## 7. Tests
 
-- `test_config_reload.py`: leest + merge van de nieuwe files (global, providers
-  settings+overrides), overrides winnen.
+- `test_config_reload.py`: reads + merges the new files (global, providers
+  settings+overrides), overrides win.
 - `test_providers.py`: `CloudProvider.catalog_url` default `/models`, override
-  gerespecteerd.
-- `test_cloud_catalog.py`: `refresh_provider` gebruikt `catalog_url` indien gezet.
-- Bestaande suite 100% groen (merged dict houdt top-level keys compatibel).
+  respected.
+- `test_cloud_catalog.py`: `refresh_provider` uses `catalog_url` when set.
+- Existing suite 100% green (merged dict keeps top-level keys compatible).
 
-## 8. Risico's & mitigatie
+## 8. Risks & mitigation
 
-- **Crash bij restart door gemiste reference** → directe cutoff (operators keus).
-  Mitigatie: backup (§6.1), compat-symlinks (§6.3), merged-dict (§6.4), gate
-  (§6.8), recovery (§6.9).
-- **`/models/user` filter** → eerste `providers.overrides.yaml` entry: `catalog_url`.
-- **`model_defaults` uit cloud_keys.json** (temp/top_p/max_tokens/seed) →
-  `models.cloud.overrides.yaml` vóór verwijdering van cloud_keys.json.
+- **Crash on restart due to a missed reference** → direct cutoff (operator's
+  choice). Mitigation: backup (§6.1), compat symlinks (§6.3), merged dict (§6.4),
+  gate (§6.8), recovery (§6.9).
+- **`/models/user` filter** → first `providers.overrides.yaml` entry: `catalog_url`.
+- **`model_defaults` from cloud_keys.json** (temp/top_p/max_tokens/seed) →
+  `models.cloud.overrides.yaml` before removal of cloud_keys.json.
 
 ## 9. `auth` — privilege scopes (G1-01, 2026-10-28)
 
@@ -465,6 +465,8 @@ Rules:
   absolute `catalog_url`) — otherwise `credential_foreign_destination`. A
   credentialed request without a declared owner fails closed
   (`credential_without_owner`). Provider A's key can never reach provider B.
+  `realtime_url` is one of those own URLs; the WebSocket relay also checks it
+  at handshake time with the DNS-aware destination policy.
 - **TLS verification is mandatory.** The guard never sets `verify`, so httpx's
   default certificate and hostname verification stays in force, and SNI is the
   approved hostname even when the connection is pinned to an address. There is
@@ -741,3 +743,50 @@ immediately and is never held to the deadline.
 * Clients must allow the wait too: a client whose own request timeout is shorter
   than `activation_deadline_seconds` will time out before Guardian answers. Nginx
   in this deployment is `proxy_read_timeout 1h`, so it is not the constraint.
+
+## 16. `realtime` — WebSocket voice relay bounds and `realtime_url` (G5, 2026-12-29)
+
+Source of record: `app/proxy/realtime.py`, `app/proxy/auth.py`
+(`verify_websocket_api_key`), `app/config_loader.py:load_realtime_config`.
+The route is `WEBSOCKET /v1/realtime`; the client contract is in
+`docs/API_REFERENCE.md`.
+
+**Provider field.** A cloud provider that declares `realtime_url` can serve
+the route. The value is an `http(s)` URL; Guardian converts `https` to `wss`
+and `http` to `ws`, appends exactly one `model` query parameter, and dials it
+directly with the provider API key after the destination-policy check,
+pinning the validated address while keeping Host/SNI at the configured
+hostname. The field is one of the provider's own destinations for `destination_policy`
+(structural validation at configuration load, DNS-aware check at handshake
+time). Currently only `config/providers/openrouter.settings.yaml` declares one:
+`https://openrouter.ai/api/alpha/realtime`. Providers without the field keep
+returning `realtime_not_supported` for the WebSocket route.
+
+**Global section.** Optional `realtime` section in `global.settings.yaml`:
+
+```yaml
+realtime:
+  idle_timeout_seconds: 300
+  max_message_bytes: 4000000
+  connect_timeout_seconds: 10
+```
+
+| Key | Default | Bounds | Meaning |
+| --- | --- | --- | --- |
+| `realtime.idle_timeout_seconds` | `300` | `1`–`1800` | No frame in either direction for this long closes the session with code `1000`, reason `idle timeout` |
+| `realtime.max_message_bytes` | `4000000` | `1024`–`20000000` | Per-frame ceiling in both directions; the upstream `max_size` is the same value. An oversized frame closes with code `1009` |
+| `realtime.connect_timeout_seconds` | `10` | `1`–`60` | Upstream WebSocket handshake timeout |
+
+Rules:
+
+- Absent section/key → the documented default.
+- Non-numeric or non-finite value → the default with a warning.
+- Out-of-range value → clamped to the nearest bound; `0`/negative is not an
+  "off" switch (clamped to the floor).
+- Values are read per WebSocket handshake (`load_limits()`), so
+  `POST /api/config/reload` retunes the next session without a restart;
+  already-connected sessions keep the limits they started with.
+- OpenRouter's own session limits remain in force (30-minute maximum, 5-minute
+  idle close, one upstream provider per session). Guardian does not fail over
+  mid-session and does not capture, log or meter payload frames in this
+  release.

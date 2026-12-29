@@ -3,6 +3,9 @@
 # block; they were formerly part of config/models.cloud.overrides.yaml.
 enabled: true
 base_url: https://openrouter.ai/api/v1
+# Realtime (alpha) WebSocket upstream; Guardian rewrites https to wss and adds
+# the requested model query parameter. Requires realtime access on the key.
+realtime_url: https://openrouter.ai/api/alpha/realtime
 api_key: ${OPENROUTER_API_KEY}
 timeout_seconds: 1200
 # Cheapest eligible price-sorted upstream endpoints under account/request

@@ -547,15 +547,18 @@ def test_scope_declaration_is_public_iff_no_auth_dependency(collected):
     assert not problems, "route authentication and declared scope disagree:\n  " + "\n  ".join(problems)
 
 
+_AUTH_DEPENDENCY_NAMES = ("verify_api_key", "verify_websocket_api_key")
+
+
 def _route_has_auth_dependency(route) -> bool:
-    """True when ``verify_api_key`` appears anywhere in the route's dependants."""
+    """True when an auth dependency appears anywhere in the route's dependants."""
     stack = [getattr(route, "dependant", None)]
     while stack:
         dependant = stack.pop()
         if dependant is None:
             continue
         call = getattr(dependant, "call", None)
-        if getattr(call, "__name__", "") == "verify_api_key":
+        if getattr(call, "__name__", "") in _AUTH_DEPENDENCY_NAMES:
             return True
         stack.extend(getattr(dependant, "dependencies", []) or [])
     return False

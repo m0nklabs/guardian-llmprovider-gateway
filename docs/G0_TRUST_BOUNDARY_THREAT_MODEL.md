@@ -111,7 +111,7 @@ design in `AGENTS.md` ("TLS: nginx stream TLS preread multiplexes both
 
 | Property | Value |
 | --- | --- |
-| Authenticates | Every protected route: one flat `verify_api_key` dependency (`app/proxy/auth.py:411`), resolved against a single key store `config/guardian.keys.yaml` (first candidate in `app/paths.py:guardian_apikeys_file()`), file mode `-rw-------`. |
+| Authenticates | Every protected route: HTTP routes use `verify_api_key` and `WEBSOCKET /v1/realtime` uses `verify_websocket_api_key`; both end in the shared authenticator (`app/proxy/auth.py:_authenticate_token`), resolved against a single key store `config/guardian.keys.yaml` (first candidate in `app/paths.py:guardian_apikeys_file()`), file mode `-rw-------`. The WebSocket upgrade is refused before accept with the HTTP-shaped denial response. |
 | Key sources accepted | `Authorization: Bearer`, `x-api-key`, `api-key` — `app/proxy/auth.py:221-234`. |
 | Plaintext | Guardian terminates TLS for `:11435`; nothing leaves the process unencrypted except the loopback/LAN hops below. |
 | Reachable if compromised | Everything: cloud provider credentials (`.env`), the caretaker key, all capture data, and — through `sudo systemctl` — backend lifecycle. See H9. |

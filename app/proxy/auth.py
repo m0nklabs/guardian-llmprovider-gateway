@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 import yaml
-from fastapi import HTTPException, Request, Security
+from fastapi import HTTPException, Request, Security, WebSocket
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.status import HTTP_401_UNAUTHORIZED
 
@@ -112,11 +112,14 @@ def _request_client_address(request: Request) -> tuple[str | None, int | None]:
 
 
 def _request_method(request: Request) -> str | None:
-    """Extract the HTTP method when the request object exposes it."""
+    """Extract the HTTP method, or ``WEBSOCKET`` for a WebSocket handshake."""
     method = getattr(request, "method", None)
-    if not isinstance(method, str) or not method.strip():
-        return None
-    return method
+    if isinstance(method, str) and method.strip():
+        return method
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and scope.get("type") == "websocket":
+        return "WEBSOCKET"
+    return None
 
 
 def _request_path(request: Request) -> str | None:
@@ -710,12 +713,13 @@ def generate_api_key(
     logger.info("Generated new API key for '%s'", clean_log_value(name))
     return api_key
 
-async def verify_api_key(request: Request, creds: HTTPAuthorizationCredentials | None = Security(security_scheme)):
+async def _authenticate_token(request: Any, token: str | None, header_name: str | None) -> str:
+    """Shared credential, scope, admission and attribution core.
+
+    Both the HTTP dependency and the WebSocket dependency end here, so a
+    realtime handshake and an ordinary request are authorized by the same code
+    path; only how the token is transported differs.
     """
-    Verify API key from Bearer token or Anthropic-style API key headers.
-    Returns the metadata associated with the key (including name).
-    """
-    token, header_name = _extract_api_key(request, creds)
     set_request_auth_context(
         request,
         build_request_auth_context(
@@ -797,3 +801,72 @@ async def verify_api_key(request: Request, creds: HTTPAuthorizationCredentials |
         detail="Invalid API Key",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+async def verify_api_key(request: Request, creds: HTTPAuthorizationCredentials | None = Security(security_scheme)):
+    """Verify API key from Bearer token or Anthropic-style API key headers.
+
+    Returns the metadata associated with the key (including name).
+    """
+    token, header_name = _extract_api_key(request, creds)
+    return await _authenticate_token(request, token, header_name)
+
+
+def _extract_websocket_api_key(websocket: WebSocket) -> tuple[str | None, str | None]:
+    """Read the same accepted credential forms from a WebSocket handshake."""
+    authorization = websocket.headers.get("authorization")
+    if authorization:
+        scheme, _, credentials = authorization.partition(" ")
+        if scheme.lower() == "bearer" and credentials.strip():
+            return credentials.strip(), "authorization"
+    for header_name in ("x-api-key", "api-key"):
+        value = websocket.headers.get(header_name)
+        if value and value.strip():
+            return value.strip(), header_name
+    return None, None
+
+
+async def _deny_websocket_handshake(websocket: WebSocket, exc: HTTPException) -> None:
+    """Refuse an upgrade with the HTTP-shaped status and body HTTP callers get.
+
+    Starlette/uvicorn expose the ``websocket.http.response`` denial extension,
+    which lets an authenticated failure keep its real 401/403/429/503 status
+    and JSON ``detail`` in the upgrade response instead of surfacing as a 500
+    exception. Servers without the extension get the protocol's bare 403
+    upgrade refusal via a pre-accept close.
+    """
+    extensions = websocket.scope.get("extensions") or {}
+    if "websocket.http.response" in extensions:
+        try:
+            from starlette.responses import JSONResponse
+
+            await websocket.send_denial_response(
+                JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": exc.detail},
+                    headers=exc.headers or None,
+                )
+            )
+            return
+        except RuntimeError:
+            pass
+    try:
+        await websocket.close(code=1008)
+    except RuntimeError:
+        pass
+
+
+async def verify_websocket_api_key(websocket: WebSocket) -> str | None:
+    """Authenticate a WebSocket handshake before it is accepted.
+
+    Scope, rate limiting and audit use the shared core, so a handshake cannot
+    get around either. A failed check sends the HTTP-shaped denial response
+    (same status and ``detail`` body as HTTP) and returns ``None`` so the
+    endpoint does not run; only a valid handshake reaches ``accept``.
+    """
+    token, header_name = _extract_websocket_api_key(websocket)
+    try:
+        return await _authenticate_token(websocket, token, header_name)
+    except HTTPException as exc:
+        await _deny_websocket_handshake(websocket, exc)
+        return None

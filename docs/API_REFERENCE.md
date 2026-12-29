@@ -38,7 +38,7 @@ Every key carries zero or more scopes in its `metadata.scopes` list:
 
 | Scope | Authorizes |
 | --- | --- |
-| `client` | inference, model discovery, own-request queue status/cancel |
+| `client` | inference, model discovery, realtime voice, own-request queue status/cancel |
 | `operator` | `/admin/load`, `/admin/unload`, read-only dashboard data (`GET /api/stats`, `/api/keys`, `/api/cloud/catalog`, `/api/benchmark`) (implies `client`) |
 | `admin` | key minting (`POST /api/keys`), `/api/config/reload`, cloud provider/scaler/session/status diagnostics (implies `operator`, `client`, `capture-export`) |
 | `capture-export` | `/api/capture/status`, `/api/capture/rotate`, capture WAL export |
@@ -342,6 +342,34 @@ Common statuses:
     A request terminated at the window's edge carries `reason: "drain_timeout"`
     and a `message` saying it was terminated rather than never started.
 - `410`: legacy benchmark start/stop endpoints are disabled
+
+### Realtime WebSocket errors
+
+`WEBSOCKET /v1/realtime` is a WebSocket upgrade. A failure **before the
+handshake is accepted** — missing/invalid key (`401`), wrong scope (`403`),
+exhausted request-rate budget (`429`) or admission misconfiguration (`503`) —
+is refused with the server's WebSocket HTTP denial response: the same status
+and `{"detail": ...}` JSON body an HTTP route returns (Starlette/uvicorn
+`websocket.http.response`). A server without that extension gets the bare
+upgrade refusal. Once a valid handshake is accepted, failures arrive as OpenAI
+Realtime-style `error` events followed by a close frame:
+
+```json
+{"type": "error",
+ "error": {"type": "upstream_error", "code": "upstream_rejected",
+           "message": "upstream rejected realtime handshake: HTTP 403: ...",
+           "retryable": false, "status": 403}}
+```
+
+`type` is `invalid_request_error` for caller/configuration refusals,
+`upstream_error` for a failed upstream dial and `server_error` for a relay
+failure. `code` is one of `invalid_request`, `model_not_found`,
+`model_not_allowed`, `realtime_not_supported`, `provider_not_configured`,
+`destination_not_allowed`, `destination_policy_unavailable`,
+`provider_configuration_error`, `upstream_rejected`, `upstream_unavailable`,
+`message_too_large` or `relay_failed`. `retryable` is present where the gateway
+knows: `upstream_unavailable` and upstream `429`/`503` rejections are retryable;
+local refusals are not. See the realtime endpoint section for close codes.
 
 ## Proxy Surface (`:11434`)
 
@@ -947,6 +975,76 @@ through verbatim (ISO-639-1; the Qwen name mapping is engine-specific). A
 cloud attempt runs before the local engine chain; any cloud failure falls
 through to the local engines unchanged. With the switch off (default) or no
 `model` field, behavior is identical to the pre-forwarding route.
+
+### Realtime voice (WebSocket)
+
+| Method | Path | Queued | Purpose |
+| --- | --- | --- | --- |
+| `WEBSOCKET` | `/v1/realtime?model=<address>` | No | Relay one authenticated realtime-voice session to a provider's realtime endpoint |
+
+Realtime is a session-aware WebSocket passthrough (G5). The client connects to
+`wss://<guardian>/v1/realtime?model=<address>` using the same credential headers
+as ordinary requests (`Authorization: Bearer <token>`, `x-api-key`, or
+`api-key`), with a key holding the route's `client` scope. The handshake is
+authenticated, scoped, model-allowlist-checked (`allowed_models` is matched
+against the public `model` value sent here), rate-limited and authorized
+through the same auth core as HTTP routes. Authentication happens **before** the
+WebSocket upgrade is accepted; a refusal is returned as the HTTP-shaped
+upgrade denial (same status and `detail` body as HTTP), not as an
+accepted-then-closed session.
+
+The model address is the ordinary `{provider}/{brand}/{model}` form. The
+provider must declare `realtime_url` in its provider file; currently only
+`openrouter` does. Guardian resolves the provider, strips the leading
+`openrouter/` serving prefix and connects to
+`realtime_url?model=<upstream-model>` (for example
+`?model=openrouter/google/gemini-4-live` → upstream
+`?model=google/gemini-4-live`). Exactly one non-empty `model` query parameter
+is accepted; any other query parameter is refused. The configured provider API
+key is sent as the upstream `Authorization: Bearer` header. The upstream
+catalog decides which models are available; the OpenRouter realtime catalog is
+separate from its ordinary `/api/v1/models/user` list, and the OpenAI realtime
+models may require a provider-side moderation exemption.
+
+Relay contract:
+
+- After a successful upstream connection, text and binary frames are forwarded
+  in both directions without interpretation. Client events follow the upstream
+  provider's protocol (OpenAI Realtime schema for the Gemini/OpenRouter models,
+  native protocol for GPT-Live).
+- One upstream session per client session, chosen at handshake time. There is
+  **no** mid-session provider failover, no response cache and no payload
+  capture. Frame content is never logged, stored or audited; session open/close
+  metadata (key name, public model, provider, duration, close code) is logged.
+  This first release has no per-session usage/cost accounting, and the HTTP
+  audit/usage-accounting middleware does not yet record WebSocket sessions.
+- The upstream URL is checked against the configured `destination_policy`
+  (DNS-aware `check` at handshake time) before dialling. The relay dials the
+  validated address directly, ignoring environment proxy settings, and keeps
+  the URI hostname for the `Host` header and TLS SNI, so a changed DNS answer
+  cannot redirect the connection.
+- Upstream limits still apply and can end a session early: OpenRouter realtime
+  sessions have a 30-minute maximum and close after 5 minutes without frames
+  in either direction.
+
+Bounds (`realtime` section of `global.settings.yaml`):
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `realtime.idle_timeout_seconds` | `300` | `1`–`1800` | Close the client session with code `1000`, reason `idle timeout`, after this long with no frame in either direction |
+| `realtime.max_message_bytes` | `4000000` | `1024`–`20000000` | Maximum size of one frame in either direction; an oversized frame gets an `error` event with code `message_too_large` and close code `1009` |
+| `realtime.connect_timeout_seconds` | `10` | `1`–`60` | Upstream WebSocket handshake timeout |
+
+Errors and close codes:
+
+- Local refusals after accept send an `error` event and close with `1008`
+  (policy/caller errors) or `1011` (provider configuration, policy-unavailable
+  or connect errors).
+- `message_too_large` closes with `1009`; an idle session closes with `1000`.
+- A normal upstream close is forwarded with its code when the WebSocket RFC
+  permits it on the wire; reserved/unforwardable codes such as `1005`/`1006`
+  map to `1011`. Upstream `1000` closes with reason `idle_timeout` or
+  `max_session_duration` are examples of provider-imposed session ends.
 
 ### Queue and status endpoints
 

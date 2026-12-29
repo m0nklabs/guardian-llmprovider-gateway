@@ -347,3 +347,24 @@ privilege class is unchanged; `notices-read` is a member of that set, not an exc
 Deliberately **not** granted to `operator`: an operator key drives model lifecycle, which is
 far more than reading a routing record, and implying it would recreate the over-grant this
 amendment exists to avoid.
+
+## Amendment 2026-12-29 — WebSocket realtime transport wrapper
+
+G5's named realtime use case adds `WEBSOCKET /v1/realtime`
+(`app/proxy/scopes.py:ROUTE_SCOPES[("WEBSOCKET", "/v1/realtime")] = Scope.CLIENT`).
+The HTTP dependency's `HTTPBearer` credential reader is not available on a
+WebSocket handshake, so `app/proxy/auth.py` now has two transport entry points:
+`verify_api_key` for HTTP and `verify_websocket_api_key` for the upgrade. Both
+delegate to one shared authenticator (`_authenticate_token`), which is the
+same credential lookup, `_enforce_route_scope`, admission rate limit and
+attribution code as before; only how the token is read and how a refusal is
+transported differs. A failed WebSocket check sends the same HTTP-shaped
+status and JSON `detail` as HTTP through the server's WebSocket denial
+response (`websocket.http.response`) before the handshake is accepted, and
+returns `None` so the endpoint does not run; a server without that extension
+gets a bare pre-accept refusal instead.
+
+`authorize_key`, the scope vocabulary, `ROUTE_SCOPES` as the single route
+declaration and the fail-closed rule are unchanged. Section 8's "single
+enforcement point" is therefore now the shared authenticator with two
+transport wrappers; an OIDC branch still plugs into that same core.

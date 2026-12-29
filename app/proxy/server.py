@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware import Middleware
@@ -67,6 +67,7 @@ from app.gateway import queue_helpers as _queue_helpers
 from app.gateway import routing as _gw_routing
 from app.gateway import tts as _tts
 from app.gateway import stt as _stt
+from app.proxy import realtime as _realtime
 
 # ── Session slots (Phase 5 extraction) ───────────────────────────────
 from app.gateway import sessions as _sessions
@@ -114,6 +115,7 @@ from app.proxy.auth import (
     get_request_auth_context,
     load_api_keys,
     verify_api_key,
+    verify_websocket_api_key,
 )
 from app.proxy.cloud_catalog import CloudModelCatalog
 from app.proxy.openrouter_reference import ModelReferenceCatalog
@@ -1767,6 +1769,18 @@ async def tts_audio_speech(request: Request, client_id: str = Depends(verify_api
 async def stt_audio_transcriptions(request: Request, client_id: str = Depends(verify_api_key)):
     """OpenAI-compatible /v1/audio/transcriptions → qwen3-asr sidecar (app/gateway/stt.py)."""
     return await _stt.handle_audio_transcriptions(request, client_id)
+
+
+@app.websocket("/v1/realtime")
+async def realtime_websocket(
+    websocket: WebSocket,
+    client_id: str | None = Depends(verify_websocket_api_key),
+):
+    """Relay one authenticated realtime-voice session to a cloud provider."""
+    if client_id is None:
+        # The dependency already sent the handshake denial response.
+        return
+    await _realtime.serve(websocket, client_id=client_id, provider_registry=provider_registry)
 
 
 @app.post("/v1/{path:path}")

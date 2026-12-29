@@ -171,4 +171,24 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 
 ## Lessons
 
+- **WebSocket auth is not an HTTP dependency (#263).** `HTTPBearer` does not
+  run on a WebSocket, so `WEBSOCKET /v1/realtime` uses
+  `verify_websocket_api_key`, which calls the shared `_authenticate_token` and
+  then sends the same HTTP-shaped status/`detail` denial via
+  `websocket.send_denial_response(...)` before returning `None`; the endpoint
+  must stop when that dependency returns `None` so it never accepts after a
+  refusal. Raising `WebSocketException` from the dependency surfaces as a 500
+  in uvicorn; declare the route as `("WEBSOCKET", path)` in `ROUTE_SCOPES` and
+  assert denial statuses in tests (`WebSocketDisconnect` alone hides 500 vs
+  4xx).
+- **Pin the WebSocket upstream address (#263).** After the destination policy
+  validates a provider URL, pass the validated IP as `host=` to
+  `websockets.connect` (URI hostname stays for `Host`/SNI) and disable
+  environment proxies; otherwise the dialler resolves the name a second time
+  and bypasses the HTTP guard's rebinding protection.
+- **Realtime catalog is separate from chat discovery (#263).** A provider's
+  `realtime_url` opts into the WS route; OpenRouter realtime models are listed
+  by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace
+  guardrail policies intersect. OpenAI realtime models can still 403 on a
+  provider-side moderation requirement while Gemini/ElevenLabs handshake.
 - **Guard markers must name actions, not announcements (#150).** `BACKEND_CONTACT_MARKERS` in `scripts/smoke_boot.py` matched `Entering`/`Exiting Maintenance Mode`, which `app/scheduler/manager.py` logs on every weekday 04:00–11:00 UTC window even when `services_to_stop` is blanked — so the guard false-fired every weekday morning. A marker belongs on the list only if the string is emitted *when* `app/` actually switches the backend, touches a systemd unit, frees GPU memory or kills a port holder; `tests/unit/test_smoke_boot.py` pins the list against the scheduler source's `logger.info` announcements so a re-added announcement marker fails the test by name.

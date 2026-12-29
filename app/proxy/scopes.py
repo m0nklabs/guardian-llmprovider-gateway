@@ -134,6 +134,7 @@ ROUTE_SCOPES: dict[tuple[str, str], Scope] = {
     ("POST", "/v1/{path:path}"): Scope.CLIENT,
     ("POST", "/v1/audio/speech"): Scope.CLIENT,
     ("POST", "/v1/audio/transcriptions"): Scope.CLIENT,
+    ("WEBSOCKET", "/v1/realtime"): Scope.CLIENT,
     # Process/model lifecycle: restart-equivalent impact, still short of the
     # key store and of runtime configuration.
     ("POST", "/admin/load"): Scope.OPERATOR,

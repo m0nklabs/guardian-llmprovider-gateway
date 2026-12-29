@@ -379,6 +379,39 @@ def load_stt_config(config: dict[str, Any] | None = None) -> dict:
     return cfg.get("stt", {}) or {}
 
 
+def load_realtime_config(config: dict[str, Any] | None = None) -> dict[str, float | int]:
+    """Return the bounded proxy limits for ``WEBSOCKET /v1/realtime``.
+
+    Reads the optional ``realtime`` section. Absent, invalid or out-of-range
+    values fall back to the documented defaults or are clamped, so a mistyped
+    limit can neither disable the idle watchdog nor allow an unbounded frame.
+    """
+    cfg = config if config is not None else CONFIG
+    section = cfg.get("realtime")
+    if not isinstance(section, dict):
+        section = {}
+
+    def _bounded(key: str, default: float, low: float, high: float) -> float:
+        raw = section.get(key, default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            logger.warning(
+                "⚠️  realtime.%s has invalid value %r; using default %s",
+                key, raw, default,
+            )
+            return default
+        if not math.isfinite(value):
+            return default
+        return max(low, min(high, value))
+
+    return {
+        "idle_timeout_seconds": _bounded("idle_timeout_seconds", 300.0, 1.0, 1800.0),
+        "max_message_bytes": int(_bounded("max_message_bytes", 4_000_000.0, 1024.0, 20_000_000.0)),
+        "connect_timeout_seconds": _bounded("connect_timeout_seconds", 10.0, 1.0, 60.0),
+    }
+
+
 def load_grammar_config(config: dict[str, Any] | None = None) -> dict:
     """Return the ``grammar`` section of the configuration.
 
