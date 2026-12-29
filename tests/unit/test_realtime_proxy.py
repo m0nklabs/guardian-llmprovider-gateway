@@ -632,7 +632,8 @@ def test_unknown_model_is_refused(realtime_env, monkeypatch):
     with realtime_env.client.websocket_connect(
         f"/v1/realtime?model={MODEL}", headers=AUTH
     ) as ws:
-        expect_error_and_close(ws, code="model_not_found", close_code=1008)
+        event = expect_error_and_close(ws, code="model_not_found", close_code=1008)
+        assert event["error"]["retryable"] is False
     assert realtime_env.calls == []
 
 
@@ -645,7 +646,10 @@ def test_invalid_provider_realtime_url_is_refused(realtime_env, monkeypatch):
     with realtime_env.client.websocket_connect(
         f"/v1/realtime?model={MODEL}", headers=AUTH
     ) as ws:
-        expect_error_and_close(ws, code="provider_configuration_error", close_code=1011)
+        event = expect_error_and_close(
+            ws, code="provider_configuration_error", close_code=1011
+        )
+        assert event["error"]["retryable"] is False
     assert realtime_env.calls == []
 
 
@@ -672,15 +676,24 @@ def test_destination_policy_failure_is_refused(realtime_env, monkeypatch):
     with realtime_env.client.websocket_connect(
         f"/v1/realtime?model={MODEL}", headers=AUTH
     ) as ws:
-        expect_error_and_close(ws, code="destination_policy_unavailable", close_code=1011)
+        event = expect_error_and_close(
+            ws, code="destination_policy_unavailable", close_code=1011
+        )
+        assert event["error"]["retryable"] is False
     assert realtime_env.calls == []
 
 
-def test_upstream_handshake_rejection_is_reported(realtime_env, monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [(403, False), (429, True), (503, True)],
+)
+def test_upstream_handshake_rejection_is_reported(
+    realtime_env, monkeypatch, status, retryable
+):
     async def rejected(url, headers, *, max_size, open_timeout, destination):
         raise InvalidStatus(
             SimpleNamespace(
-                status_code=403,
+                status_code=status,
                 body=b"Realtime sessions are not moderated, moderation required (key test-upstream-key)",
             )
         )
@@ -693,9 +706,9 @@ def test_upstream_handshake_rejection_is_reported(realtime_env, monkeypatch):
             ws, code="upstream_rejected", close_code=1011
         )
     error = event["error"]
-    assert error["status"] == 403
-    assert error["retryable"] is False
-    assert "HTTP 403" in error["message"]
+    assert error["status"] == status
+    assert error["retryable"] is retryable
+    assert f"HTTP {status}" in error["message"]
     assert "moderation required" in error["message"]
     assert "test-upstream-key" not in json.dumps(event)
 

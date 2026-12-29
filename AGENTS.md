@@ -210,7 +210,9 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   the fake key in the upstream body to keep the assertion non-vacuous.
   Realtime refusal tests cover `model_not_found`,
   `destination_policy_unavailable`, `provider_configuration_error` and
-  `relay_failed` with their documented 1008/1011 close codes.
+  `relay_failed` with their documented 1008/1011 close codes. Pin the
+  `retryable` flag too: upstream handshake 429/503 are retryable, local
+  `_reject` refusals and `relay_failed` are not.
 - **Realtime catalog is separate from chat discovery (#263).** A provider's
   `realtime_url` opts into the WS route; OpenRouter realtime models are listed
   by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace
