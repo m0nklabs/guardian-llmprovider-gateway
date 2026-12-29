@@ -199,7 +199,18 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   `relay_failed`/1011. Cancel the relay's child tasks in a `finally` so
   cancelling `serve()` also stops the idle watchdog. Realtime tests also
   exercise the real `ProviderRegistry` resolution and canonicalisation, not
-  only the stub registry.
+  only the stub registry. `realtime.max_message_bytes` is clamped to
+  `config_loader.REALTIME_MAX_MESSAGE_BYTES_LIMIT` (20,000,000); uvicorn's
+  default `ws_max_size` is 16 MiB, so both proxy `uvicorn.Config` entry points
+  set `ws_max_size` to that limit (test_service_ports pins the production
+  wiring) — raise it with the ceiling or valid frames close before the app
+  bound. `_upstream_rejection_message` must actually scrub credentials:
+  `clean_log_value` only sanitises control characters, so it composes
+  `redact_secrets` plus the provider `api_key`; the rejection test includes
+  the fake key in the upstream body to keep the assertion non-vacuous.
+  Realtime refusal tests cover `model_not_found`,
+  `destination_policy_unavailable`, `provider_configuration_error` and
+  `relay_failed` with their documented 1008/1011 close codes.
 - **Realtime catalog is separate from chat discovery (#263).** A provider's
   `realtime_url` opts into the WS route; OpenRouter realtime models are listed
   by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace

@@ -1963,7 +1963,13 @@ _admin_api.init(
 
 async def start_proxy():
     import uvicorn
-    config = uvicorn.Config(app, host="0.0.0.0", port=PROXY_PORT, log_level="info")
+    config = uvicorn.Config(
+        app,
+        host="0.0.0.0",
+        port=PROXY_PORT,
+        log_level="info",
+        ws_max_size=_config_loader.REALTIME_MAX_MESSAGE_BYTES_LIMIT,
+    )
     server = uvicorn.Server(config)
     await server.serve()
 

@@ -20,6 +20,7 @@ if _ENV_FILE.exists():
     _ENV_FILE.chmod(0o600)
 load_dotenv(_ENV_FILE)
 
+from app.config_loader import REALTIME_MAX_MESSAGE_BYTES_LIMIT
 from app.gateway import admin_api as _admin_api
 from app.proxy import admission as _admission
 from app.proxy import drain as _drain
@@ -438,6 +439,7 @@ class GuardianService:
             "host": proxy_host,
             "port": proxy_port,
             "log_level": "info",
+            "ws_max_size": REALTIME_MAX_MESSAGE_BYTES_LIMIT,
         }
         if tls_certfile and tls_keyfile:
             proxy_config_options.update(

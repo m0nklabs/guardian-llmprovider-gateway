@@ -105,9 +105,9 @@ are reachable, not because they belong to the Guardian API.
 | 37 | proxy | POST | `/v1/audio/transcriptions` | `app/proxy/server.py:1768` | `verify_api_key` | client | client | `tests/unit/test_stt_routes.py::test_cloud_route_forwards_brand_model_id_and_language` †<br>`tests/unit/test_stt_routes.py::test_unknown_provider_returns_404_model_not_served` †<br>`tests/unit/test_stt_routes.py::test_cloud_error_body_never_reaches_client_detail` † |
 | 38 | proxy | WEBSOCKET | `/v1/realtime` | `app/proxy/server.py:1774` | `verify_websocket_api_key` | client | client | `tests/unit/test_realtime_proxy.py::test_handshake_relays_text_binary_and_upstream_close`<br>`tests/unit/test_realtime_proxy.py::test_restricted_key_cannot_start_unlisted_model`<br>`tests/unit/test_realtime_proxy.py::test_idle_session_closes_with_normal_closure` |
 | 39 | proxy | POST | `/v1/{path:path}` | `app/proxy/server.py:1786` | `verify_api_key` | client | client | `tests/unit/test_model_switch_verification.py::test_v1_switch_verify_fails_closed_when_backend_serves_other_model`<br>`tests/unit/test_grammar_passthrough.py::test_local_passthrough_preserves_all_gcd_fields_byte_identical`<br>`tests/unit/test_server.py::test_v1_post_forwards_cloud_model_to_provider_not_local`<br>`tests/unit/test_v1_path_bound.py::test_post_passthrough_refuses_a_dot_segment_before_reading_the_body`<br>`tests/unit/test_v1_path_bound.py::test_nonstreaming_inference_hop_sends_the_validated_v1_url` |
-| 40 | proxy | POST | `/api/session/save` | `app/proxy/server.py:1984` | `verify_api_key` | admin | admin | none |
-| 41 | proxy | POST | `/api/session/load` | `app/proxy/server.py:1990` | `verify_api_key` | admin | admin | none |
-| 42 | proxy | GET | `/api/session/list` | `app/proxy/server.py:1996` | `verify_api_key` | admin | admin | none |
+| 40 | proxy | POST | `/api/session/save` | `app/proxy/server.py:1990` | `verify_api_key` | admin | admin | none |
+| 41 | proxy | POST | `/api/session/load` | `app/proxy/server.py:1996` | `verify_api_key` | admin | admin | none |
+| 42 | proxy | GET | `/api/session/list` | `app/proxy/server.py:2002` | `verify_api_key` | admin | admin | none |
 | 43 | proxy | GET | `/api/engine-notices` | `app/proxy/server.py:1503` | `verify_api_key` | notices-read | notices-read | `tests/unit/test_engine_notices.py::test_recording_appends_one_json_line_per_change` |
 
 ## Dashboard surface — `app.main:app` (`127.0.0.1:11437`)
@@ -119,17 +119,17 @@ are reachable, not because they belong to the Guardian API.
 | 3 | dashboard | GET | `/docs/oauth2-redirect` | `fastapi/applications.py` | none | public | public | none |
 | 4 | dashboard | GET | `/redoc` | `fastapi/applications.py` | none | public | public | none |
 | 5 | dashboard | MOUNT | `/static` | `app/main.py:73` | none | public | public | none |
-| 6 | dashboard | GET | `/` | `app/main.py:98` | none | public | public | none |
-| 7 | dashboard | GET | `/favicon.ico` | `app/main.py:102` | none | public | public | none |
-| 8 | dashboard | GET | `/api/stats` | `app/main.py:108` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
-| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:195` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
-| 10 | dashboard | POST | `/api/benchmark/start` | `app/main.py:259` | `verify_api_key` | admin | admin | none |
-| 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:264` | `verify_api_key` | admin | admin | none |
-| 12 | dashboard | GET | `/api/keys` | `app/main.py:272` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
-| 13 | dashboard | POST | `/api/keys` | `app/main.py:287` | `verify_api_key` | admin | admin | none |
-| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:330` | `verify_api_key` | admin | admin | none |
-| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:338` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
-| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:353` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
+| 6 | dashboard | GET | `/` | `app/main.py:99` | none | public | public | none |
+| 7 | dashboard | GET | `/favicon.ico` | `app/main.py:103` | none | public | public | none |
+| 8 | dashboard | GET | `/api/stats` | `app/main.py:109` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_get_stats_includes_api_usage` |
+| 9 | dashboard | GET | `/api/benchmark` | `app/main.py:196` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
+| 10 | dashboard | POST | `/api/benchmark/start` | `app/main.py:260` | `verify_api_key` | admin | admin | none |
+| 11 | dashboard | POST | `/api/benchmark/stop` | `app/main.py:265` | `verify_api_key` | admin | admin | none |
+| 12 | dashboard | GET | `/api/keys` | `app/main.py:273` | `verify_api_key` | operator | operator | `tests/unit/test_dashboard_read_scopes.py::test_operator_key_is_authorized_on_read_routes` |
+| 13 | dashboard | POST | `/api/keys` | `app/main.py:288` | `verify_api_key` | admin | admin | none |
+| 14 | dashboard | GET | `/api/cloud/providers` | `app/main.py:331` | `verify_api_key` | admin | admin | none |
+| 15 | dashboard | GET | `/api/cloud/catalog` | `app/main.py:339` | `verify_api_key` | operator | operator | `tests/unit/test_main.py::test_both_surfaces_serve_the_same_catalog_payload`<br>`tests/unit/test_main.py::test_dashboard_cloud_catalog_delegates_to_the_shared_implementation` |
+| 16 | dashboard | POST | `/api/cloud/catalog/refresh` | `app/main.py:354` | `verify_api_key` | admin | admin | `tests/unit/test_main.py::test_dashboard_cloud_catalog_refresh_delegates` |
 
 ## G1-01 changes to this matrix
 

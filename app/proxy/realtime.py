@@ -42,7 +42,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 
 from app import config_loader as _config_loader
 from app.destination_policy import Destination, DestinationDenied, current_policy
-from app.log_safety import clean_log_value
+from app.log_safety import REDACTED, clean_log_value, redact_secrets
 from app.proxy.auth import get_request_auth_context, key_allows_model
 
 logger = logging.getLogger("Realtime")
@@ -404,7 +404,9 @@ def _parse_model(websocket: WebSocket) -> tuple[str | None, str | None]:
     return models[0].strip(), None
 
 
-def _upstream_rejection_message(exc: InvalidStatus) -> tuple[int, str]:
+def _upstream_rejection_message(
+    exc: InvalidStatus, *, secrets: tuple[str, ...] = ()
+) -> tuple[int, str]:
     """Summarize an upstream handshake refusal without leaking credentials."""
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
@@ -415,6 +417,10 @@ def _upstream_rejection_message(exc: InvalidStatus) -> tuple[int, str]:
         text = bytes(body).decode("utf-8", "replace")
     else:
         text = str(body)
+    text = redact_secrets(text)
+    for secret in secrets:
+        if secret and secret in text:
+            text = text.replace(secret, REDACTED)
     text = clean_log_value(text, limit=300)
     message = f"upstream rejected realtime handshake: HTTP {status}"
     if text:
@@ -526,7 +532,9 @@ async def serve(
             destination=destination,
         )
     except InvalidStatus as exc:
-        status, message = _upstream_rejection_message(exc)
+        status, message = _upstream_rejection_message(
+            exc, secrets=(str(getattr(provider, "api_key", "") or ""),)
+        )
         retryable = status in (429, 503)
         logger.warning(
             "⚠️  Realtime upstream rejected handshake: client=%s provider=%s status=%s",

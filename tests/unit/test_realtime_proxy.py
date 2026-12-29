@@ -627,6 +627,28 @@ def test_unconfigured_provider_is_refused(realtime_env, monkeypatch):
     assert realtime_env.calls == []
 
 
+def test_unknown_model_is_refused(realtime_env, monkeypatch):
+    monkeypatch.setattr(server, "provider_registry", StubRegistry(None))
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        expect_error_and_close(ws, code="model_not_found", close_code=1008)
+    assert realtime_env.calls == []
+
+
+def test_invalid_provider_realtime_url_is_refused(realtime_env, monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "provider_registry",
+        StubRegistry(make_provider(realtime_url="ftp://example.test/rt")),
+    )
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        expect_error_and_close(ws, code="provider_configuration_error", close_code=1011)
+    assert realtime_env.calls == []
+
+
 def test_destination_policy_denial_is_refused(realtime_env, monkeypatch):
     async def denied(provider, url):
         raise DestinationDenied(reason="host_not_allowed", destination="openrouter.ai")
@@ -642,12 +664,24 @@ def test_destination_policy_denial_is_refused(realtime_env, monkeypatch):
     assert realtime_env.calls == []
 
 
+def test_destination_policy_failure_is_refused(realtime_env, monkeypatch):
+    async def broken(provider, url):
+        raise RuntimeError("policy exploded")
+
+    monkeypatch.setattr(realtime, "ensure_upstream_allowed", broken)
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        expect_error_and_close(ws, code="destination_policy_unavailable", close_code=1011)
+    assert realtime_env.calls == []
+
+
 def test_upstream_handshake_rejection_is_reported(realtime_env, monkeypatch):
     async def rejected(url, headers, *, max_size, open_timeout, destination):
         raise InvalidStatus(
             SimpleNamespace(
                 status_code=403,
-                body=b"Realtime sessions are not moderated, moderation required",
+                body=b"Realtime sessions are not moderated, moderation required (key test-upstream-key)",
             )
         )
 
@@ -664,6 +698,19 @@ def test_upstream_handshake_rejection_is_reported(realtime_env, monkeypatch):
     assert "HTTP 403" in error["message"]
     assert "moderation required" in error["message"]
     assert "test-upstream-key" not in json.dumps(event)
+
+
+def test_relay_task_failure_is_reported_as_relay_failed(realtime_env, monkeypatch):
+    async def broken(websocket, upstream, *, max_message_bytes, activity):
+        raise RuntimeError("relay exploded")
+
+    monkeypatch.setattr(realtime, "_client_to_upstream", broken)
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        event = expect_error_and_close(ws, code="relay_failed", close_code=1011)
+        assert event["error"]["retryable"] is False
+    assert wait_for(lambda: realtime_env.upstream.closed)
 
 
 def test_upstream_unavailable_is_retryable(realtime_env, monkeypatch):

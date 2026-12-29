@@ -118,6 +118,20 @@ class TestProxyPort:
         monkeypatch.setenv("GUARDIAN_PROXY_HOST", "127.0.0.1")
         assert GuardianService().proxy_config.host == "127.0.0.1"
 
+    def test_proxy_websocket_frame_cap_covers_realtime_ceiling(self, monkeypatch):
+        monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
+        monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)
+        from app.config_loader import (
+            REALTIME_MAX_MESSAGE_BYTES_LIMIT,
+            load_realtime_config,
+        )
+
+        service = GuardianService()
+        assert service.proxy_config.ws_max_size == REALTIME_MAX_MESSAGE_BYTES_LIMIT
+        assert load_realtime_config(
+            {"realtime": {"max_message_bytes": REALTIME_MAX_MESSAGE_BYTES_LIMIT}}
+        )["max_message_bytes"] == REALTIME_MAX_MESSAGE_BYTES_LIMIT
+
     def test_proxy_port_rejects_garbage(self, monkeypatch):
         monkeypatch.delenv("GUARDIAN_TLS_CERTFILE", raising=False)
         monkeypatch.delenv("GUARDIAN_TLS_KEYFILE", raising=False)

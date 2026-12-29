@@ -35,6 +35,11 @@ logger = logging.getLogger("Guardian")
 
 CONFIG_PATH = global_settings_file()
 
+#: Upper bound of ``realtime.max_message_bytes``. The proxy's uvicorn
+#: ``ws_max_size`` must accept at least this many bytes or the protocol layer
+#: would close valid frames before the application's own bound can run.
+REALTIME_MAX_MESSAGE_BYTES_LIMIT = 20_000_000
+
 
 def _load_yaml_map(path: Path) -> dict:
     """Load a YAML file into a dict, or return {} on absence/parse error."""
@@ -407,7 +412,14 @@ def load_realtime_config(config: dict[str, Any] | None = None) -> dict[str, floa
 
     return {
         "idle_timeout_seconds": _bounded("idle_timeout_seconds", 300.0, 1.0, 1800.0),
-        "max_message_bytes": int(_bounded("max_message_bytes", 4_000_000.0, 1024.0, 20_000_000.0)),
+        "max_message_bytes": int(
+            _bounded(
+                "max_message_bytes",
+                4_000_000.0,
+                1024.0,
+                float(REALTIME_MAX_MESSAGE_BYTES_LIMIT),
+            )
+        ),
         "connect_timeout_seconds": _bounded("connect_timeout_seconds", 10.0, 1.0, 60.0),
     }
 
