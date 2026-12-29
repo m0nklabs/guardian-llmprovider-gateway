@@ -185,7 +185,14 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   validates a provider URL, pass the validated IP as `host=` to
   `websockets.connect` (URI hostname stays for `Host`/SNI) and disable
   environment proxies; otherwise the dialler resolves the name a second time
-  and bypasses the HTTP guard's rebinding protection.
+  and bypasses the HTTP guard's rebinding protection. The pinned websockets
+  16.0 client accepts `host` through `**kwargs` (forwarded to
+  `loop.create_connection`); a real loopback dial test pins this because the
+  other tests stub `ws_connect`. An oversized upstream frame raises
+  `ConnectionClosedError` with the 1009 close in `.sent` and `.rcvd` unset, so
+  the `upstream_closed` path must send the documented `message_too_large` error
+  event before forwarding 1009. WebSocket handshake tests also cover 429 and
+  503 through the shared admission core, not only 401/403.
 - **Realtime catalog is separate from chat discovery (#263).** A provider's
   `realtime_url` opts into the WS route; OpenRouter realtime models are listed
   by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace

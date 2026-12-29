@@ -597,6 +597,20 @@ async def serve(
         await _close_client(websocket, WS_1009_MESSAGE_TOO_BIG, "message too large")
         close_code = WS_1009_MESSAGE_TOO_BIG
     elif kind == "upstream_closed":
+        if code == WS_1009_MESSAGE_TOO_BIG:
+            # websockets closes its own connection with 1009 when an upstream
+            # frame exceeds max_size, so the client still gets the documented
+            # error event before the close frame is forwarded.
+            await _send_error(
+                websocket,
+                _error_event(
+                    error_type="invalid_request_error",
+                    code="message_too_large",
+                    message="realtime frame exceeds the configured size limit",
+                    retryable=False,
+                ),
+            )
+            reason = "message too large"
         close_code = _forwardable_close_code(code)
         await _close_client(websocket, close_code, reason)
     elif kind == "idle_timeout":

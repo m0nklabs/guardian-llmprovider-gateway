@@ -1,8 +1,10 @@
 """G5 realtime WebSocket passthrough: auth, bounds, relay and failure paths.
 
 The app is exercised end-to-end through ``TestClient``. Upstream and the
-destination policy are replaced at the module seams, so no test opens a network
-socket, reads the real key store or spends provider credits.
+destination policy are replaced at the module seams; two regression tests make
+real loopback WebSocket dials to pin the installed ``websockets`` client's
+address override and its oversize-frame close. No test reads the real key store
+or spends provider credits.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from app.destination_policy import (
     DestinationPolicy,
     provider_destination_errors,
 )
-from app.proxy import auth, realtime, scopes, server
+from app.proxy import admission, auth, realtime, scopes, server
 from app.proxy.providers import CloudProvider
 
 CLIENT_TOKEN = "rtclient_00000000000000000000000001"
@@ -201,6 +203,22 @@ def expect_error_and_close(ws, *, code: str, close_code: int):
         ws.receive_json()
     assert excinfo.value.code == close_code
     return event
+
+
+@pytest.fixture
+def realtime_admission(monkeypatch):
+    """Set the shared ``admission`` section for one handshake test."""
+
+    def _apply(section: dict) -> None:
+        monkeypatch.setitem(config_loader.CONFIG, "admission", section)
+        admission.reset_cache()
+        admission.RATE_LIMITER.reset()
+
+    admission.reset_cache()
+    admission.RATE_LIMITER.reset()
+    yield _apply
+    admission.reset_cache()
+    admission.RATE_LIMITER.reset()
 
 
 def test_build_upstream_url_converts_scheme_and_pins_model():
@@ -395,6 +413,90 @@ def test_connect_upstream_fails_after_all_validated_addresses(monkeypatch):
     assert attempts == ["203.0.113.10", "203.0.113.11"]
 
 
+def test_connect_upstream_real_dial_uses_the_validated_address():
+    """The pinned websockets client accepts ``host`` and keeps the URI authority."""
+    from websockets.asyncio.server import serve as ws_serve
+
+    async def scenario():
+        seen = {}
+
+        async def handler(upstream_ws):
+            seen["host"] = upstream_ws.request.headers.get("Host")
+            seen["path"] = upstream_ws.request.path
+            seen["provider_header"] = upstream_ws.request.headers.get("X-Provider-Test")
+            await upstream_ws.send("ready")
+            await upstream_ws.wait_closed()
+
+        async with ws_serve(handler, "127.0.0.1", 0) as ws_server:
+            port = ws_server.sockets[0].getsockname()[1]
+            url = f"ws://realtime.test:{port}/v1/realtime?model=google%2Fgemini-4-live"
+            destination = Destination(
+                url=url,
+                scheme="ws",
+                host="realtime.test",
+                port=port,
+                addresses=("127.0.0.1",),
+            )
+            upstream = await realtime.connect_upstream(
+                url,
+                {"X-Provider-Test": "yes"},
+                max_size=1024,
+                open_timeout=5.0,
+                destination=destination,
+            )
+            try:
+                assert await asyncio.wait_for(upstream.recv(), timeout=5.0) == "ready"
+            finally:
+                await upstream.close()
+
+        return seen, port
+
+    seen, port = asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    assert seen == {
+        "host": f"realtime.test:{port}",
+        "path": "/v1/realtime?model=google%2Fgemini-4-live",
+        "provider_header": "yes",
+    }
+
+
+def test_websockets_oversize_upstream_frame_closes_with_1009():
+    """A real upstream frame over max_size raises a 1009 close."""
+    from websockets.asyncio.server import serve as ws_serve
+
+    async def scenario():
+        async def handler(upstream_ws):
+            await upstream_ws.send("x" * 100)
+            await upstream_ws.wait_closed()
+
+        async with ws_serve(handler, "127.0.0.1", 0, max_size=None) as ws_server:
+            port = ws_server.sockets[0].getsockname()[1]
+            url = f"ws://realtime.test:{port}/v1/realtime"
+            destination = Destination(
+                url=url,
+                scheme="ws",
+                host="realtime.test",
+                port=port,
+                addresses=("127.0.0.1",),
+            )
+            upstream = await realtime.connect_upstream(
+                url,
+                {},
+                max_size=32,
+                open_timeout=5.0,
+                destination=destination,
+            )
+            try:
+                with pytest.raises(ConnectionClosed) as excinfo:
+                    await asyncio.wait_for(upstream.recv(), timeout=5.0)
+            finally:
+                await upstream.close()
+
+        frame = excinfo.value.rcvd or excinfo.value.sent
+        return frame.code if frame is not None else None
+
+    assert asyncio.run(asyncio.wait_for(scenario(), timeout=10.0)) == 1009
+
+
 @pytest.mark.parametrize(
     "headers,expected_status",
     [
@@ -412,6 +514,44 @@ def test_handshake_is_refused_before_accept(realtime_env, headers, expected_stat
             ws.receive_json()
     assert excinfo.value.status_code == expected_status
     assert "detail" in excinfo.value.json()
+    assert realtime_env.calls == []
+
+
+def test_handshake_rate_limited_before_accept(realtime_env, realtime_admission):
+    realtime_admission({"rate_limit": {"requests_per_minute": 6, "burst": 1}})
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        assert wait_for(lambda: len(realtime_env.calls) == 1)
+        realtime_env.upstream.push_close(1000, "done")
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+    with pytest.raises(WebSocketDenialResponse) as excinfo:
+        with realtime_env.client.websocket_connect(
+            f"/v1/realtime?model={MODEL}", headers=AUTH
+        ) as ws:
+            ws.receive_json()
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.headers.get("retry-after") is not None
+    detail = excinfo.value.json()["detail"]
+    assert detail["error"] == "rate_limited"
+    assert detail["limit"] == admission.LIMIT_RATE
+    assert len(realtime_env.calls) == 1
+
+
+def test_handshake_admission_misconfigured_before_accept(realtime_env, realtime_admission):
+    realtime_admission({"rate_limit": {"requests_per_minute": "fast", "burst": 300}})
+    with pytest.raises(WebSocketDenialResponse) as excinfo:
+        with realtime_env.client.websocket_connect(
+            f"/v1/realtime?model={MODEL}", headers=AUTH
+        ) as ws:
+            ws.receive_json()
+    assert excinfo.value.status_code == 503
+    detail = excinfo.value.json()["detail"]
+    assert detail["error"] == "admission_misconfigured"
+    assert detail["limit"] == admission.LIMIT_RATE
+    assert "not a positive integer" in detail["reason"]
     assert realtime_env.calls == []
 
 
@@ -592,6 +732,17 @@ def test_client_oversize_frame_closes_1009_without_forwarding(realtime_env, monk
         ws.send_text("x" * 33)
         expect_error_and_close(ws, code="message_too_large", close_code=1009)
     assert realtime_env.upstream.sent == []
+
+
+def test_upstream_1009_close_sends_message_too_large_before_forwarding(realtime_env):
+    upstream = realtime_env.upstream
+    with realtime_env.client.websocket_connect(
+        f"/v1/realtime?model={MODEL}", headers=AUTH
+    ) as ws:
+        assert wait_for(lambda: len(realtime_env.calls) == 1)
+        upstream.push_close(1009, "frame too long")
+        expect_error_and_close(ws, code="message_too_large", close_code=1009)
+    assert wait_for(lambda: upstream.closed)
 
 
 def test_idle_session_closes_with_normal_closure(realtime_env, monkeypatch):
