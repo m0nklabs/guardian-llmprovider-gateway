@@ -242,6 +242,16 @@ async def _reject(
     await _close_client(websocket, close_code, reason)
 
 
+def _upstream_close_outcome(exc: ConnectionClosed) -> tuple[str, int, str]:
+    """Turn an upstream close into the relay outcome serve() forwards."""
+    frame = getattr(exc, "rcvd", None) or getattr(exc, "sent", None)
+    code = getattr(frame, "code", None)
+    reason = getattr(frame, "reason", "") or "upstream closed"
+    if isinstance(code, int):
+        return ("upstream_closed", code, str(reason))
+    return ("upstream_closed", WS_1011_INTERNAL_ERROR, str(reason))
+
+
 async def _client_to_upstream(
     websocket: WebSocket,
     upstream: Any,
@@ -270,7 +280,12 @@ async def _client_to_upstream(
         if size > max_message_bytes:
             return ("message_too_large", WS_1009_MESSAGE_TOO_BIG, "client message too large")
         activity[0] = time.monotonic()
-        await upstream.send(payload)
+        try:
+            await upstream.send(payload)
+        except ConnectionClosed as exc:
+            # The upstream can close while a client frame is in flight; keep its
+            # close code instead of letting this task turn the session into 1011.
+            return _upstream_close_outcome(exc)
 
 
 async def _upstream_to_client(
@@ -285,12 +300,7 @@ async def _upstream_to_client(
         try:
             item = await upstream.recv()
         except ConnectionClosed as exc:
-            frame = getattr(exc, "rcvd", None) or getattr(exc, "sent", None)
-            code = getattr(frame, "code", None)
-            reason = getattr(frame, "reason", "") or "upstream closed"
-            if isinstance(code, int):
-                return ("upstream_closed", code, str(reason))
-            return ("upstream_closed", WS_1011_INTERNAL_ERROR, str(reason))
+            return _upstream_close_outcome(exc)
         if isinstance(item, str):
             size = len(item.encode("utf-8"))
             if size > max_message_bytes:
@@ -352,10 +362,16 @@ async def _relay(
         ),
         asyncio.create_task(_idle_watchdog(activity, limits.idle_timeout_seconds)),
     ]
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
+    done: set[asyncio.Task] = set()
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # Cancellation of serve() must not leave the watchdog or relay tasks
+        # running after the sockets are gone.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     # Prefer a concrete outcome over a task that died because another finished.
     outcome: tuple[str, int, str] | None = None
     for task in tasks:

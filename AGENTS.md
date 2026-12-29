@@ -192,7 +192,14 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
   `ConnectionClosedError` with the 1009 close in `.sent` and `.rcvd` unset, so
   the `upstream_closed` path must send the documented `message_too_large` error
   event before forwarding 1009. WebSocket handshake tests also cover 429 and
-  503 through the shared admission core, not only 401/403.
+  503 through the shared admission core, not only 401/403. Both
+  `upstream.send()` and `upstream.recv()` can raise `ConnectionClosed` when the
+  provider ends a session; map both through the same `rcvd`-or-`sent` helper so
+  an in-flight client frame does not turn the provider's close into
+  `relay_failed`/1011. Cancel the relay's child tasks in a `finally` so
+  cancelling `serve()` also stops the idle watchdog. Realtime tests also
+  exercise the real `ProviderRegistry` resolution and canonicalisation, not
+  only the stub registry.
 - **Realtime catalog is separate from chat discovery (#263).** A provider's
   `realtime_url` opts into the WS route; OpenRouter realtime models are listed
   by `/api/alpha/realtime/models`, not `/api/v1/models/user`, and workspace

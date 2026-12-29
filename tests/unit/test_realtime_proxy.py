@@ -745,6 +745,88 @@ def test_upstream_1009_close_sends_message_too_large_before_forwarding(realtime_
     assert wait_for(lambda: upstream.closed)
 
 
+def test_client_send_after_upstream_close_keeps_the_upstream_outcome():
+    class OneFrameWebSocket:
+        async def receive(self):
+            return {"type": "websocket.receive", "text": "hello"}
+
+    class ClosingUpstream:
+        async def send(self, payload):
+            raise ConnectionClosed(Close(1000, "session limit"), None)
+
+    outcome = asyncio.run(
+        realtime._client_to_upstream(
+            OneFrameWebSocket(),
+            ClosingUpstream(),
+            max_message_bytes=1024,
+            activity=[time.monotonic()],
+        )
+    )
+    assert outcome == ("upstream_closed", 1000, "session limit")
+
+
+def test_relay_cancellation_cancels_every_relay_task(monkeypatch):
+    created: list[asyncio.Task] = []
+    real_create = asyncio.create_task
+
+    def capture(coro, *args, **kwargs):
+        task = real_create(coro, *args, **kwargs)
+        created.append(task)
+        return task
+
+    monkeypatch.setattr(realtime.asyncio, "create_task", capture)
+
+    class IdleWebSocket:
+        async def receive(self):
+            await asyncio.Event().wait()
+
+    class IdleUpstream:
+        async def recv(self):
+            await asyncio.Event().wait()
+
+        async def send(self, payload):
+            pass
+
+    async def scenario():
+        relay = real_create(
+            realtime._relay(
+                IdleWebSocket(),
+                IdleUpstream(),
+                limits=realtime.RealtimeLimits(
+                    idle_timeout_seconds=1800.0,
+                    max_message_bytes=1024,
+                    connect_timeout_seconds=5.0,
+                ),
+            )
+        )
+        await asyncio.sleep(0.05)
+        relay.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await relay
+        return created
+
+    tasks = asyncio.run(scenario())
+    assert len(tasks) == 3
+    assert all(task.done() for task in tasks)
+    assert all(task.cancelled() for task in tasks)
+
+
+def test_real_provider_registry_resolves_the_realtime_model():
+    from app.proxy.providers import ProviderRegistry
+
+    registry = ProviderRegistry()
+    provider = registry.get_provider_for_model(MODEL)
+    assert provider is not None
+    assert provider.name == "openrouter"
+    assert provider.realtime_url == UPSTREAM_URL
+    assert registry.canonical_model_id(MODEL) == "google/gemini-4-live"
+    other = "openrouter/openai/gpt-realtime-2.1"
+    other_provider = registry.get_provider_for_model(other)
+    assert other_provider is not None
+    assert other_provider.name == "openrouter"
+    assert registry.canonical_model_id(other) == "openai/gpt-realtime-2.1"
+
+
 def test_idle_session_closes_with_normal_closure(realtime_env, monkeypatch):
     monkeypatch.setattr(
         realtime,
