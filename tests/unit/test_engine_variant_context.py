@@ -332,6 +332,29 @@ async def test_build_model_metadata_entry_advertises_variant_context(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_build_model_metadata_entry_derives_suffix_engine_without_argument(
+    tmp_path, monkeypatch
+):
+    registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
+    _install_engine_urls(monkeypatch)
+    _install_context_metadata(monkeypatch, registry)
+
+    entry = await context_metadata.build_model_metadata_entry(
+        f"{LOCAL_PROVIDER}/qwen/qwen4-35b-a3b@llama",
+        "qwen4-35b-a3b",
+        "test-client",
+    )
+
+    assert entry["context"] == 131072
+    assert entry["context_length"] == 131072
+    assert entry["max_input_tokens"] == 131072
+    assert entry["max_context"] == 131072
+    assert entry["benchmark_context_limit"] == 131072
+    assert entry["meta"]["n_ctx"] == 131072
+    assert entry["advertised_context"] == 126976
+
+
+@pytest.mark.asyncio
 async def test_build_model_metadata_entry_does_not_pass_engine_to_vision(
     tmp_path, monkeypatch
 ):

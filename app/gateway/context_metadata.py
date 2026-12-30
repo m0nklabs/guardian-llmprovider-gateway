@@ -332,6 +332,13 @@ async def build_model_metadata_entry(
     *,
     engine: str | None = None,
 ) -> dict[str, Any]:
+    if engine is None:
+        # A suffixed public id selects an engine even when the caller relies on
+        # the optional parameter. Resolve it once so the getters, the enrich
+        # pass and the advertised fields all describe the same variant.
+        _, engine = engine_routing.split_engine_suffix(
+            public_name, engine_routing.configured_engine_urls()
+        )
     model_entry: dict[str, Any] = {
         "id": public_name,
         "object": "model",
