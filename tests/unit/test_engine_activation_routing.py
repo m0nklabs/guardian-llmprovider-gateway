@@ -995,7 +995,7 @@ async def test_h_adopted_engines_are_advertised_as_a_suffixed_model(
         model_discovery, "_local_namespaced_addresses", lambda: {}
     )
 
-    async def _fake_entry(public_name, canonical, client_id):
+    async def _fake_entry(public_name, canonical, client_id, *, engine=None):
         return {"id": public_name, "object": "model"}
 
     monkeypatch.setattr(model_discovery, "build_model_metadata_entry", _fake_entry)

@@ -20,6 +20,7 @@ import httpx
 
 from app.destination_policy import guarded_async_client
 from app.proxy.providers import CloudProvider
+from app.gateway import engine_routing
 from app.gateway.metadata_enrichment import attach_parity_metadata, identity_key, local_model_facts
 
 logger = logging.getLogger("Guardian")
@@ -88,8 +89,25 @@ def apply_context_metadata(model_entry: dict[str, Any], context_window: int) -> 
     return model_entry
 
 
-async def get_loaded_backend_context_window(canonical_name: str) -> int | None:
+async def get_loaded_backend_context_window(
+    canonical_name: str, engine: str | None = None
+) -> int | None:
     """Read llama.cpp's actual configured context for the currently loaded model."""
+    effective_engine = engine
+    if effective_engine is None:
+        resolver = getattr(_model_manager, "get_context_engine", None)
+        if callable(resolver):
+            resolved_engine = resolver(canonical_name)
+            if isinstance(resolved_engine, str) and resolved_engine.strip():
+                effective_engine = resolved_engine.strip()
+    if (
+        effective_engine is not None
+        and effective_engine != engine_routing.DEFAULT_ENGINE
+    ):
+        # The llama.cpp /props probe describes only the llama backend. An
+        # active non-llama engine variant (explicit or derived from the entry's
+        # default/variant rule) cannot be answered from it.
+        return None
     try:
         current_model = await _model_manager.get_current_model()
     except Exception:
@@ -127,8 +145,18 @@ async def resolve_context_window(
     public_name: str,
     canonical_name: str | None = None,
     cloud_attempts: list[tuple[CloudProvider, str]] | None = None,
+    *,
+    engine: str | None = None,
 ) -> int:
     """Resolve a positive context size for every locally served or cloud-routed model."""
+    if engine is None and canonical_name is not None:
+        # A suffixed local id selects an engine even when the caller only has
+        # the public name; derive it from the advertised ``@engine`` tail.
+        _, suffix_engine = engine_routing.split_engine_suffix(
+            public_name, engine_routing.configured_engine_urls()
+        )
+        engine = suffix_engine
+
     override = _provider_registry.get_context_override(public_name)
     if override is None and canonical_name is not None:
         override = _provider_registry.get_context_override(canonical_name)
@@ -136,10 +164,14 @@ async def resolve_context_window(
         return override
 
     if canonical_name is not None:
-        backend_context = await get_loaded_backend_context_window(canonical_name)
+        backend_context = await get_loaded_backend_context_window(
+            canonical_name, engine=engine
+        )
         if backend_context is not None:
             return backend_context
-        configured_context = _model_manager.get_runtime_context_window(canonical_name)
+        configured_context = _model_manager.get_runtime_context_window(
+            canonical_name, engine=engine
+        )
         if configured_context is not None and configured_context > 0:
             return configured_context
     else:
@@ -280,17 +312,33 @@ async def enrich_model_context_metadata(
     model_entry: dict[str, Any],
     canonical_name: str | None = None,
     cloud_attempts: list[tuple[CloudProvider, str]] | None = None,
+    *,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     """Attach context metadata without changing the entry's existing shape."""
     context_window = await resolve_context_window(
         model_entry["id"],
         canonical_name,
         cloud_attempts,
+        engine=engine,
     )
     return apply_context_metadata(model_entry, context_window)
 
 
-async def build_model_metadata_entry(public_name: str, canonical_name: str, client_id: str) -> dict[str, Any]:
+async def build_model_metadata_entry(
+    public_name: str,
+    canonical_name: str,
+    client_id: str,
+    *,
+    engine: str | None = None,
+) -> dict[str, Any]:
+    if engine is None:
+        # A suffixed public id selects an engine even when the caller relies on
+        # the optional parameter. Resolve it once so the getters, the enrich
+        # pass and the advertised fields all describe the same variant.
+        _, engine = engine_routing.split_engine_suffix(
+            public_name, engine_routing.configured_engine_urls()
+        )
     model_entry: dict[str, Any] = {
         "id": public_name,
         "object": "model",
@@ -298,9 +346,15 @@ async def build_model_metadata_entry(public_name: str, canonical_name: str, clie
         "owned_by": "organization-owner",
         "permission": [],
     }
-    benchmark_context_limit = _model_manager.get_benchmark_context_limit(canonical_name)
-    runtime_context = _model_manager.get_runtime_context_window(canonical_name)
-    advertised_context = _model_manager.get_advertised_context_window(canonical_name)
+    benchmark_context_limit = _model_manager.get_benchmark_context_limit(
+        canonical_name, engine=engine
+    )
+    runtime_context = _model_manager.get_runtime_context_window(
+        canonical_name, engine=engine
+    )
+    advertised_context = _model_manager.get_advertised_context_window(
+        canonical_name, engine=engine
+    )
     if benchmark_context_limit is not None:
         model_entry["max_context"] = benchmark_context_limit
         model_entry["benchmark_context_limit"] = benchmark_context_limit
@@ -335,7 +389,9 @@ async def build_model_metadata_entry(public_name: str, canonical_name: str, clie
         if benchmark_context_limit is not None:
             model_entry["benchmark_context_limit"] = benchmark_context_limit
         model_entry["max_context"] = advertised_context
-    model_entry = await enrich_model_context_metadata(model_entry, canonical_name)
+    model_entry = await enrich_model_context_metadata(
+        model_entry, canonical_name, engine=engine
+    )
     # OpenRouter-parity metadata for locally served models.  Local inference is
     # genuinely free and the capability flags are declared in the model config,
     # so these are grounded facts rather than guesses; everything unknown is

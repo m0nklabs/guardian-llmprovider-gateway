@@ -511,7 +511,14 @@ Notes:
   `max_input_tokens`. Guardian resolves manual `context_overrides`, then a
   cached cloud catalog or the active local backend's `/props`, then the
   cross-provider reference catalog, before using a conservative `131072`
-  fallback.
+  fallback. For a local model whose caretaker entry is engines-shaped
+  (`engines:` plus `default_engine:`), the context comes from the active engine
+  variant when the entry has no top-level `context`/`ctx`: llama
+  `context`/`vision_context`, strata `--max-context` in `strata.args`, or the
+  per-alias `max-context` in the Basalt router config. A bare id uses
+  `default_engine`; `<id>@<engine>` uses that variant. An explicit top-level
+  `context`/`ctx` always wins, and the llama `/props` probe is skipped for a
+  non-llama engine variant.
 - `reasoning` (optional, cloud models only): present when the upstream provider
   catalog advertises reasoning-effort information (currently OpenRouter).
   `supported_efforts` lists the advertised effort levels, `default_effort` the

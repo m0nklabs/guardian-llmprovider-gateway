@@ -171,6 +171,18 @@ See `docs/ROADMAP.md` for definitions and compatibility boundaries.
 
 ## Lessons
 
+- **Engines-shaped context is per variant (#266).** A caretaker model entry
+  with `engines:` and `default_engine:` carries its context window per engine
+  (llama `context`/`vision_context`, strata `--max-context` in `strata.args`,
+  basalt router config per-alias `max-context`), not at the entry's top level.
+  `ModelRegistry.get_runtime_context_window`/`get_advertised_context_window`/
+  `get_benchmark_context_limit` accept an optional `engine` and resolve the
+  active variant (explicit engine, else `default_engine`, else a declared
+  `llama` variant, else the single variant); an explicit top-level
+  `context`/`ctx` still wins. Thread the `@engine` suffix through
+  `context_metadata`, `model_discovery` (`/v1/models`, `/v1/models/{id}`,
+  `/api/show`) and `/v1/models/{id}/endpoints`, and never run the llama
+  `/props` probe for a non-llama variant. Flat entries stay unchanged.
 - **WebSocket auth is not an HTTP dependency (#263).** `HTTPBearer` does not
   run on a WebSocket, so `WEBSOCKET /v1/realtime` uses
   `verify_websocket_api_key`, which calls the shared `_authenticate_token` and

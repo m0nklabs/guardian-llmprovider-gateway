@@ -315,6 +315,7 @@ async def list_models(request: Request, client_id: str) -> dict[str, Any]:
                     f"{advertised_id}{engine_routing.SUFFIX_SEPARATOR}{engine}",
                     canonical_name,
                     client_id,
+                    engine=engine,
                 )
                 variant["engine"] = engine
                 models_list.append(variant)
@@ -475,7 +476,9 @@ async def model_metadata(model_id: str, request: Request, client_id: str) -> dic
             )
         except engine_routing.EngineVariantNotServed:
             reject_unserved_inference_model(model_id)
-    return await build_model_metadata_entry(model_id, canonical_name, client_id)
+    return await build_model_metadata_entry(
+        model_id, canonical_name, client_id, engine=engine
+    )
 
 
 async def show_model(request: Request, client_id: str) -> dict[str, Any]:
@@ -495,6 +498,7 @@ async def show_model(request: Request, client_id: str) -> dict[str, Any]:
 
     canonical_name: str | None = None
     cloud_attempts: list[tuple[Any, str]] | None = None
+    engine: str | None = None
     if _is_failover_address(model_name):
         group_name = model_name.partition("/")[2]
         if _failover_registry.get_group(group_name) is None:
@@ -509,10 +513,14 @@ async def show_model(request: Request, client_id: str) -> dict[str, Any]:
     ):
         cloud_attempts, _ = resolve_cloud_attempts(model_name, request, client_id)
     else:
+        engine_urls = engine_routing.configured_engine_urls()
+        lookup_name, engine = engine_routing.split_engine_suffix(
+            model_name, engine_urls
+        )
         try:
-            stripped = strip_namespaced_local_address(model_name)
+            stripped = strip_namespaced_local_address(lookup_name)
             canonical_name = _model_manager.resolve_model(
-                stripped if stripped is not None else model_name
+                stripped if stripped is not None else lookup_name
             )
         except ValueError as exc:
             logger.warning(
@@ -537,11 +545,22 @@ async def show_model(request: Request, client_id: str) -> dict[str, Any]:
                     "message": "Model metadata lookup failed; see the server log for the cause",
                 },
             ) from exc
+        if engine is not None:
+            try:
+                engine_routing.served_engine_url(
+                    engine,
+                    canonical_name,
+                    _model_manager.models.get(canonical_name),
+                    engine_urls,
+                )
+            except engine_routing.EngineVariantNotServed:
+                reject_unserved_inference_model(model_name)
 
     context_window = await resolve_context_window(
         model_name,
         canonical_name,
         cloud_attempts,
+        engine=engine,
     )
     return {
         "modelfile": "",
