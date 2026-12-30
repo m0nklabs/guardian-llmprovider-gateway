@@ -138,6 +138,16 @@ def _engine_fixture(
                 "llama": {"engine": "llama", "context": llama},
             },
         },
+        "llama-default": {
+            "default_engine": "llama",
+            "engines": {
+                "llama": {"engine": "llama", "context": llama},
+                "strata": {
+                    "engine": "strata",
+                    "strata": {"args": ["--max-context", str(strata)]},
+                },
+            },
+        },
     }
     if equals_form is not None:
         launch_models["equals-form"] = {
@@ -154,6 +164,7 @@ def _engine_fixture(
         "qwen4-35b-a3b-loop": {"brand": "qwen"},
         "qwen4-35b-a3b-abliterated": {"brand": "qwen"},
         "top-level-wins": {"brand": "top", "context": 32768},
+        "llama-default": {"brand": "llama"},
         "flat-model": {"brand": "flat", "context": 65536},
     }
     if equals_form is not None:
@@ -198,6 +209,11 @@ class _RegistryManager:
         self, model_name: str, engine: str | None = None
     ) -> int | None:
         return self.registry.get_benchmark_context_limit(model_name, engine=engine)
+
+    def get_context_engine(
+        self, model_name: str, engine: str | None = None
+    ) -> str | None:
+        return self.registry.get_context_engine(model_name, engine=engine)
 
     def get_vision_capability(
         self, model_name: str, engine: str | None = None
@@ -502,6 +518,17 @@ def test_undeclared_engine_falls_back_to_default_engine(tmp_path):
     assert registry.get_runtime_context_window("qwen4-35b-a3b-loop", engine="basalt") == 262144
 
 
+def test_get_context_engine_uses_variant_rule(tmp_path):
+    registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
+
+    assert registry.get_context_engine("qwen4-35b-a3b") == "strata"
+    assert registry.get_context_engine("qwen4-35b-a3b", engine="llama") == "llama"
+    assert registry.get_context_engine("qwen4-35b-a3b-loop", engine="basalt") == "strata"
+    assert registry.get_context_engine("llama-default") == "llama"
+    assert registry.get_context_engine("flat-model") is None
+    assert registry.get_context_engine("flat-model", engine="llama") is None
+
+
 # ── ModelManager wrappers ─────────────────────────────────────────────
 
 
@@ -525,6 +552,9 @@ def test_model_manager_wrappers_forward_engine(tmp_path, monkeypatch):
     assert manager.get_runtime_context_window("qwen4-35b-a3b", engine="basalt") == 65536
     assert manager.get_advertised_context_window("qwen4-35b-a3b", engine="llama") == 126976
     assert manager.get_benchmark_context_limit("qwen4-35b-a3b", engine="strata") is None
+    assert manager.get_context_engine("qwen4-35b-a3b") == "strata"
+    assert manager.get_context_engine("qwen4-35b-a3b", engine="llama") == "llama"
+    assert manager.get_context_engine("flat-model") is None
 
 
 # ── context_metadata probe behaviour ──────────────────────────────────
@@ -578,10 +608,27 @@ async def test_resolve_context_skips_llama_props_for_explicit_non_llama_engine(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("engine", [None, "llama"])
-async def test_resolve_context_still_probes_llama_for_none_or_llama_engine(
-    tmp_path, monkeypatch, engine
+async def test_bare_engines_shaped_default_non_llama_skips_llama_props(
+    tmp_path, monkeypatch
 ):
+    """A bare id whose default_engine is strata must not take llama's /props."""
+    registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
+    _install_context_metadata(monkeypatch, registry, current="qwen4-35b-a3b")
+    monkeypatch.setattr(
+        context_metadata,
+        "guarded_async_client",
+        lambda **kwargs: _ExplodingClient(),
+    )
+
+    context = await context_metadata.resolve_context_window(
+        "qwen4-35b-a3b", "qwen4-35b-a3b"
+    )
+
+    assert context == 262144
+
+
+@pytest.mark.asyncio
+async def test_explicit_llama_engine_probes_llama_props(tmp_path, monkeypatch):
     registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
     _install_context_metadata(monkeypatch, registry, current="qwen4-35b-a3b")
     monkeypatch.setattr(
@@ -591,7 +638,43 @@ async def test_resolve_context_still_probes_llama_for_none_or_llama_engine(
     )
 
     context = await context_metadata.resolve_context_window(
-        "qwen4-35b-a3b", "qwen4-35b-a3b", engine=engine
+        "qwen4-35b-a3b", "qwen4-35b-a3b", engine="llama"
+    )
+
+    assert context == 123456
+
+
+@pytest.mark.asyncio
+async def test_flat_entry_without_engines_still_probes_llama_props(
+    tmp_path, monkeypatch
+):
+    registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
+    _install_context_metadata(monkeypatch, registry, current="flat-model")
+    monkeypatch.setattr(
+        context_metadata,
+        "guarded_async_client",
+        lambda **kwargs: _FakeAsyncClient(),
+    )
+
+    context = await context_metadata.resolve_context_window("flat-model", "flat-model")
+
+    assert context == 123456
+
+
+@pytest.mark.asyncio
+async def test_bare_engines_shaped_default_llama_probes_llama_props(
+    tmp_path, monkeypatch
+):
+    registry = _engine_fixture(tmp_path, llama=131072, strata=262144, basalt=65536)
+    _install_context_metadata(monkeypatch, registry, current="llama-default")
+    monkeypatch.setattr(
+        context_metadata,
+        "guarded_async_client",
+        lambda **kwargs: _FakeAsyncClient(),
+    )
+
+    context = await context_metadata.resolve_context_window(
+        "llama-default", "llama-default"
     )
 
     assert context == 123456

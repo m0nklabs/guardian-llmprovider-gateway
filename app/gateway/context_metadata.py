@@ -93,9 +93,20 @@ async def get_loaded_backend_context_window(
     canonical_name: str, engine: str | None = None
 ) -> int | None:
     """Read llama.cpp's actual configured context for the currently loaded model."""
-    if engine is not None and engine != engine_routing.DEFAULT_ENGINE:
+    effective_engine = engine
+    if effective_engine is None:
+        resolver = getattr(_model_manager, "get_context_engine", None)
+        if callable(resolver):
+            resolved_engine = resolver(canonical_name)
+            if isinstance(resolved_engine, str) and resolved_engine.strip():
+                effective_engine = resolved_engine.strip()
+    if (
+        effective_engine is not None
+        and effective_engine != engine_routing.DEFAULT_ENGINE
+    ):
         # The llama.cpp /props probe describes only the llama backend. An
-        # explicit non-llama engine variant cannot be answered from it.
+        # active non-llama engine variant (explicit or derived from the entry's
+        # default/variant rule) cannot be answered from it.
         return None
     try:
         current_model = await _model_manager.get_current_model()

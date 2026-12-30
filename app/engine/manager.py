@@ -281,6 +281,11 @@ class ModelManager:
     ) -> int | None:
         return self.registry.get_benchmark_context_limit(model_name, engine=engine)
 
+    def get_context_engine(
+        self, model_name: str, engine: str | None = None
+    ) -> str | None:
+        return self.registry.get_context_engine(model_name, engine=engine)
+
     def get_public_model_map(self) -> dict[str, str]:
         try:
             return self.registry.get_public_model_map()

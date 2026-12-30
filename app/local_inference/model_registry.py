@@ -496,6 +496,21 @@ class ModelRegistry:
             return None
         return key, variant
 
+    def get_context_engine(
+        self, model_name: str, engine: str | None = None
+    ) -> str | None:
+        """Return the engine whose variant context applies to a lookup.
+
+        Uses the same variant-key rule as the context getters. Flat entries
+        (no ``engines`` block) return ``None`` so callers keep the legacy
+        llama-probe behavior.
+        """
+        config = self.models.get(model_name, {})
+        resolved = self._context_variant(config, engine)
+        if resolved is None:
+            return None
+        return resolved[0]
+
     @staticmethod
     def _strata_context_from_args(args: Any) -> int | None:
         """Return the positive ``--max-context`` value from Strata launch args."""
