@@ -155,13 +155,24 @@ Since phase B the division of tasks for the managed local provider is:
   owns the launch/capability settings: `path`, `context`, `ngl`, `kv_type`,
   `tensor_split`, `mmproj`, `vision_*`, `spec_*`/`draft_*`,
   `default_enable_thinking`, `extra_args`, `total_layers`,
-  `grammar_decoding`, `benchmark_context_limit`, `model_type`.
+  `grammar_decoding`, `benchmark_context_limit`, `model_type`, `engines`,
+  `default_engine`.
 - The registry adopts those fields at read time via the top-level pointer
   `launch_settings_file:` in the registry file; explicit values in the
   registry file win (override escape hatch). Missing/invalid
   source file = no-op. See `ModelRegistry._merge_launch_settings`.
 - **New/modified launch settings belong in the caretaker file** —
   no more copies kept in the registry file.
+- **Engines-shaped entries own context per engine.** An entry with `engines:`
+  (and optionally `default_engine:`) carries its context window on the active
+  variant when the entry has no top-level `context`/`ctx`: llama
+  `context`/`vision_context`, strata `--max-context` in `strata.args` (space or
+  `--max-context=VALUE`), and Basalt's router config per-alias `max-context`
+  (`basalt.config` JSON, also accepting `max_context`/`context`). A bare model
+  id resolves `default_engine` (then a declared `llama` variant, then the single
+  declared variant); `<id>@<engine>` resolves that variant. An explicit
+  top-level `context`/`ctx` still wins, and flat entries without `engines:` are
+  unchanged.
 
 ## Relation to other plans
 
@@ -275,8 +286,19 @@ models:
   qwen4-35b-a3b:
     default_engine: strata         # engine a BARE id is served by
     engines:
-      strata: {context: 262144}   # mapping form; a list of names also works
+      strata:                      # mapping form; a list of names also works
+        strata:
+          args: ["--max-context", "262144"]
+      llama:
+        context: 262144            # vision_context/text_context also accepted
+      basalt:
+        basalt: {config: /home/flip/basalt/basalt_config.json}
 ```
+
+The context window a client sees for an engines-shaped model follows the same
+variant selection (see "Launch-settings ownership" above): the top-level
+`context`/`ctx` wins, otherwise the active engine variant's own value; a
+non-llama variant never asks llama.cpp's `/props` for its context.
 
 ### Operational notes
 

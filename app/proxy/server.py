@@ -1260,18 +1260,26 @@ def _apply_context_metadata(model_entry: dict[str, Any], context_window: int) ->
     return _ctx_meta.apply_context_metadata(model_entry, context_window)
 
 
-async def _get_loaded_backend_context_window(canonical_name: str) -> int | None:
+async def _get_loaded_backend_context_window(
+    canonical_name: str, engine: str | None = None
+) -> int | None:
     """Delegate to app.gateway.context_metadata.get_loaded_backend_context_window."""
-    return await _ctx_meta.get_loaded_backend_context_window(canonical_name)
+    return await _ctx_meta.get_loaded_backend_context_window(
+        canonical_name, engine=engine
+    )
 
 
 async def _resolve_context_window(
     public_name: str,
     canonical_name: str | None = None,
     cloud_attempts: list[tuple[CloudProvider, str]] | None = None,
+    *,
+    engine: str | None = None,
 ) -> int:
     """Delegate to app.gateway.context_metadata.resolve_context_window."""
-    return await _ctx_meta.resolve_context_window(public_name, canonical_name, cloud_attempts)
+    return await _ctx_meta.resolve_context_window(
+        public_name, canonical_name, cloud_attempts, engine=engine
+    )
 
 
 def _warn_context_fallback(model_name: str) -> None:
@@ -1283,14 +1291,26 @@ async def _enrich_model_context_metadata(
     model_entry: dict[str, Any],
     canonical_name: str | None = None,
     cloud_attempts: list[tuple[CloudProvider, str]] | None = None,
+    *,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     """Delegate to app.gateway.context_metadata.enrich_model_context_metadata."""
-    return await _ctx_meta.enrich_model_context_metadata(model_entry, canonical_name, cloud_attempts)
+    return await _ctx_meta.enrich_model_context_metadata(
+        model_entry, canonical_name, cloud_attempts, engine=engine
+    )
 
 
-async def _build_model_metadata_entry(public_name: str, canonical_name: str, client_id: str) -> dict[str, Any]:
+async def _build_model_metadata_entry(
+    public_name: str,
+    canonical_name: str,
+    client_id: str,
+    *,
+    engine: str | None = None,
+) -> dict[str, Any]:
     """Delegate to app.gateway.context_metadata.build_model_metadata_entry."""
-    return await _ctx_meta.build_model_metadata_entry(public_name, canonical_name, client_id)
+    return await _ctx_meta.build_model_metadata_entry(
+        public_name, canonical_name, client_id, engine=engine
+    )
 
 
 @app.get("/v1/models")

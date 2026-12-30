@@ -77,7 +77,7 @@ class _FakeDiscoveryManager:
         return self._public_map
 
 
-async def _fake_entry(public_name, canonical, client_id):
+async def _fake_entry(public_name, canonical, client_id, *, engine=None):
     return {"id": public_name, "object": "model"}
 
 

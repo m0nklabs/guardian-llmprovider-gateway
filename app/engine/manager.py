@@ -266,14 +266,20 @@ class ModelManager:
     def get_preferred_reasoning_model(self, model_name: str | None = None) -> str | None:
         return self.registry.get_preferred_reasoning_model(model_name)
 
-    def get_advertised_context_window(self, model_name: str) -> int | None:
-        return self.registry.get_advertised_context_window(model_name)
+    def get_advertised_context_window(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
+        return self.registry.get_advertised_context_window(model_name, engine=engine)
 
-    def get_runtime_context_window(self, model_name: str) -> int | None:
-        return self.registry.get_runtime_context_window(model_name)
+    def get_runtime_context_window(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
+        return self.registry.get_runtime_context_window(model_name, engine=engine)
 
-    def get_benchmark_context_limit(self, model_name: str) -> int | None:
-        return self.registry.get_benchmark_context_limit(model_name)
+    def get_benchmark_context_limit(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
+        return self.registry.get_benchmark_context_limit(model_name, engine=engine)
 
     def get_public_model_map(self) -> dict[str, str]:
         try:

@@ -60,6 +60,11 @@ from typing import Any, Callable
 
 from fastapi import HTTPException, Request
 
+from app.gateway import engine_routing
+from app.local_inference.models import (
+    reject_unserved_inference_model,
+    strip_namespaced_local_address,
+)
 from app.log_safety import clean_log_value
 
 logger = logging.getLogger("Guardian")
@@ -1211,19 +1216,32 @@ async def _cloud_attempts_for(
     return None
 
 
+def _local_engine_suffix(model_id: str) -> tuple[str, str | None]:
+    """Split ``<model-id>@<engine>`` off a local id; cloud ids stay whole."""
+    if _is_cloud_address(model_id):
+        return model_id, None
+    return engine_routing.split_engine_suffix(
+        model_id, engine_routing.configured_engine_urls()
+    )
+
+
 def _local_canonical(model_id: str) -> str | None:
     """Resolve *model_id* against the local model registry, or ``None``."""
     if _model_manager is None:
         return None
+    lookup_id, _engine = _local_engine_suffix(model_id)
+    stripped = strip_namespaced_local_address(lookup_id)
+    if stripped is not None:
+        return stripped
     public_map = _safe_call(
         "Public model map", getattr(_model_manager, "get_public_model_map", None)
     )
     if isinstance(public_map, dict):
-        canonical = public_map.get(model_id)
+        canonical = public_map.get(lookup_id)
         if isinstance(canonical, str) and canonical:
             return canonical
     try:
-        canonical = _model_manager.resolve_model(model_id)
+        canonical = _model_manager.resolve_model(lookup_id)
     except Exception:
         return None
     return canonical if isinstance(canonical, str) and canonical else None
@@ -1360,6 +1378,20 @@ async def model_endpoints(model_id: str, request: Request, client_id: str) -> di
 
     identity = _split_identity(raw_id)
     canonical = _local_canonical(raw_id)
+    if canonical is not None:
+        _, engine = _local_engine_suffix(raw_id)
+        if engine is not None:
+            models = getattr(_model_manager, "models", None)
+            model_entry = models.get(canonical) if isinstance(models, dict) else None
+            try:
+                engine_routing.served_engine_url(
+                    engine,
+                    canonical,
+                    model_entry,
+                    engine_routing.configured_engine_urls(),
+                )
+            except engine_routing.EngineVariantNotServed:
+                reject_unserved_inference_model(raw_id)
     can_access_cloud = _key_can_access_cloud(request, client_id)
     cloud_address = _is_cloud_address(raw_id)
     local_routes = _local_routes(raw_id, identity, canonical)

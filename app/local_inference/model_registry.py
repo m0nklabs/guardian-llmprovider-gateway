@@ -442,6 +442,152 @@ class ModelRegistry:
             return (model_name, default_key)
         return (model_name, None)
 
+    @staticmethod
+    def _positive_int(value: Any) -> int | None:
+        """Return *value* when it is a positive int (bools excluded)."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value if value > 0 else None
+
+    @staticmethod
+    def _positive_int_token(value: Any) -> int | None:
+        """Return a positive int from an int or an ASCII digit string."""
+        parsed = ModelRegistry._positive_int(value)
+        if parsed is not None:
+            return parsed
+        if isinstance(value, str):
+            text = value.strip()
+            if text.isascii() and text.isdigit():
+                parsed = int(text)
+                return parsed if parsed > 0 else None
+        return None
+
+    def _context_variant(
+        self, config: dict[str, Any], engine: str | None = None
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return ``(engine_key, variant)`` whose context applies to a lookup.
+
+        An explicit ``engine`` wins when it names a declared variant; otherwise
+        the entry's ``default_engine``, then a declared ``llama`` variant (the
+        historical default engine), then the single declared variant. Flat
+        entries declare no variants and keep the top-level-only behavior.
+        """
+        if not isinstance(config, dict):
+            return None
+        variants = self._declared_engine_variants(config)
+        if not variants:
+            return None
+        key: str | None = None
+        normalized = engine.strip() if isinstance(engine, str) else None
+        if normalized and normalized in variants:
+            key = normalized
+        else:
+            default_engine = config.get("default_engine")
+            if isinstance(default_engine, str) and default_engine.strip() in variants:
+                key = default_engine.strip()
+            elif "llama" in variants:
+                key = "llama"
+            elif len(variants) == 1:
+                key = next(iter(variants))
+        if key is None:
+            return None
+        variant = variants.get(key)
+        if not isinstance(variant, dict):
+            return None
+        return key, variant
+
+    @staticmethod
+    def _strata_context_from_args(args: Any) -> int | None:
+        """Return the positive ``--max-context`` value from Strata launch args."""
+        if not isinstance(args, list):
+            return None
+        for index, token in enumerate(args):
+            if not isinstance(token, str):
+                continue
+            stripped = token.strip()
+            if stripped == "--max-context":
+                if index + 1 < len(args):
+                    parsed = ModelRegistry._positive_int_token(args[index + 1])
+                    if parsed is not None:
+                        return parsed
+            elif stripped.startswith("--max-context="):
+                parsed = ModelRegistry._positive_int_token(stripped.split("=", 1)[1])
+                if parsed is not None:
+                    return parsed
+        return None
+
+    def _basalt_variant_context(
+        self, model_name: str, variant: dict[str, Any]
+    ) -> int | None:
+        """Return the Basalt config's per-alias ``max-context`` for a variant."""
+        basalt = variant.get("basalt")
+        if not isinstance(basalt, dict):
+            return None
+        config_path = str(basalt.get("config") or "").strip()
+        if config_path:
+            document, error = self._load_basalt_config_document(config_path, model_name)
+            if error is None and document is not None:
+                models = document.get("models")
+                if isinstance(models, list):
+                    entry: dict[str, Any] | None = None
+                    for candidate in models:
+                        if (
+                            isinstance(candidate, dict)
+                            and str(candidate.get("alias") or "").strip() == model_name
+                        ):
+                            entry = candidate
+                            break
+                    if entry is None and len(models) == 1 and isinstance(models[0], dict):
+                        entry = models[0]
+                    if entry is not None:
+                        for key in ("max-context", "max_context", "context"):
+                            parsed = self._positive_int_token(entry.get(key))
+                            if parsed is not None:
+                                return parsed
+        for key in ("context", "ctx"):
+            parsed = self._positive_int(basalt.get(key))
+            if parsed is not None:
+                return parsed
+        return None
+
+    def _resolve_variant_context(
+        self,
+        model_name: str,
+        config: dict[str, Any],
+        engine: str | None,
+        *,
+        enable_vision: bool,
+    ) -> int | None:
+        """Resolve the active engine variant's context window, if any."""
+        resolved = self._context_variant(config, engine)
+        if resolved is None:
+            return None
+        engine_key, variant = resolved
+        kind = str(variant.get("engine") or engine_key).strip()
+        value: int | None = None
+        if kind == "llama":
+            raw = self._resolve_runtime_value(
+                variant, "context", enable_vision=enable_vision
+            )
+            if raw is None:
+                raw = variant.get("ctx")
+            value = self._positive_int(raw)
+        elif kind == "strata":
+            strata = variant.get("strata")
+            if isinstance(strata, dict):
+                value = self._strata_context_from_args(strata.get("args"))
+                if value is None:
+                    value = self._positive_int(strata.get("context"))
+                if value is None:
+                    value = self._positive_int(strata.get("ctx"))
+        elif kind == "basalt":
+            value = self._basalt_variant_context(model_name, variant)
+        if value is None:
+            value = self._positive_int(variant.get("context"))
+        if value is None:
+            value = self._positive_int(variant.get("ctx"))
+        return value
+
     def _resolve_engine_native_vision(
         self, model_name: str, engine_key: str | None, variant: Any
     ) -> _NativeVision:
@@ -773,7 +919,9 @@ class ModelRegistry:
 
         return sorted(candidates, key=sort_key)[0]
 
-    def get_advertised_context_window(self, model_name: str) -> int | None:
+    def get_advertised_context_window(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
         """Return a conservative context window to advertise to clients.
 
         Use the active runtime profile size only, then reserve a small headroom
@@ -784,7 +932,7 @@ class ModelRegistry:
         logic.
         """
         config = self.models.get(model_name, {})
-        runtime_context = self.get_runtime_context_window(model_name)
+        runtime_context = self.get_runtime_context_window(model_name, engine=engine)
 
         if runtime_context is None:
             return None
@@ -793,10 +941,19 @@ class ModelRegistry:
         if isinstance(advertised_override, int) and advertised_override > 0:
             return min(advertised_override, runtime_context)
 
+        variant = self._context_variant(config, engine)
+        if variant is not None:
+            variant_override = variant[1].get("advertised_context")
+            parsed_override = self._positive_int(variant_override)
+            if parsed_override is not None:
+                return min(parsed_override, runtime_context)
+
         headroom = max(1024, min(4096, runtime_context // 32))
         return max(1024, runtime_context - headroom)
 
-    def get_runtime_context_window(self, model_name: str) -> int | None:
+    def get_runtime_context_window(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
         """Return the active runtime profile context for a model, if set."""
         config = self.models.get(model_name, {})
         vision_enabled = model_name == self._current_model_value and self._current_vision_enabled_value
@@ -809,9 +966,16 @@ class ModelRegistry:
             configured_context = config.get("ctx")
         if isinstance(configured_context, int) and configured_context > 0:
             return configured_context
-        return None
+        return self._resolve_variant_context(
+            model_name,
+            config,
+            engine,
+            enable_vision=vision_enabled,
+        )
 
-    def get_benchmark_context_limit(self, model_name: str) -> int | None:
+    def get_benchmark_context_limit(
+        self, model_name: str, engine: str | None = None
+    ) -> int | None:
         """Return the non-runtime benchmark ceiling from models.yaml.
 
         This mirrors the config's benchmark_context_limit semantics: the paper
@@ -822,6 +986,11 @@ class ModelRegistry:
         benchmark_context_limit = config.get("benchmark_context_limit")
         if isinstance(benchmark_context_limit, int) and benchmark_context_limit > 0:
             return benchmark_context_limit
+        variant = self._context_variant(config, engine)
+        if variant is not None:
+            parsed = self._positive_int(variant[1].get("benchmark_context_limit"))
+            if parsed is not None:
+                return parsed
         return None
 
     def get_public_model_map(self) -> dict[str, str]:

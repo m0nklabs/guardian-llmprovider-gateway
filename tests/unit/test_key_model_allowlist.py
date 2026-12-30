@@ -334,7 +334,7 @@ async def test_allowed_local_metadata_remains_available(monkeypatch, allowed):
         SimpleNamespace(get_public_model_map=lambda: {"local-public": "local-canonical"}),
     )
 
-    async def build_entry(public_name, canonical_name, client_id):
+    async def build_entry(public_name, canonical_name, client_id, *, engine=None):
         return {"id": public_name, "canonical": canonical_name}
 
     monkeypatch.setattr(model_discovery, "build_model_metadata_entry", build_entry)
