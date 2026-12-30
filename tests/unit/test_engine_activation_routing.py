@@ -61,8 +61,10 @@ LOCAL_PROVIDER = local_models_file().name.removesuffix(".settings.yaml")
 DEFAULT_URL = server.LLAMA_SERVER_URL
 LLAMA_URL = "http://127.0.0.1:11440/v1"
 STRATA_URL = "http://127.0.0.1:11460/v1"
+BASALT_URL = "http://127.0.0.1:11470/v1"
 
 MODEL = "qwen4-35b-a3b"
+RELOAD_TARGET = "qwen4-35b-a3b-loop"
 OTHER = "llama-3.2-3b"
 
 
@@ -729,6 +731,87 @@ async def test_hotpath_activation_wire_body_follows_the_208_contract(
     assert response.status_code == 200, activation_site
     assert [request.url.path for request in seen] == ["/strata/ensure"], activation_site
     assert json.loads(seen[0].content)["model"] == expected_wire_model, activation_site
+
+
+async def test_206_explicit_suffix_wins_on_the_unloaded_auto_reload_activation(
+    monkeypatch,
+) -> None:
+    """(#206) The request's ``@basalt`` wins over the catalogue default on auto-reload.
+
+    Regression guard for the #205 precedence at the unloaded auto-reload ensure:
+    reverting ``engine or engine_for_activation(reload_model)`` to
+    ``engine=engine_for_activation(reload_model)`` must fail this test.
+
+    The reload target is deliberately a DIFFERENT bare catalogue model from the
+    resolved request (the pinned/fallback shape the auto-reload branch
+    supports). A namespaced ``<local-provider>/<brand>/<model>@basalt`` request
+    resolves to its bare canonical name before activation, so a reload target
+    equal to that canonical name makes ``target == requested_model`` true and
+    the old expression passes — vacuous. Only a different target reaches the
+    ``_engine_for_activation`` fallback that resolves the catalogue default
+    (strata) and drops the request's explicit engine.
+    """
+    _install_engine_urls(
+        monkeypatch,
+        {"strata": STRATA_URL, "basalt": BASALT_URL, "llama": LLAMA_URL},
+    )
+    ensure_body = _strata_ensure_body(model=RELOAD_TARGET)
+    ensure_body["engine"] = "basalt"
+    client, seen = _recording_client(body=ensure_body)
+    monkeypatch.setattr(crt, "_caretaker_client", client)
+
+    # Record every activation invocation, not only the last one, so the
+    # assertion names the call site the auto-reload branch actually ran.
+    activations: list[tuple[str | None, str | None, bool]] = []
+    original_ensure_backend = crt.ensure_backend
+
+    async def _recording_ensure_backend(**kwargs):
+        activations.append(
+            (
+                kwargs.get("model"),
+                kwargs.get("engine"),
+                kwargs.get("engine_is_explicit"),
+            )
+        )
+        return await original_ensure_backend(**kwargs)
+
+    monkeypatch.setattr(crt, "ensure_backend", _recording_ensure_backend)
+
+    models = {
+        MODEL: {
+            "brand": "qwen",
+            "engines": {"strata": {}, "basalt": {}, "llama": {}},
+            "default_engine": "strata",
+        },
+        RELOAD_TARGET: {
+            "brand": "qwen",
+            "engines": {"strata": {}, "basalt": {}, "llama": {}},
+            "default_engine": "strata",
+        },
+    }
+
+    response = await _post(
+        monkeypatch,
+        f"{LOCAL_PROVIDER}/qwen/{MODEL}@basalt",
+        models=models,
+        current=MODEL,
+        is_unloaded=True,
+        auto_reload_model=RELOAD_TARGET,
+    )
+
+    assert response.status_code == 200
+    # The auto-reload activation targets the engine the CLIENT named, for the
+    # reload target it actually activates.
+    assert activations == [(RELOAD_TARGET, "basalt", True)]
+    # The outgoing caretaker route/body proves which control surface and
+    # variant the auto-reload call used (not just a recorded kwarg).
+    assert [request.url.path for request in seen] == ["/basalt/ensure"]
+    assert json.loads(seen[0].content)["model"] == f"{RELOAD_TARGET}@basalt"
+    # The upstream hop follows the same explicit suffix and carries the
+    # canonical request model.
+    url, body = _single_call()
+    assert url == f"{BASALT_URL}/chat/completions"
+    assert body["model"] == MODEL
 
 
 # ── the request hotpath: a strata switch never enters the llama path ──
