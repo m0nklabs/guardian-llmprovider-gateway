@@ -6,25 +6,27 @@ October procedure/spec is [archived verbatim](archive/guardian-loop-2026-11-18-b
 its cron/tool names, host paths and session-scoped inventory assumptions are not
 current instructions.
 
-## Verified snapshot — 2026-11-18
+## Verified snapshot — 2027-01-02
 
-Source: live `schedule_view`, not an inferred cron file or old transcript.
+Source: live `schedule_view` state at the 2027-01-02T06:00Z run, not inferred
+from cron or transcript.
 
 | Field | Observed value |
 | --- | --- |
-| Task | `schedule-c4fa549a-1c4a-4c88-8e77-5e053ad972b8` |
+| Task | `schedule-ca61da4c-120a-4e2c-b747-04349d84eacb` |
 | Title | Guardian loop — development run |
 | Bound session | `session-290d375d-726c-4871-9820-5105c9b2d80e` |
 | Workspace | `/home/flip/guardian-llmprovider-gateway` |
 | Recurrence | `DTSTART:20261119T060000Z` followed by `RRULE:FREQ=DAILY;BYHOUR=6,18;BYMINUTE=0` |
 | Cadence | Twice daily, 06:00 / 18:00 UTC; do not silently change it |
-| Next occurrence at inspection | 2026-11-19 06:00 UTC |
-| Last observed delivery | 2026-11-18 16:00 UTC, delivered 16:00:00.047 UTC under the previous cadence |
+| Next occurrence at inspection | 2027-01-02 18:00 UTC |
+| Last observed delivery | 2027-01-02 06:00 UTC, delivered 06:00:00.514 UTC to session-290d375d-726c-4871-9820-5105c9b2d80e |
 | Run reports | [Guardian tracking issue #30](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/30) |
 
-The prior delivery proves historical delivery only. It does **not** prove that the
-new recurrence or revised prompt has executed; verify the next natural occurrence
-before claiming that. No new delivery-test schedule is authorized by a prompt edit.
+A delivery proves historical delivery only. It does **not** by itself prove that
+a later prompt revision has executed; verify the relevant natural occurrence
+before claiming that. No new delivery-test schedule is authorized by a prompt
+edit.
 
 ## Safe prompt maintenance
 
